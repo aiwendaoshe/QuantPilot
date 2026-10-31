@@ -4,6 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/aiwendaoshe/QuantPilot?label=release)](https://github.com/aiwendaoshe/QuantPilot/releases)
 
+> 国内镜像（Gitee）：[gitee.com/aiwendaoshe/quant-pilot](https://gitee.com/aiwendaoshe/quant-pilot)
+
 技术栈：**Electron + Vue 3 + TypeScript(strict) + Vite + Pinia + TailwindCSS + ECharts + better-sqlite3**
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
