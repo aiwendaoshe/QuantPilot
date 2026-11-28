@@ -26,6 +26,10 @@ export const IPC = {
   /** M5 参数敏感度扫描 */
   BACKTEST_SENSITIVITY: 'backtest:sensitivity',
   STOCK_DETAIL: 'stock:detail',
+  /** v0.9.21 筹码分布（本地 K 线估算） */
+  STOCK_CHIP: 'stock:chip',
+  /** v0.9.21 龙虎榜（东财真实数据） */
+  BILLBOARD_GET: 'billboard:get',
   SCHEDULER_GET: 'scheduler:get',
   SCHEDULER_SET: 'scheduler:set',
   SOURCE_CONFIG: 'data:sourceConfig',

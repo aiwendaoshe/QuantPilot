@@ -14,3 +14,7 @@ __pycache__/
 *.log
 .DS_Store
 .vite/
+
+# 内部参考资料（仅留本地，不公开、不入库）
+docs/开源发布操作手册.html
+docs/开源发布操作手册.docx

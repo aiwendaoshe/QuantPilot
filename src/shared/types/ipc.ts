@@ -202,6 +202,99 @@ export interface SectorDetail extends SectorRow {
   members: SectorMemberRow[];
 }
 
+/**
+ * 筹码分布：单个价位档（v0.9.21）。
+ * price = 该档价格中枢；ratio = 该档筹码占比（0~100，所有档之和≈100）。
+ */
+export interface ChipBin {
+  price: number;
+  ratio: number;
+}
+
+/**
+ * 筹码分布结果（v0.9.21，本地 K 线估算口径）。
+ *
+ * ⚠️ 诚实边界：这是「用日 K 的成交量在 [low,high] 区间按三角形分布摊派 + 换手衰减」
+ * 得到的**成本分布估算**，不是交易所逐笔成交/股东名册的真实筹码。
+ * 真实筹码需 Level-2 逐笔 + 流通股本，本地库不具备，UI 必须标注口径。
+ */
+export interface ChipDistributionResult {
+  code: string;
+  /** 基准交易日（最后一根 K 线日期） */
+  date: string;
+  /** 基准收盘价（后复权口径，与 K 线一致） */
+  currentPrice: number;
+  /** 筹码档位（按价格升序） */
+  bins: ChipBin[];
+  /** 获利盘比例 0~100（当前价之下的筹码占比） */
+  profitRatio: number;
+  /** 加权平均成本 */
+  avgCost: number;
+  /** 90% 筹码成本区间 [low, high] */
+  range90: { low: number; high: number };
+  /** 90% 集中度 = (high-low)/(high+low)，越小越集中 */
+  concentration90: number;
+  /** 最大筹码峰价位 */
+  mainPeakPrice: number;
+  /** 参与计算的 K 线根数 */
+  bars: number;
+  /** 口径说明（UI 原样展示，保证诚实标注） */
+  method: string;
+}
+
+/** 龙虎榜上榜记录（v0.9.21，东财 datacenter-web） */
+export interface BillboardRow {
+  /** 上榜交易日 'YYYY-MM-DD' */
+  date: string;
+  /** 上榜原因（如「日涨幅达到15%的前5只证券」） */
+  reason: string;
+  /** 收盘价 */
+  close: number;
+  /** 涨跌幅 % */
+  changePct: number;
+  /** 龙虎榜净买入额（元） */
+  netAmount: number | null;
+  /** 买入额（元） */
+  buyAmount: number | null;
+  /** 卖出额（元） */
+  sellAmount: number | null;
+  /** 成交额（元） */
+  accumAmount: number | null;
+  /** 席位查询用的 TRADE_ID（字符串，避免精度丢失） */
+  tradeId: string;
+}
+
+/** 龙虎榜买卖席位一行 */
+export interface BillboardSeat {
+  /** 营业部名称（如「机构专用」「华鑫证券…上海分公司」） */
+  name: string;
+  /** 买入额（元） */
+  buy: number;
+  /** 卖出额（元） */
+  sell: number;
+  /** 净额（元）= buy - sell */
+  net: number;
+  /** 近 3 日该席位上榜后上涨概率 0~100；null=无数据 */
+  winRate3d: number | null;
+}
+
+/** 龙虎榜详情（某只股票的上榜记录 + 展开席位） */
+export interface BillboardResult {
+  code: string;
+  /** 数据源标识；'eastmoney' = 东财真实数据 */
+  source: 'eastmoney';
+  /** 数据是否真实取得；false 时 rows 为空、error 给出原因（UI 必须如实展示，不伪造） */
+  ok: boolean;
+  /** 失败原因（网络不通/接口变更等）；成功时 null */
+  error: string | null;
+  /** 上榜记录（按日期倒序，最多 limit 条） */
+  rows: BillboardRow[];
+  /** 各上榜记录对应的买卖席位，key = tradeId */
+  seats: Record<string, { buy: BillboardSeat[]; sell: BillboardSeat[] }>;
+  /** 取数时间（ISO）；失败时仍回传，便于排查 */
+  fetchedAt: string;
+}
+
 /** 回填模式：full=全量重建 / incremental=增量 / fill-missing=补拉缺失标的（v0.9.2） */
 export type PullMode = 'full' | 'incremental' | 'fill-missing';
 
@@ -261,6 +354,10 @@ export interface IpcRequestMap {
     values: number[];
   };
   'stock:detail': { code: string };
+  /** v0.9.21 筹码分布：基于本地 K 线的成本分布估算 */
+  'stock:chip': { code: string; bins?: number };
+  /** v0.9.21 龙虎榜：东财上榜记录 + 买卖席位（可指定日期，缺省最近 N 条） */
+  'billboard:get': { code: string; limit?: number; date?: string };
   'scheduler:get': void;
   'scheduler:set': { config: SchedulerConfig };
   'app:info': void;
@@ -507,6 +604,8 @@ export interface IpcResponseMap {
   'backtest:compare': StrategyCompareResult;
   'backtest:sensitivity': SensitivityResult;
   'stock:detail': StockDetail | null;
+  'stock:chip': ChipDistributionResult | null;
+  'billboard:get': BillboardResult;
   'scheduler:get': SchedulerConfig;
   'scheduler:set': { ok: boolean };
   'app:info': AppInfo;

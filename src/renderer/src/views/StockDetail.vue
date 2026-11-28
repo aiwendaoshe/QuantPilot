@@ -4,7 +4,11 @@ import { useRoute, RouterLink } from 'vue-router';
 import { useStockStore } from '../stores/stockStore';
 import KLineChart from '../components/KLineChart.vue';
 import SignalTag from '../components/SignalTag.vue';
+import ChipChart from '../components/ChipChart.vue';
+import BillboardPanel from '../components/BillboardPanel.vue';
 import { SIGNAL_TYPE_LABELS, strategyLabel } from '@shared/constants/strategies';
+import { quantApi } from '../api/quantApi';
+import type { ChipDistributionResult, BillboardResult } from '@shared/types/ipc';
 
 const route = useRoute();
 const store = useStockStore();
@@ -79,13 +83,40 @@ const summary = computed(() => {
     .sort((a, b) => b.n - a.n);
 });
 
+// ---- 筹码分布 / 龙虎榜（v0.9.21）----
+const chip = ref<ChipDistributionResult | null>(null);
+const billboard = ref<BillboardResult | null>(null);
+const billboardLoading = ref(false);
+
+async function loadExtras(c: string): Promise<void> {
+  chip.value = await quantApi().invoke('stock:chip', { code: c });
+  billboardLoading.value = true;
+  try {
+    billboard.value = await quantApi().invoke('billboard:get', { code: c });
+  } finally {
+    billboardLoading.value = false;
+  }
+}
+
+/** 龙虎榜手动刷新（组件按钮触发） */
+async function refreshBillboard(): Promise<void> {
+  billboardLoading.value = true;
+  try {
+    billboard.value = await quantApi().invoke('billboard:get', { code: code.value });
+  } finally {
+    billboardLoading.value = false;
+  }
+}
+
 onMounted(() => {
   void store.loadStockDetail(code.value);
   void refreshWatchState();
+  void loadExtras(code.value);
 });
 watch(code, (c) => {
   void store.loadStockDetail(c);
   void refreshWatchState();
+  void loadExtras(c);
   showAddForm.value = false;
 });
 </script>
@@ -216,18 +247,19 @@ watch(code, (c) => {
         </div>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <div class="bg-panel2 border border-edge rounded-xl p-4">
-          <div class="text-sm font-bold mb-2">筹码分布</div>
-          <p class="text-xs text-gray-500 leading-relaxed">
-            阶段三占位：接入真实行情后，此处展示筹码峰（成本分布）与获利盘比例。
-          </p>
+          <div class="flex items-center justify-between mb-3">
+            <div class="text-sm font-bold">筹码分布 <span class="text-[10px] text-gray-600 font-normal">本地 K 线估算</span></div>
+          </div>
+          <div v-if="chip" :key="chip.code + chip.date">
+            <ChipChart :result="chip" />
+          </div>
+          <div v-else class="text-xs text-gray-500 py-10 text-center">本地 K 线不足，无法计算筹码分布</div>
         </div>
         <div class="bg-panel2 border border-edge rounded-xl p-4">
-          <div class="text-sm font-bold mb-2">龙虎榜数据</div>
-          <p class="text-xs text-gray-500 leading-relaxed">
-            阶段三占位：接入开盘啦 / 东方财富龙虎榜接口后，展示上榜营业部与买卖席位。
-          </p>
+          <div class="text-sm font-bold mb-3">龙虎榜数据</div>
+          <BillboardPanel :result="billboard" :loading="billboardLoading" @refresh="refreshBillboard" />
         </div>
       </div>
     </div>

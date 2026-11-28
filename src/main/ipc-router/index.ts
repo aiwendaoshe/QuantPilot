@@ -6,6 +6,8 @@ import { dataService, detectPython } from '../services/dataService';
 import { strategyService } from '../services/strategyService';
 import { schedulerService } from '../services/schedulerService';
 import { sectorService } from '../services/sectorService';
+import { billboardService } from '../services/billboardService';
+import { computeChipDistribution } from '../../../strategy/chip';
 import { getAppInfo } from '../appInfo';
 import { fitAboutWindow } from '../about';
 import { IPC } from '@shared/constants/channels';
@@ -61,6 +63,14 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
     return { ...r, path: r.ok ? res.filePath : null };
   },
   'stock:detail': (_e, req) => strategyService.getStockDetail(req),
+  // v0.9.21 筹码分布：本地 K 线估算，取全量序列（近 500 根足够覆盖筹码换手）
+  [IPC.STOCK_CHIP]: (_e, req) => {
+    const series = dataService.getSeries(req.code);
+    if (!series) return null;
+    return computeChipDistribution(series.bars.slice(-500), req.code, req.bins ?? 100);
+  },
+  // v0.9.21 龙虎榜：东财真实数据，失败时 error 原样回传（不让 UI 误以为没上榜）
+  [IPC.BILLBOARD_GET]: (_e, req) => billboardService.get(req.code, req.limit ?? 10, req.date),
   'scheduler:get': () => schedulerService.getConfig(),
   'scheduler:set': (_e, req) => schedulerService.setConfig(req.config),
   'app:info': () => getAppInfo(),

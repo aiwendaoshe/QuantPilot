@@ -10,7 +10,7 @@
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
 
-> 当前版本：**v0.9.20 · 1.0 功能全部落地**（数据层去 Python 迁移 P0–P6 完成 + 四大工作台 M1–M6 完成）。
+> 当前版本：**v0.9.21 · 1.0 功能全部落地**（数据层去 Python 迁移 P0–P6 完成 + 四大工作台 M1–M6 完成 + 筹码分布/龙虎榜）。
 > 下方「阶段一~七」为历史交付日志，最新功能总览见下节。
 
 ## 快速开始
@@ -29,7 +29,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 
 > 数据说明：首次运行会从公开行情源（腾讯 / 新浪）拉取 A 股日 K 与名单，存于**本机 SQLite，不上传任何数据**。
 
-## 功能总览（v0.9.20）
+## 功能总览（v0.9.21）
 
 ### 行情数据层
 | 能力 | 说明 |
@@ -54,11 +54,14 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 | **涨停池** | 连板高度 + N天M板（严格口径，含一字板/ST 标注） |
 | **我的自选** | 加自选/移出 + 分组 + 成本价→浮动盈亏（比例，**非券商账户**）+ 信号命中联查 |
 | **回测** | T+1/手续费/滑点/止损 + **报告维度**（分年/分月收益、持仓期分布、离场原因、**最大回撤区间**、单笔极值）+ **导出 Excel(.xlsx)**（5 表：摘要/分年/分月/交易明细/权益曲线） |
+| **个股详情** | K 线 + 信号标记 + **筹码分布**（v0.9.21，本地 K 线估算的成本峰/获利盘/90%成本区间，ECharts 横向筹码图）+ **龙虎榜**（v0.9.21，东方财富上榜记录与买卖席位 TOP5，可展开/刷新） |
 
 ### 诚实性铁律（贯穿全项目）
 - **无未来函数**：回测 T+1 次日成交、信号仅依赖截至当日的 K 线；实时板块涨幅**只用于实时选股**，绝不进回测。
 - **数据不伪造**：源没有的字段留空并如实暴露覆盖率，不估算。
 - **不虚构模块**：`fund`（资金流）无真实数据源，维持价格派生代理值并显式标注，不假装是主力净流入。
+- **筹码分布是估算**：本地无逐笔成交/流通股本，筹码分布用「三角分布摊派 + 换手率代理衰减」的成本密集区估算，UI 明示口径，不当作交易所真实持仓分布。
+- **龙虎榜失败如实报**：龙虎榜取数失败（网络/接口变更）显示错误原因而非伪造席位；未上榜是正常结果，与故障区分。
 
 ## 目录结构
 
@@ -68,13 +71,13 @@ quantpilot/
 │   ├── main/                # Electron 主进程（Node/TS）
 │   │   ├── ipc-router/      # 类型安全 IPC 统一注册（禁止裸 ipcMain.on）
 │   │   ├── workers/         # strategyWorker(worker_threads 计算线程) + protocol(通信协议)
-│   │   ├── services/        # dataService / strategyService / schedulerService / computeService(Worker调度) / sectorService(板块)
+│   │   ├── services/        # dataService / strategyService / schedulerService / computeService(Worker调度) / sectorService(板块) / billboardService(龙虎榜·东财)
 │   │   └── main.ts
 │   ├── preload/             # contextBridge 暴露 quantApi
 │   ├── renderer/            # Vue3 渲染进程
 │   │   └── src/
 │   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / Watchlist(我的自选) / StrategyConfig / Backtest / StockDetail / Settings / About
-│   │       ├── components/  # SignalTag / StockCard / KLineChart / ScoreRadar / EquityChart
+│   │       ├── components/  # SignalTag / StockCard / KLineChart / ScoreRadar / EquityChart / ChipChart(筹码峰) / BillboardPanel(龙虎榜)
 │   │       ├── utils/       # market.ts（行情表纯函数：涨跌配色/格式化/排序/统计，可离线单测）
 │   │       ├── stores/      # Pinia
 │   │       ├── api/         # 类型安全 quantApi 封装
@@ -89,6 +92,8 @@ quantpilot/
 │   ├── scoring.ts           # 7 因子评分分解（板块轴支持真实板块涨幅注入）
 │   ├── backtest.ts          # 通用回测器（T+1/手续费/滑点/止损/止盈，无未来函数）
 │   ├── limitup.ts           # 涨停池（连板/N天M板，严格涨跌停口径）
+│   ├── sentiment.ts         # 市场情绪看板（涨跌停/连板/情绪温度）
+│   ├── chip.ts              # 筹码分布估算（v0.9.21：三角分布+换手衰减，纯 TS 可单测）
 │   ├── sentiment.ts         # 市场情绪（情绪温度/涨跌家数/连板分布，纯本地算）
 │   ├── xlsx.ts              # 零依赖 xlsx 生成器（手写 ZIP+XML，供回测导出）
 │   ├── MaBullish.ts         # 均线多头 + 量能确认
