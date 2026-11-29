@@ -25,7 +25,7 @@ export function maSeries(
   );
 }
 
-/** 指数移动平均（Wilder/RMA 风格：以首 period 均值作种子） */
+/** 标准 EMA（通达信口径）：首 period 均值作种子 + k=2/(n+1)；Wilder 平滑（k=1/n）见 dmi() */
 export function ema(values: number[], period: number): (number | null)[] {
   const out: (number | null)[] = new Array(values.length).fill(null);
   if (period <= 0 || values.length === 0) return out;
@@ -156,12 +156,19 @@ export function dmi(bars: DailyBar[], period = 14): DmiResult {
   return { plusDI, minusDI, adx: adxArr };
 }
 
-/** 量比：当日成交量 / 近 maPeriod 日平均成交量 */
+/**
+ * 量比：当日成交量 / 过去 maPeriod 日平均成交量（**不含当日**）。
+ * 审计修复（2026-11-29）：原实现分母含当日，放量被自身稀释——
+ * 前 4 日均量 100、今日 1000 时原式得 1000/280=3.57，正确口径应为 1000/80=12.5，
+ * 低估 3.5 倍直接让 1.4/1.6 的放量阈值形同虚设。现按通达信 VOL 比口径改分母。
+ */
 export function volumeRatio(bars: DailyBar[], maPeriod = 5): number {
-  if (bars.length < 2) return 0;
-  const volMa = lastDefined(sma(bars.map((b) => b.volume), maPeriod)) ?? 0;
-  const last = bars[bars.length - 1].volume;
-  return volMa > 0 ? last / volMa : 0;
+  const n = bars.length;
+  if (n < maPeriod + 1) return 0;
+  let sum = 0;
+  for (let i = n - 1 - maPeriod; i < n - 1; i++) sum += bars[i].volume;
+  const volMa = sum / maPeriod;
+  return volMa > 0 ? bars[n - 1].volume / volMa : 0;
 }
 
 /** 涨跌幅（基于昨收） */
@@ -192,11 +199,26 @@ export function isOneWordLimitUp(bar: DailyBar, pct = 0.095): boolean {
   );
 }
 
-/** 统计 [start, end] 闭区间内涨停次数 */
+/** 统计 [start, end] 闭区间内涨停次数（宽松版，保留兼容） */
 export function countLimitUp(bars: DailyBar[], start: number, end: number, pct = 0.095): number {
   let c = 0;
   for (let i = Math.max(0, start); i <= Math.min(bars.length - 1, end); i++) {
     if (isLimitUp(bars[i], pct)) c++;
+  }
+  return c;
+}
+
+/** 严格版涨停计数（审计修复：按每根 bar 的日期算板块阈值，兼容 ST 新规时点切换） */
+export function countLimitUpStrict(
+  bars: DailyBar[],
+  start: number,
+  end: number,
+  ratioOf: (bar: DailyBar) => number,
+): number {
+  let c = 0;
+  for (let i = Math.max(0, start); i <= Math.min(bars.length - 1, end); i++) {
+    const b = bars[i]!;
+    if (isLimitUpStrict(b, ratioOf(b))) c++;
   }
   return c;
 }
@@ -228,16 +250,23 @@ export function annualizedVolatility(bars: DailyBar[], period = 20): number {
 // 涨停池（v0.9.0）：交易所口径的严格涨停判定 + MACD 指标
 // ---------------------------------------------------------------------------
 
-/** 涨停幅度上限：sh.60/sz.00 主板 10%、sz.30 创业板 20%、sh.688 科创板 20%、名称含 ST 一律 5% */
-export function limitUpRatio(code: string, name: string): number {
-  if (name.includes('ST')) return 0.05;
+/**
+ * 涨停幅度上限（审计修复 2026-11-29：板块优先，修掉 ST 误判）。
+ * - 北交所 bj.*：30%（含 ST）
+ * - 创业板 sz.30* / 科创板 sh.68*：20%（注册制下风险警示股同为 20%，不再先判 ST）
+ * - 主板风险警示（名称含 ST）：2025-06-27 前 5%，之后按新规 10%
+ * - 其余主板：10%
+ */
+export function limitUpRatio(code: string, name: string, date = ''): number {
+  if (code.startsWith('bj.')) return 0.3;
   if (code.startsWith('sz.3') || code.startsWith('sh.68')) return 0.2;
+  if (name.includes('ST')) return date && date >= '2025-06-27' ? 0.1 : 0.05;
   return 0.1;
 }
 
 /** 跌停幅度上限（与涨停对称；主板非 ST 10%，ST 5%，创业/科创 20%） */
-export function limitDownRatio(code: string, name: string): number {
-  return limitUpRatio(code, name);
+export function limitDownRatio(code: string, name: string, date = ''): number {
+  return limitUpRatio(code, name, date);
 }
 
 /**
@@ -250,9 +279,11 @@ export function limitDownRatio(code: string, name: string): number {
 export function isLimitUpStrict(bar: DailyBar, ratio: number): boolean {
   if (bar.preClose <= 0) return false;
   const limitPrice = Math.round(bar.preClose * (1 + ratio) * 100) / 100;
-  // 上界护栏（v0.9.1）：收盘价不可能高于涨停价（前复权漂移最多差 round 的半分钱）。
-  // 缺这条时，ST 名称时点错位会把 +6%/+10% 的普通上涨误标成 5% 涨停（2026-09-30 实证 7 只假阳性）
-  if (bar.close > limitPrice + 0.005 + 1e-9) return false;
+  // 上界护栏（v0.9.24 审计修复）：原用绝对 0.005 元，与规则 B 的相对 0.0018 口径不一致——
+  // 低价股（preClose≈2）时 0.0018 仅对应 0.0036 元 < 0.005，规则 B 永远走不到。
+  // 改为相对口径 ratio + 0.002：既拦住「ST 名称错位把 +6% 误判成 5% 涨停」的假阳性，
+  // 又不受前复权绝对价位缩放影响。
+  if (bar.close / bar.preClose - 1 > ratio + 0.002 + 1e-9) return false;
   if (bar.close >= limitPrice - 1e-9) return true;
   // 规则 B：比率兜底（复权漂移 ≤ 0.005/pre ≈ 0.0015，取 0.0018 留裕量）
   const chg = bar.close / bar.preClose - 1;
@@ -263,8 +294,8 @@ export function isLimitUpStrict(bar: DailyBar, ratio: number): boolean {
 export function isLimitDownStrict(bar: DailyBar, ratio: number): boolean {
   if (bar.preClose <= 0) return false;
   const limitPrice = Math.round(bar.preClose * (1 - ratio) * 100) / 100;
-  // 下界护栏（v0.9.1）：与涨停对称——跌幅超过上限半个分钱以上不可能是跌停价
-  if (bar.close < limitPrice - 0.005 - 1e-9) return false;
+  // 下界护栏（v0.9.24 审计修复）：与涨停对称改相对口径（原绝对 0.005 元对低价股失衡）
+  if (bar.close / bar.preClose - 1 < -(ratio + 0.002) - 1e-9) return false;
   return bar.close <= limitPrice + 1e-9;
 }
 
@@ -326,8 +357,56 @@ export function macd(bars: DailyBar[], fast = 12, slow = 26, signal = 9): MacdRe
 }
 
 /**
- * K 线重采样：每 step 根合并为一根（周线 step≈5，月线 step≈21）。
- * open=首根开盘，close=末根收盘，high/low 取区间极值，量/额累加。用于多周期共振。
+ * 按自然周/月聚合 K 线（审计修复 2026-11-29）。
+ * 原 resample(bars, 5/21) 按固定根数切块，遇节假日「周线」会永久漂移；
+ * 且 preClose 取块内首根昨收，导致聚合后涨跌幅基准错乱。本函数按 ISO 周 / 自然月分组，
+ * 每块的 preClose 取上一聚合块的 close，保证序列连续。
+ * 末块（当前未走完的周/月）仍然保留——它的 close 就是最新价，实时判定需要它；
+ * 但调用方应知悉其「未完成」属性，不宜对单根末块做方向断言。
+ */
+export function resampleCalendar(bars: DailyBar[], unit: 'week' | 'month'): DailyBar[] {
+  const out: DailyBar[] = [];
+  if (bars.length === 0) return out;
+  const keyOf = (date: string): string => {
+    if (unit === 'month') return date.slice(0, 7);
+    const d = new Date(`${date.slice(0, 10)}T00:00:00Z`);
+    const weekday = d.getUTCDay();
+    d.setUTCDate(d.getUTCDate() + (weekday === 0 ? -6 : 1 - weekday));
+    return d.toISOString().slice(0, 10); // 该周周一的日期作为 key
+  };
+  let chunk: DailyBar[] = [];
+  let curKey = keyOf(bars[0]!.date);
+  const flush = (): void => {
+    if (chunk.length === 0) return;
+    const last = chunk[chunk.length - 1]!;
+    out.push({
+      date: last.date,
+      open: chunk[0]!.open,
+      high: Math.max(...chunk.map((b) => b.high)),
+      low: Math.min(...chunk.map((b) => b.low)),
+      close: last.close,
+      volume: chunk.reduce((s, b) => s + b.volume, 0),
+      amount: chunk.reduce((s, b) => s + b.amount, 0),
+      preClose: out.length > 0 ? out[out.length - 1]!.close : chunk[0]!.preClose,
+    });
+  };
+  for (const b of bars) {
+    const k = keyOf(b.date);
+    if (k !== curKey) {
+      flush();
+      chunk = [];
+      curKey = k;
+    }
+    chunk.push(b);
+  }
+  flush();
+  return out;
+}
+
+/**
+ * K 线重采样（旧版：按固定根数切块，保留兼容）。
+ * open=首根开盘，close=末根收盘，high/low 取区间极值，量/额累加。
+ * ⚠️ 审计发现节假日周会漂移；趋势判定请改用 resampleCalendar。
  */
 export function resample(bars: DailyBar[], step: number): DailyBar[] {
   const out: DailyBar[] = [];

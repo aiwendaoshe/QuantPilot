@@ -149,6 +149,10 @@ export interface SentimentSnapshot {
   /** 全市场当日总成交量（股）与总成交额（元）；amount 多为 0 时为 null（源不提供，诚实） */
   totalVolume: number;
   totalAmount: number | null;
+  /** 有成交额标的占比 0~1；=null 表示当日无样本。totalAmount 只覆盖这部分标的，UI 应标明 */
+  amountCoverage: number | null;
+  /** 昨日涨停数据缺失、情绪分用了中性 5 分填充（v0.9.24 审计修复） */
+  scorePartial: boolean;
   /** 情绪温度 0~100（详见 sentiment.ts 打分口径） */
   score: number;
   /** 温度档位：冰点/偏冷/中性/偏热/过热 */
@@ -222,7 +226,7 @@ export interface ChipDistributionResult {
   code: string;
   /** 基准交易日（最后一根 K 线日期） */
   date: string;
-  /** 基准收盘价（后复权口径，与 K 线一致） */
+  /** 基准收盘价（前复权 qfq 口径，与 K 线一致） */
   currentPrice: number;
   /** 筹码档位（按价格升序） */
   bins: ChipBin[];
@@ -232,8 +236,10 @@ export interface ChipDistributionResult {
   avgCost: number;
   /** 90% 筹码成本区间 [low, high] */
   range90: { low: number; high: number };
-  /** 90% 集中度 = (high-low)/(high+low)，越小越集中 */
+  /** 90% 集中度 = 1 - (high-low)/(high+low)，**越大越集中**（v0.9.24 审计修复，原方向相反） */
   concentration90: number;
+  /** 90% 相对宽度 = (high-low)/(high+low)，越大越分散（原 concentration90 的值，保留口径） */
+  width90: number;
   /** 最大筹码峰价位 */
   mainPeakPrice: number;
   /** 参与计算的 K 线根数 */
@@ -353,8 +359,10 @@ export interface TrendAnalysisResult {
   code: string;
   date: string;
   cycles: CycleAssessment[];
-  /** 共振度 0~100 */
+  /** 方向一致性 0~100（v0.9.24 语义收窄：只表达同向程度，不再混入强度；空头共振同样可得高分） */
   consensus: number;
+  /** 三周期平均强度 0~100（从 consensus 拆出，方向化：多头高/空头低） */
+  strengthAvg: number;
   consensusLabel: string;
   riskReward: RiskReward;
   guard: BeginnerGuard;
@@ -488,8 +496,8 @@ export interface IpcRequestMap {
   'billboard:get': { code: string; limit?: number; date?: string };
   /** v0.9.22 多周期趋势评估：技术状态评估（非未来走势预测） */
   'stock:trend': { code: string };
-  /** v0.9.23 全市场共振排行：Worker 流式扫描，force=true 强制重算 */
-  'ranking:resonance': { force?: boolean };
+  /** v0.9.23 全市场共振排行：Worker 流式扫描，force=true 强制重算；topN/asOf 可选（v0.9.24 补齐链路） */
+  'ranking:resonance': { force?: boolean; topN?: number; asOf?: string };
   'scheduler:get': void;
   'scheduler:set': { config: SchedulerConfig };
   'app:info': void;
@@ -611,8 +619,8 @@ export interface DbStatus {
   barCount: number;
   /** 最后一次写入时间（ISO 字符串） */
   lastUpdate: string | null;
-  /** 见 DataSourceId；判断是否演示数据用 === 'mock' */
-  dataSource: DataSourceId;
+  /** 见 DataSourceId；判断是否演示数据用 === 'mock'。null = 真正空库（尚未拉过数据），不亮演示红标 */
+  dataSource: DataSourceId | null;
   /** K 线起始日期 */
   barFrom: string | null;
   /** K 线截止日期 */

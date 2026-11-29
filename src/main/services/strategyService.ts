@@ -399,7 +399,8 @@ export const strategyService = {
         rows.push({
           strategyId: id as StrategyId,
           name: meta?.name ?? id,
-          signals: r.totalTrades, // 对比表用交易数代表该策略活跃度
+          // 审计修复：signals 用真实命中次数，不再拿 totalTrades 冒充（信号≠成交）
+          signals: r.signalsGenerated ?? r.totalTrades,
           totalTrades: r.totalTrades,
           winRate: r.winRate,
           profitFactor: r.profitFactor,

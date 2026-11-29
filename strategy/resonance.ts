@@ -15,7 +15,7 @@ import type {
   TrendState,
 } from '../src/shared/types/ipc';
 import { analyzeTrend } from './trend';
-import { streamSeries, SQL, clampPool, POOL_HARD_CAP } from './dbPool';
+import { streamSeries, screeningSql, clampPool, POOL_HARD_CAP } from './dbPool';
 
 /** 默认每只票取最近 300 根日线（覆盖长周期 MA250） */
 export const RESONANCE_BARS = 300;
@@ -25,14 +25,16 @@ export const RESONANCE_TOP_N = 200;
 const MIN_BARS = 65;
 
 const METHOD =
-  '每只标的最近 300 根日线（后复权 qfq）跑短 MA5/10/20、中 MA20/30/60、长 MA60/120/250 的状态评估；' +
-  '共振度 = 同向周期数/3×60 + 平均强度×40；' +
+  '每只标的最近 300 根日线（前复权 qfq）跑短 MA5/10/20、中 MA20/30/60、长 MA60/120/250 的状态评估；' +
+  '方向一致性 = 同向周期数/3×100，排行分 = 0.6×方向一致性 + 0.4×平均强度；' +
   '调整分 = 共振度×(100-风险分)/100×赔率因子(0.7~1.0，>2 不加分)×方向权重(偏多 1 / 分歧 0.6 / 偏空 0.3)。' +
   '★方向权重为什么必须有：验证时发现下跌途中的票「偏弱震荡 + 高赔率 + 风险分 0」会霸榜，' +
   '但那是套牢盘上方空间，不是机会；故默认让偏多票优先，偏空票仍可切「方向=偏空」查看（作规避名单）。' +
   '风险分只反映波动/追高/暴涨暴跌，不含基本面与趋势方向风险；ST/*ST 单独标注并按 0.5 降权（涨跌停/退市结构不同）。赔率基于近 60 日高低点，' +
   '长期上升趋势股下方空间会被放大，请结合个股详情看，别单看一个数。' +
-  '样本 <65 根的新股不参与排名；下方空间≈0 时赔率留空（按 0.85 中性因子处理）。全程只用已发生 K 线，无未来函数。';
+  '样本 <65 根的新股不参与排名；下方空间≈0 时赔率留空（按 0.85 中性因子处理）。' +
+  '⚠️ qfq 前复权序列会随未来除权重绘，历史 asOf 回看的绝对价位与当时真实可见数据不一致，' +
+  '涨停判定/支撑压力仅供当前横截面参考。计算本身只用已发生 K 线，无函数级未来数据。';
 
 const DISCLAIMER =
   '本榜是「已发生 K 线」的技术状态横截面，不是未来涨跌预测、不是推荐买入名单，也不构成投资建议。' +
@@ -73,6 +75,11 @@ function toRow(meta: { code: string; name: string; industry: string }, bars: Dai
   const biasFactor = direction === '偏多' ? 1 : direction === '分歧' ? 0.6 : 0.3;
   const isSt = meta.name.includes('ST');
   const stFactor = isSt ? 0.5 : 1;
+  // v0.9.24 审计修复：trend.consensus 语义收窄为「方向一致性」，强度拆到 strengthAvg。
+  // 排行分要恢复原来的综合口径 (0.6×方向 + 0.4×强度)，否则榜单会漂移。
+  const alignment = trend.consensus;
+  const strength = trend.strengthAvg;
+  const composite = 0.6 * alignment + 0.4 * strength;
 
   return {
     code: meta.code,
@@ -82,14 +89,14 @@ function toRow(meta: { code: string; name: string; industry: string }, bars: Dai
     isSt,
     close: trend.riskReward.price,
     changePct,
-    consensus: trend.consensus,
+    consensus: alignment,
     direction,
     states: { short: s.state, mid: m.state, long: l.state },
     strengths: { short: s.strength, mid: m.strength, long: l.strength },
     riskLevel: trend.guard.riskLevel,
     riskScore: trend.guard.riskScore,
     riskAdjusted: Math.round(
-      trend.consensus * ((100 - trend.guard.riskScore) / 100) * rrFactor * biasFactor * stFactor,
+      composite * ((100 - trend.guard.riskScore) / 100) * rrFactor * biasFactor * stFactor,
     ),
     rewardRisk: trend.riskReward.rewardRisk,
     upsidePct: trend.riskReward.upsidePct,
@@ -117,10 +124,11 @@ export function computeResonanceRank(
   let scanned = 0;
   let latestDate = '';
 
+  const scan = screeningSql(asOf);
   streamSeries(
     db,
-    SQL.SCREENING_DESC_SQL,
-    [cap],
+    scan.sql,
+    scan.params(cap),
     (meta, revBars) => {
       scanned++;
       // SQL 按 date DESC 取尾部 300 根 → 反转为升序喂 analyzeTrend

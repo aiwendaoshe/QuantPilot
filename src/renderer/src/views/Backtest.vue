@@ -295,6 +295,15 @@ const gainPct = computed(() =>
         </div>
       </div>
 
+      <!-- 审计修复 v0.9.24：成交真实性口径披露（涨停未买入 / 跌停顺延 / 成本与复权说明） -->
+      <div class="rounded-lg bg-panel2 border border-edge px-3 py-2 text-[11px] text-gray-400 leading-relaxed">
+        <div class="flex flex-wrap gap-x-5 gap-y-1 mb-1">
+          <span>涨停未买入 <b class="text-orange-400">{{ result.unfillableBuys ?? 0 }}</b> 次</span>
+          <span>跌停顺延卖出 <b class="text-orange-400">{{ result.blockedSells ?? 0 }}</b> 次</span>
+        </div>
+        <div v-for="(n, i) in (result.notes ?? [])" :key="i" class="text-gray-500">· {{ n }}</div>
+      </div>
+
       <div class="bg-panel2 border border-edge rounded-xl p-2">
         <EquityChart :result="result" height="380px" />
       </div>

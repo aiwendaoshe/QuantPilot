@@ -2,7 +2,7 @@ import type { DailyBar, StockMeta } from '../src/shared/types/stock';
 import type { Signal } from '../src/shared/types/signal';
 import type { StrategyMeta } from '../src/shared/types/strategy';
 import { StrategyBase } from './StrategyBase';
-import { maSeries, lastDefined, isLimitUp, isOneWordLimitUp } from './indicators';
+import { maSeries, lastDefined, isLimitUpStrict, isOneWordLimitUpStrict, limitUpRatio } from './indicators';
 import { computeBreakdown, weightedScore } from './scoring';
 
 /**
@@ -18,7 +18,7 @@ export class NShapeReversal extends StrategyBase {
     type: 'reversal',
     description: '涨停激活股性后小步调整，均线多头，回踩 MA5 低吸或反包涨停打板。',
     defaultParams: {
-      limitPct: 0.095,
+      limitPct: 0, // 0=自动按板块
       activationWindow: 12,
       maxAdjustDays: 3,
       adjustMax: 0.07,
@@ -31,7 +31,7 @@ export class NShapeReversal extends StrategyBase {
       shrinkRatio: 0.5,
     },
     paramSchema: [
-      { key: 'limitPct', label: '涨停幅度阈值', type: 'number', default: 0.095, min: 0.05, max: 0.21, step: 0.005 },
+      { key: 'limitPct', label: '涨停幅度阈值(0=自动板块)', type: 'number', default: 0, min: 0, max: 0.21, step: 0.005 },
       { key: 'activationWindow', label: '激活窗口(日)', type: 'number', default: 12, min: 5, max: 30, step: 1 },
       { key: 'maxAdjustDays', label: '最大调整(日)', type: 'number', default: 3, min: 1, max: 8, step: 1 },
       { key: 'adjustMax', label: '最大调整幅度', type: 'number', default: 0.07, min: 0.02, max: 0.12, step: 0.01 },
@@ -46,7 +46,9 @@ export class NShapeReversal extends StrategyBase {
 
   generateSignal(bars: DailyBar[], meta: StockMeta): Signal | null {
     const p = (k: string, f: number) => this.getParam<number>(k, f);
-    const limitPct = p('limitPct', 0.095);
+    const limitPctParam = p('limitPct', 0);
+    const ratioOf = (b: DailyBar) =>
+      limitPctParam > 0 ? limitPctParam : limitUpRatio(meta.code, meta.name, b.date);
     const actWin = p('activationWindow', 12);
     const maxAdj = p('maxAdjustDays', 3);
     const adjustMax = p('adjustMax', 0.05);
@@ -57,7 +59,7 @@ export class NShapeReversal extends StrategyBase {
     // 1) 前提：近 activationWindow 日内有涨停激活股性（非一字）
     let actIdx = -1;
     for (let i = n - 1; i >= Math.max(1, n - actWin); i--) {
-      if (isLimitUp(bars[i], limitPct) && !isOneWordLimitUp(bars[i], limitPct)) {
+      if (isLimitUpStrict(bars[i], ratioOf(bars[i])) && !isOneWordLimitUpStrict(bars[i], ratioOf(bars[i]))) {
         actIdx = i;
         break;
       }
@@ -86,7 +88,7 @@ export class NShapeReversal extends StrategyBase {
     let buyPoint = '';
     const ma5 = lastDefined(maSeries(bars, 5));
     const nearMa5 = ma5 !== null && Math.abs(last.close - ma5) / ma5 <= 0.02;
-    const isLimit = isLimitUp(last, limitPct);
+    const isLimit = isLimitUpStrict(last, ratioOf(last));
     if (nearMa5) buyPoint = '回踩MA5低吸';
     else if (isLimit) buyPoint = '反包涨停打板';
     if (!buyPoint) return null;

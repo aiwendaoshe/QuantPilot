@@ -11,7 +11,7 @@
 //     把「能不能赚钱」的不确定性问题，转化为「风险是否可控、赔率是否划算」的决策问题。
 //
 // 无未来函数：所有计算只读取传入 bars 的最后一根及历史，不使用任何未来数据。
-// 价格口径：与本地 K 线一致（后复权 qfq），绝对价位是复权价，相对结构有意义。
+// 价格口径：与本地 K 线一致（前复权 qfq），绝对价位是复权价，相对结构有意义。
 import type { DailyBar } from '../src/shared/types/stock';
 import type {
   CycleKey,
@@ -27,7 +27,9 @@ import { maSeries, lastDefined, slopeUp, annualizedVolatility, pctChange } from 
 const DISCLAIMER =
   '本模块是对「已发生 K 线」的技术状态评估，不是对未来走势的预测，更不构成投资建议。' +
   '短期价格近似随机游走，任何人都无法确定性预知涨跌；支撑/压力与情景区间基于近期高低点与历史波动，' +
-  '仅代表赔率与风险位置参考，不代表价格一定会到达。请自行判断、控制仓位、风险自担。';
+  '仅代表赔率与风险位置参考，不代表价格一定会到达。' +
+  '口径提示：本地为前复权 qfq 数据，序列会随未来除权重绘，绝对价位与当时实盘价不同。' +
+  '请自行判断、控制仓位、风险自担。';
 
 /** 从均线组合判定趋势状态与强度（供三周期共用） */
 function assessFromMA(
@@ -259,14 +261,17 @@ export function analyzeTrend(bars: DailyBar[], code: string): TrendAnalysisResul
   const guard = calcGuard(bars, cycles, rr);
   const scenarios = calcScenarios(bars);
 
-  // 共振度：三周期状态方向一致 + 平均强度
+  // 共振度（审计修复 2026-11-29）：原公式把方向化 strength（多头≈95/空头≈20/横盘50）混进
+  // consensus，导致「三周期共振偏空」也拿 ≈69 分却配「趋势较弱」标签，语义自相矛盾。
+  // 现 consensus 只表达**方向一致性**（0~100），平均强度拆到 strengthAvg 单独字段。
   const bullStates: TrendState[] = ['多头排列', '偏强震荡'];
   const bearStates: TrendState[] = ['空头排列', '偏弱震荡'];
   const bullCount = cycles.filter((c) => bullStates.includes(c.state)).length;
   const bearCount = cycles.filter((c) => bearStates.includes(c.state)).length;
   const sameDir = Math.max(bullCount, bearCount);
   const avgStrength = cycles.reduce((s, c) => s + c.strength, 0) / cycles.length;
-  const consensus = Math.round((sameDir / 3) * 60 + (avgStrength / 100) * 40);
+  const consensus = Math.round((sameDir / 3) * 100);
+  const strengthAvg = Math.round(avgStrength);
   let consensusLabel: string;
   if (bullCount === 3) consensusLabel = '三周期共振偏多，但共振不等于必涨，仍需看风险位置。';
   else if (bearCount === 3) consensusLabel = '三周期共振偏空，趋势较弱，谨慎为上。';
@@ -275,13 +280,14 @@ export function analyzeTrend(bars: DailyBar[], code: string): TrendAnalysisResul
 
   // 一句话总评（状态描述，无买卖指令）
   const states = cycles.map((c) => `${c.label}${c.state}`).join('、');
-  const summary = `${states}；共振度 ${consensus}/100，风险等级「${guard.riskLevel}」。这只是技术状态描述，不是涨跌预测。`;
+  const summary = `${states}；方向一致性 ${consensus}/100（非强弱分），风险等级「${guard.riskLevel}」。这只是技术状态描述，不是涨跌预测。`;
 
   return {
     code,
     date: bars[bars.length - 1].date,
     cycles,
     consensus,
+    strengthAvg,
     consensusLabel,
     riskReward: rr,
     guard,

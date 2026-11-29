@@ -2,7 +2,7 @@ import type { DailyBar, StockMeta } from '../src/shared/types/stock';
 import type { Signal } from '../src/shared/types/signal';
 import type { StrategyMeta } from '../src/shared/types/strategy';
 import { StrategyBase } from './StrategyBase';
-import { maSeries, lastDefined, slopeUp, isLimitDown } from './indicators';
+import { maSeries, lastDefined, slopeUp, isLimitDownStrict, limitDownRatio } from './indicators';
 import { computeBreakdown, weightedScore } from './scoring';
 
 /**
@@ -18,7 +18,7 @@ export class UptrendLimitDown extends StrategyBase {
     type: 'limitdown',
     description: '上升趋势(MA20向上)中现跌停，次日反包收复，阳线站回 MA20。',
     defaultParams: {
-      limitPct: 0.093,
+      limitPct: 0, // 0=自动按板块
       holdDays: 6,
       // 新增：跌停前成交量比 & 最小成交额（数据占位，逻辑后续接）；
       // 注：本版本 UptrendLimitDown 无 marketFilter 参数，无需移除。
@@ -26,7 +26,7 @@ export class UptrendLimitDown extends StrategyBase {
       minAmount: 5e7,
     },
     paramSchema: [
-      { key: 'limitPct', label: '跌停幅度阈值', type: 'number', default: 0.093, min: 0.05, max: 0.21, step: 0.005 },
+      { key: 'limitPct', label: '跌停幅度阈值(0=自动板块)', type: 'number', default: 0, min: 0, max: 0.21, step: 0.005 },
       { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 6, min: 1, max: 30, step: 1 },
       { key: 'volRatio', label: '跌停前量比', type: 'number', default: 0.8, min: 0.3, max: 2, step: 0.1 },
       { key: 'minAmount', label: '最小成交额(元)', type: 'number', default: 5e7, min: 1e7, max: 5e8, step: 1e7 },
@@ -35,10 +35,12 @@ export class UptrendLimitDown extends StrategyBase {
 
   generateSignal(bars: DailyBar[], meta: StockMeta): Signal | null {
     const p = (k: string, f: number) => this.getParam<number>(k, f);
-    const limitPct = p('limitPct', 0.095);
+    const limitPctParam = p('limitPct', 0);
     const n = bars.length;
     if (n < 62) return null;
     const last = bars[n - 1];
+    // 审计修复：默认按板块自动判定（0=自动），显式参数仍可覆盖
+    const ratio = limitPctParam > 0 ? limitPctParam : limitDownRatio(meta.code, meta.name, bars[n - 2].date);
 
     // 上升趋势：MA20 向上
     const ma20Arr = maSeries(bars, 20);
@@ -48,7 +50,7 @@ export class UptrendLimitDown extends StrategyBase {
     // 昨日跌停；跌停前一交易日收盘在 MA20 之上（上升趋势上下文）
     const prevLd = bars[n - 2];
     const beforeLd = bars[n - 3];
-    if (!isLimitDown(prevLd, limitPct)) return null;
+    if (!isLimitDownStrict(prevLd, ratio)) return null;
     if (beforeLd.close <= ma20) return null;
 
     // 今日反包：收盘>跌停日开盘价 且 >跌停日收盘价，阳线，站回 MA20

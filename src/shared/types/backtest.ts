@@ -9,20 +9,31 @@ export interface Trade {
   entryPrice: number;
   exitDate: string;
   exitPrice: number;
-  pnlPct: number; // 收益率（含手续费，未计滑点外成本）
+  pnlPct: number; // 收益率（含双边佣金/滑点/卖出印花税）
+  /** 净盈亏金额（元），审计修复：profitFactor 改用金额而非收益率百分比加总 */
+  netPnl: number;
   holdingDays: number;
-  reason: string; // 'stopLoss' | 'holdTimeout' | 'signalExit'
+  reason: string; // 'stopLoss' | 'takeProfit' | 'holdTimeout' | 'endOfData' | 'endOfRange'
 }
 
 /** 回测参数 */
 export interface BacktestOptions {
   initialCapital: number;
-  commissionRate: number; // 单边手续费率（如 0.0003）
+  /** 单边佣金率，默认万 2.5（0.00025） */
+  commissionRate: number;
+  /** 印花税率，**仅卖出收取**，默认千 1（0.001）。审计修复 2026-11-29：原缺失 */
+  stampTaxRate?: number;
+  /** 最低佣金（元/笔），A 股普遍 5 元。审计修复：原按比例计提在小资金时低估成本 */
+  minCommission?: number;
+  /** 无风险利率（年化，用于夏普），默认 0.02 */
+  riskFreeRate?: number;
   slippage: number; // 滑点（比例，如 0.001）
   stopLossPct: number; // 止损比例（如 0.07）
   takeProfitPct: number; // 止盈比例（0 表示不启用）
   tPlusOne: boolean; // 是否 T+1（A 股默认 true）
   holdDays: number; // 最长持仓天数
+  /** 涨跌停不可成交建模，默认 true。审计修复：涨停买不进、跌停卖不出 */
+  respectLimitUpDown?: boolean;
 }
 
 /** 回测结果 */
@@ -39,6 +50,14 @@ export interface BacktestResult {
   maxDrawdown: number; // 0-1
   sharpe: number;
   totalTrades: number;
+  /** 区间内 generateSignal 实际命中的次数（审计修复：与成交数区分，对比表用它填 signals） */
+  signalsGenerated: number;
+  /** 因涨停封板未能买入的信号数（审计修复：不再静默丢弃） */
+  unfillableBuys: number;
+  /** 因跌停封板顺延卖出的次数 */
+  blockedSells: number;
+  /** 口径提示（T+1/涨跌停建模/qfq 复权披露），UI 原样展示 */
+  notes: string[];
 }
 
 /** 多策略横向对比一行（M5）：同一区间/参数下各跑一次回测的并列结果 */

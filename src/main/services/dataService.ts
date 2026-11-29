@@ -393,7 +393,7 @@ export const dataService = {
     poolCount: number;
     barCount: number;
     lastUpdate: string | null;
-    dataSource: DataSourceId;
+    dataSource: DataSourceId | null;
     barFrom: string | null;
     barTo: string | null;
     poolLimit: number;
@@ -412,7 +412,11 @@ export const dataService = {
     ).c;
     const barCount = (d.prepare('SELECT COUNT(*) c FROM daily').get() as { c: number }).c;
     const lastUpdate = getMeta('lastUpdate');
-    const dataSource = (getMeta('dataSource') as DataSourceId | null) ?? 'mock';
+    // 审计修复 2026-11-29：空库（尚未拉过任何数据）原先被误报为 'mock'，
+    // 导致 UI 亮「演示数据」红标。现改为：有 K 线但无标记才是异常→'mock'；真正空库→null（UI 三态）
+    const rawSource = getMeta('dataSource') as DataSourceId | null;
+    const dataSource: DataSourceId | null =
+      rawSource ?? (barCount > 0 ? 'mock' : null);
     const range = d.prepare('SELECT MIN(date) f, MAX(date) t FROM daily').get() as
       | { f: string | null; t: string | null }
       | undefined;

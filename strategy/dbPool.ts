@@ -137,5 +137,30 @@ export function openPoolDb(dbPath: string): Database {
   return db;
 }
 
+/**
+ * 审计修复 2026-11-29：带 asOf 的选股窗口 SQL。
+ * 原实现先取全库尾部 N 根再 filter(date<=asOf)，当 asOf 远早于最新日时窗口全落在未来 →
+ * 过滤后样本为空/严重不足，历史回看功能实际失效。
+ * 现在 SQL 层就把窗口右界钉在 asOf（空串 = 不限，走原 SQL 保持性能）。
+ * 参数顺序：[cap, asOf, asOf]。
+ */
+const SCREENING_ASOF_DESC_SQL = `
+SELECT s.code AS code, s.name AS name, s.industry AS industry, s.market AS market,
+       d.date AS date, d.open AS open, d.high AS high, d.low AS low, d.close AS close,
+       d.volume AS volume, d.amount AS amount, d.preClose AS preClose
+FROM daily d
+JOIN (SELECT code, name, industry, market
+        FROM stocks WHERE code IN (SELECT DISTINCT code FROM daily)
+        ORDER BY code LIMIT ?) s ON s.code = d.code
+WHERE (? = '' OR d.date <= ?)
+ORDER BY d.code, d.date DESC`;
+
+/** 根据 asOf 选择取数 SQL 与参数（三方共用：选股/情绪/涨停池/共振） */
+export function screeningSql(asOf?: string): { sql: string; params: (cap: number) => unknown[] } {
+  return asOf
+    ? { sql: SCREENING_ASOF_DESC_SQL, params: (cap) => [cap, asOf, asOf] }
+    : { sql: SCREENING_DESC_SQL, params: (cap) => [cap] };
+}
+
 /** 导出 SQL 常量，供 Worker 直接流式计算（避免二次依赖） */
-export const SQL = { SCREENING_DESC_SQL, BACKTEST_ASC_SQL };
+export const SQL = { SCREENING_DESC_SQL, BACKTEST_ASC_SQL, SCREENING_ASOF_DESC_SQL };

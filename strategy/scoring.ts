@@ -50,22 +50,22 @@ export function computeBreakdown(
   const fund = Math.min(100, Math.max(0, Math.round(50 + fundSum * 300)));
 
   // 板块热度（M2）：
-  //  - 有真实板块涨幅：用**板块刻度** ×16 映射（板块日涨跌幅常态 ±0.5~3%，×16 让 ±3% 铺满 0~100，
-  //    分数有区分度）。刻意不用原代理的 ×200——那是给「个股当日涨幅(±1%)」调的，
-  //    套到板块(+2%)上会瞬间打满/打穿 0/100，轴退化成 0/100 二值、失去意义。
-  //  - 无真实板块（未刷新/无归属/回测）：回退原价格派生代理（个股当日涨幅 ×200，保持旧行为）。
+  //  - 有真实板块涨幅：用**板块刻度** ×16 映射（板块日涨跌幅常态 ±0.5~3%，×16 让 ±3% 铺满 0~100）。
+  //  - 无真实板块（未刷新/无归属/回测/历史 asOf）：原代理 ×200 会让个股涨 0.5% 就打满 100，
+  //    轴退化成二值。审计修复（2026-11-29）改为 ×16 与真值同刻度，低置信度由 sectorReal=false 标注。
   const realSector = opts?.sectorChangePct;
   const sector =
     typeof realSector === 'number'
       ? Math.min(100, Math.max(0, Math.round(50 + realSector * 16)))
-      : Math.min(100, Math.max(0, Math.round(50 + pctChange(last.close, last.preClose) * 200)));
+      : Math.min(100, Math.max(0, Math.round(50 + pctChange(last.close, last.preClose) * 16)));
 
   // 技术形态：由策略命中时给出 patternBonus
   const pattern = Math.min(100, Math.max(0, 50 + (opts?.patternBonus ?? 0)));
 
-  // 波动率：越低越好
+  // 波动率：越低越好（审计修复 2026-11-29：原 ×400 让年化 25% 就打 0 分，
+  // 而 A 股个股常态 30%~60%，该因子恒为 0、7 因子实际只剩 6 个 → 改 ×150 保留区分度）
   const vol = annualizedVolatility(bars, 20);
-  const volatility = Math.min(100, Math.max(0, Math.round(100 - vol * 400)));
+  const volatility = Math.min(100, Math.max(0, Math.round(100 - vol * 150)));
 
   // 相对强度：近 20 日收益
   const ret20 = bars.length > 20 ? pctChange(last.close, bars[bars.length - 21].close) : 0;

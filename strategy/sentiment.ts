@@ -17,7 +17,7 @@
 import type { Database } from 'better-sqlite3';
 import type { DailyBar } from '../src/shared/types/stock';
 import type { SentimentResult, SentimentSnapshot, SentimentLevel } from '../src/shared/types/ipc';
-import { streamSeries, SQL, clampPool, POOL_HARD_CAP } from './dbPool';
+import { streamSeries, screeningSql, clampPool, POOL_HARD_CAP } from './dbPool';
 import { isLimitUpStrict, isLimitDownStrict, limitUpRatio } from './indicators';
 
 /** 历史曲线默认回看天数 */
@@ -33,7 +33,7 @@ function classifyDay(
   idx: number,
 ): { isLU: boolean; isLD: boolean; isUp: boolean; isDown: boolean; isFlat: boolean; streak: number; pct: number } {
   const bar = bars[idx] as DailyBar;
-  const ratio = limitUpRatio(code, name);
+  const ratio = limitUpRatio(code, name, bar.date); // 审计修复：按 bar 日期判定 ST 新规时点
   const isLU = isLimitUpStrict(bar, ratio);
   const isLD = isLimitDownStrict(bar, ratio);
   // preClose 缺失时退回前一根 close（与 getSeries/quote 同口径）
@@ -65,9 +65,12 @@ function scoreSentiment(s: {
   const ud = s.up + s.down;
   if (ud > 0) score += (s.up / ud) * 30; // ②
   score += (Math.min(s.maxStreak, 8) / 8) * 20; // ③
-  if (s.yesterdayPerf !== null) { // ④
-    score += Math.max(0, Math.min(10, ((s.yesterdayPerf + 5) / 10) * 10));
-  }
+  // ④ 审计修复：原缺失昨日涨停数据时整段不计分，总分上限降到 90，
+  // 让历史曲线早期/停牌日情绪分系统性偏低一档。现给中性 5 分并标记 partial。
+  score +=
+    s.yesterdayPerf === null
+      ? 5
+      : Math.max(0, Math.min(10, ((s.yesterdayPerf + 5) / 10) * 10));
   const r = Math.round(Math.max(0, Math.min(100, score)));
   const level: SentimentLevel =
     r < 20 ? '冰点' : r < 40 ? '偏冷' : r < 60 ? '中性' : r < 80 ? '偏热' : '过热';
@@ -85,7 +88,7 @@ interface Acc {
 const emptySnapshot = (date: string): SentimentSnapshot => ({
   date, total: 0, up: 0, down: 0, flat: 0, limitUp: 0, limitDown: 0,
   streakDist: {}, maxStreak: 0, totalVolume: 0, totalAmount: null,
-  score: 0, level: '冰点', yesterdayLimitUpPerf: null,
+  score: 0, level: '冰点', yesterdayLimitUpPerf: null, scorePartial: false, amountCoverage: null,
 });
 
 /**
@@ -122,10 +125,11 @@ export function computeSentiment(
   /** 涨停日 -> 该日涨停的 code 集合（供昨日涨停今表现） */
   const luCodesByDate = new Map<string, Set<string>>();
 
+  const scan = screeningSql(asOf);
   streamSeries(
     db,
-    SQL.SCREENING_DESC_SQL,
-    [cap],
+    scan.sql,
+    scan.params(cap),
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // 升序
       for (let i = 0; i < bars.length; i++) {
@@ -195,7 +199,8 @@ export function computeSentiment(
       streakDist, maxStreak: acc.maxStreak,
       totalVolume: acc.volume,
       totalAmount: acc.amountCount > 0 ? acc.amount : null,
-      score, level, yesterdayLimitUpPerf: perf,
+      amountCoverage: acc.total > 0 ? +(acc.amountCount / acc.total).toFixed(4) : null,
+      score, level, yesterdayLimitUpPerf: perf, scorePartial: perf === null,
     };
   });
 

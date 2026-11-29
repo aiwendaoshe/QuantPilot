@@ -6,9 +6,10 @@ import {
   maSeries,
   lastDefined,
   slopeUp,
-  isLimitUp,
-  isOneWordLimitUp,
-  countLimitUp,
+  isLimitUpStrict,
+  isOneWordLimitUpStrict,
+  countLimitUpStrict,
+  limitUpRatio,
 } from './indicators';
 import { computeBreakdown, weightedScore } from './scoring';
 
@@ -27,7 +28,7 @@ export class LimitUpReversal extends StrategyBase {
     description:
       '首板质量过滤 + 回调守住关键位 + 趋势保护，首板后 2-5 日反包时触发。',
     defaultParams: {
-      limitPct: 0.095,
+      limitPct: 0, // 0=自动按板块（ST5%/主板10%/创业科创20%/北交所30%）
       lookback: 5,
       maxPullback: 0.07,
       minOpenGuard: 0.94,
@@ -40,7 +41,7 @@ export class LimitUpReversal extends StrategyBase {
       firstBoardTurnoverMax: 0.15,
     },
     paramSchema: [
-      { key: 'limitPct', label: '涨停幅度阈值', type: 'number', default: 0.095, min: 0.05, max: 0.21, step: 0.005 },
+      { key: 'limitPct', label: '涨停幅度阈值(0=自动板块)', type: 'number', default: 0, min: 0, max: 0.21, step: 0.005 },
       { key: 'lookback', label: '首板观察窗口(日)', type: 'number', default: 5, min: 3, max: 10, step: 1 },
       { key: 'maxPullback', label: '最大回撤', type: 'number', default: 0.07, min: 0.02, max: 0.1, step: 0.01 },
       { key: 'minOpenGuard', label: '开盘价守护', type: 'number', default: 0.94, min: 0.9, max: 0.99, step: 0.01 },
@@ -55,7 +56,10 @@ export class LimitUpReversal extends StrategyBase {
 
   generateSignal(bars: DailyBar[], meta: StockMeta): Signal | null {
     const p = (k: string, f: number) => this.getParam<number>(k, f);
-    const limitPct = p('limitPct', 0.095);
+    // 审计修复：默认 0 = 按每根 bar 的板块/日期自动算真实阈值；>0 为用户显式覆盖
+    const limitPctParam = p('limitPct', 0);
+    const ratioOf = (b: DailyBar) =>
+      limitPctParam > 0 ? limitPctParam : limitUpRatio(meta.code, meta.name, b.date);
     const lookback = p('lookback', 5);
     const maxPullback = p('maxPullback', 0.05);
     const minOpenGuard = p('minOpenGuard', 0.95);
@@ -68,9 +72,9 @@ export class LimitUpReversal extends StrategyBase {
     let boardIdx = -1;
     for (let i = n - 1; i >= 1; i--) {
       const b = bars[i];
-      if (!isLimitUp(b, limitPct)) continue;
-      if (isOneWordLimitUp(b, limitPct)) continue;
-      if (countLimitUp(bars, i - (lookback - 1), i, limitPct) !== 1) continue;
+      if (!isLimitUpStrict(b, ratioOf(b))) continue;
+      if (isOneWordLimitUpStrict(b, ratioOf(b))) continue;
+      if (countLimitUpStrict(bars, i - (lookback - 1), i, ratioOf) !== 1) continue;
       const amp = (b.high - b.low) / b.low;
       if (amp <= 0.03) continue;
       if (b.volume < bars[i - 1].volume * volMult) continue;

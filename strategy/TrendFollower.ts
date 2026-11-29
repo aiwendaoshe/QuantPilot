@@ -2,7 +2,7 @@ import type { DailyBar, StockMeta } from '../src/shared/types/stock';
 import type { Signal } from '../src/shared/types/signal';
 import type { StrategyMeta } from '../src/shared/types/strategy';
 import { StrategyBase } from './StrategyBase';
-import { maSeries, lastDefined, slopeUp, volumeRatio, dmi, resample } from './indicators';
+import { maSeries, lastDefined, slopeUp, volumeRatio, dmi, resampleCalendar } from './indicators';
 import { computeBreakdown, weightedScore } from './scoring';
 
 /**
@@ -94,11 +94,11 @@ export class TrendFollower extends StrategyBase {
     if (!(plusDI > minusDI && adx > this.getParam<number>('adxMin', 25))) return null;
 
     // 多周期共振：周线（必选）+ 月线（数据足够时）
-    const weekly = this.timeFrameAligned(resample(bars, 5));
+    const weekly = this.timeFrameAligned(resampleCalendar(bars, 'week'));
     if (!weekly.bull) return null;
     let tf = '日+周';
     if (n >= 252) {
-      const monthly = this.timeFrameAligned(resample(bars, 21));
+      const monthly = this.timeFrameAligned(resampleCalendar(bars, 'month'));
       if (!monthly.bull) return null;
       tf = '日+周+月';
     }

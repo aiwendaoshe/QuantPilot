@@ -16,13 +16,25 @@ interface RankCache {
 let cache: RankCache | null = null;
 let task: Promise<ResonanceRankResult> | null = null;
 
-function cacheKey(): string {
-  return `${dataService.getStatus().barTo ?? ''}|${dataService.poolLimit()}`;
+/** 审计修复 2026-11-29：与 screenKeyOf 对齐，补全所有影响结果的输入维度 */
+function cacheKey(req?: { topN?: number; asOf?: string }): string {
+  const st = dataService.getStatus();
+  return [
+    st.barTo ?? '',
+    st.barCount ?? 0, // 补 K：同 barTo 下补数/就地修正也会改变结果
+    dataService.poolLimit(),
+    st.dataSource ?? '', // 换源口径
+    st.adjust ?? '', // 复权口径
+    req?.topN ?? '',
+    req?.asOf ?? '',
+  ].join('|');
 }
 
-async function get(req: { force?: boolean } | undefined): Promise<ResonanceRankResult> {
+async function get(
+  req: { force?: boolean; topN?: number; asOf?: string } | undefined,
+): Promise<ResonanceRankResult> {
   const force = req?.force === true;
-  const key = cacheKey();
+  const key = cacheKey(req);
 
   // 并发锁放缓存前：同时点两次只跑一次
   if (task) return task;
@@ -39,6 +51,8 @@ async function get(req: { force?: boolean } | undefined): Promise<ResonanceRankR
       kind: 'resonanceRank',
       dbPath,
       limit,
+      topN: req?.topN,
+      asOf: req?.asOf,
     });
     if (res && res.ok && res.kind === 'resonanceRank') {
       result = res.result;
@@ -52,10 +66,14 @@ async function get(req: { force?: boolean } | undefined): Promise<ResonanceRankR
     // Worker 不可用（打包缺失/异常/超时）→ 主进程同步兜底：同一实现，结果口径一致，只是会卡 UI
     if (!result) {
       log.warn('[resonance] 使用主进程兜底扫描（可能较慢）');
-      result = computeResonanceRank(openPoolDb(dbPath), { limit });
+      result = computeResonanceRank(openPoolDb(dbPath), {
+        limit,
+        topN: req?.topN,
+        asOf: req?.asOf,
+      });
     }
 
-    cache = { key: cacheKey(), result };
+    cache = { key: cacheKey(req), result };
     return result;
   })();
 

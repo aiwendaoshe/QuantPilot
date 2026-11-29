@@ -11,14 +11,14 @@
 //   并限制在 [0.01, 0.35] 防止极端放量把历史一笔抹平。
 //   结论：这是**成本密集区估算**，不是交易所真实持仓分布，只能看趋势/相对位置，不能当精确数据。
 //
-// 价格口径：与本地 K 线一致（后复权 qfq）。后复权会改变绝对价格，筹码峰的「位置」是相对的，
+// 价格口径：与本地 K 线一致（前复权 qfq）。后复权会改变绝对价格，筹码峰的「位置」是相对的，
 // 但「筹码集中在哪段价格、当前价上方/下方各多少」的相对结构不变。
 import type { DailyBar } from '../src/shared/types/stock';
 import type { ChipDistributionResult, ChipBin } from '../src/shared/types/ipc';
 
 const METHOD =
   '本地日K估算：成交量按三角分布摊到当日[最低,最高]价区间（峰在均价），逐日按换手率代理衰减；' +
-  '换手率代理=当日量/近20日均量（本地无流通股本，非真实换手）。价格与K线同为后复权口径。' +
+  '换手率代理=当日量/近20日均量（本地无流通股本，非真实换手）。价格与K线同为前复权口径。' +
   '非交易所逐笔真实筹码，仅供看成本密集区与相对获利盘。';
 
 /** 计算换手率代理序列：volume_i / 近 window 日均量，裁剪到 [0.01, 0.35] */
@@ -137,7 +137,11 @@ export function computeChipDistribution(
       break;
     }
   }
-  const concentration90 = +((high90 - low90) / (high90 + low90)).toFixed(4);
+  // 审计修复 2026-11-29：原 concentration90 = (high-low)/(high+low) 其实是「相对宽度」，
+  // 越大越分散，与字段名「集中度」和 UI 文案相反。现改为真正的集中度 = 1 - 宽度（越大越集中），
+  // 原宽度值另存 width90 保留口径连续性。
+  const width90 = +((high90 - low90) / (high90 + low90)).toFixed(4);
+  const concentration90 = +(1 - width90).toFixed(4);
 
   // 最大筹码峰
   let peakI = 0;
@@ -152,6 +156,7 @@ export function computeChipDistribution(
     avgCost,
     range90: { low: +low90.toFixed(4), high: +high90.toFixed(4) },
     concentration90,
+    width90,
     mainPeakPrice: prices[peakI]!,
     bars: bars.length,
     method: METHOD,

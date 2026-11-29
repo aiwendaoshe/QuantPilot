@@ -16,8 +16,8 @@ import {
   openPoolDb,
   streamSeries,
   loadBacktestPool,
+  screeningSql,
   clampPool,
-  SQL,
   POOL_HARD_CAP,
   SCREEN_BARS,
 } from '../../../strategy/dbPool';
@@ -65,7 +65,13 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
     if (cfg) s.setConfig(cfg);
   }
   // M2：板块当日涨幅热力图（实时选股专用；回测不注入，避免未来函数）
-  const heat = req.dbPath ? sectorHeatMap(openPoolDb(req.dbPath)) : new Map<string, number>();
+  // 审计修复（2026-11-29）：asOf 历史回看时也**禁用**真值注入——
+  // sectors 表只存最新快照，用 T+N 的板块涨幅去评 T 日的 bar 是教科书式未来函数。
+  // 历史回看一律回退 scoring.ts 的价格派生代理值（sectorReal=false，UI 如实标注低置信度）。
+  const heat =
+    req.dbPath && !req.asOf
+      ? sectorHeatMap(openPoolDb(req.dbPath))
+      : new Map<string, number>();
   const withSector = (m: StockMeta): StockMeta =>
     heat.size > 0 ? { ...m, sectorChangePct: heat.get(m.code) ?? null } : m;
   /** 标注该信号的板块轴是否用了真值（供 UI 如实说明） */
@@ -99,10 +105,11 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
   const recent = req.recentBars ?? SCREEN_BARS;
   const asOf = req.asOf;
   const signals: Signal[] = [];
+  const scan = screeningSql(asOf);
   streamSeries(
     db,
-    SQL.SCREENING_DESC_SQL,
-    [cap],
+    scan.sql,
+    scan.params(cap),
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // 逆序取最近 N → 反转为升序
       const slice = asOf ? bars.filter((b) => b.date <= asOf) : bars;

@@ -31,6 +31,9 @@ export function aggregateSignals(input: Signal[]): Signal[] {
       cur.strategyId = sig.strategyId;
       // 雷达图跟随最高分那条策略的 breakdown，避免展示与评分不匹配的旧雷达
       if (sig.breakdown) cur.breakdown = sig.breakdown;
+      // 审计修复：雷达图换了策略，板块真值标记必须同步，否则出现
+      // 「雷达图来自 A 策略、真值标记来自 B 策略」的隐式错配
+      if (sig.sectorReal !== undefined) cur.sectorReal = sig.sectorReal;
     }
     cur.score = Math.max(cur.score, sig.score);
   }

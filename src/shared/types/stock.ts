@@ -5,7 +5,7 @@ import type { SignalMark } from './signal';
 // 供前端从 stock 模块统一取用（KLineChart / chartOptions 均从此导入）
 export type { SignalMark };
 
-/** 单根日 K 线（后复权） */
+/** 单根日 K 线（前复权 qfq） */
 export interface DailyBar {
   date: string; // 'YYYY-MM-DD'
   open: number;

@@ -8,7 +8,7 @@
 import type { Database } from 'better-sqlite3';
 import type { DailyBar } from '../src/shared/types/stock';
 import type { LimitUpRow, LimitUpPoolResult } from '../src/shared/types/ipc';
-import { streamSeries, SQL, clampPool, POOL_HARD_CAP } from './dbPool';
+import { streamSeries, screeningSql, clampPool, POOL_HARD_CAP } from './dbPool';
 import {
   isLimitUpStrict,
   isOneWordLimitUpStrict,
@@ -30,8 +30,6 @@ export function limitUpStreak(
 ): Omit<LimitUpRow, 'industry' | 'amount'> | null {
   // 次新股上市初期无涨跌幅限制（创业板/科创板前 5 日），样本太短直接跳过防误判
   if (barsAsc.length < 6) return null;
-  const ratio = limitUpRatio(code, name);
-
   // asOf 截断：只用 ≤ asOf 的 K 线（无未来函数铁律）
   let end = barsAsc.length - 1;
   if (asOf) {
@@ -40,6 +38,8 @@ export function limitUpStreak(
   }
 
   const bar = barsAsc[end];
+  // 审计修复：ratio 按目标 bar 日期算（ST 新规时点 + 板块），原先在 asOf 截断前用末根日期
+  const ratio = limitUpRatio(code, name, bar.date);
   if (!isLimitUpStrict(bar, ratio)) return null;
 
   // 逐日预计算涨停标记（0..end）
@@ -61,16 +61,16 @@ export function limitUpStreak(
     // 在 [max(left - maxWindow + 1, 0), left - 2] 内向左找第一个涨停日
     // （left-1 若是涨停则 streak 应该更大，与连板回数结果矛盾，跳过）
     let k = -1;
-    const lo = Math.max(left - maxWindow + 1 + (end - left), 0);
-    for (let t = left - 2; t >= lo; t--) {
+    // 审计修复：原式 left-maxWindow+1+(end-left) 化简后恒等于 end-maxWindow+1，
+    // 且 span>maxWindow 是死分支。直接写清窗口左界，保证每轮扩窗都在 maxWindow 内。
+    const lo = Math.max(end - maxWindow + 1, 0);
+    for (let t = Math.min(left - 2, end - 1); t >= lo; t--) {
       if (isLU[t]) {
         k = t;
         break;
       }
     }
     if (k < 0) break;
-    const span = end - k + 1;
-    if (span > maxWindow) break;
     left = k;
   }
   const windowDays = end - left + 1;
@@ -120,7 +120,7 @@ export function finalizeLimitUpPool(
 }
 
 /**
- * 全池扫描涨停池：复用既有 SCREENING_DESC_SQL + streamSeries 流式管道（零新 SQL），
+ * 全池扫描涨停池：复用 screeningSql(asOf) + streamSeries 流式管道，
  * 每只只驻留尾部 LIMITUP_WINDOW_BARS 根，内存有界。
  */
 export function computeLimitUpPool(
@@ -132,10 +132,11 @@ export function computeLimitUpPool(
   const rows: LimitUpRow[] = [];
   let latestDate = '';
 
+  const scan = screeningSql(asOf);
   streamSeries(
     db,
-    SQL.SCREENING_DESC_SQL,
-    [cap],
+    scan.sql,
+    scan.params(cap),
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // 逆序最近 N 根 → 升序
       if (bars.length > 0) {
