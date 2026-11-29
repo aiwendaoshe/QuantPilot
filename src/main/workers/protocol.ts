@@ -10,6 +10,7 @@ import type {
   ResonanceRankResult,
 } from '../../shared/types/ipc';
 import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
+import type { ParamRobustnessConfig, ParamRobustnessResult } from '../../shared/types/paramRobustness';
 
 /**
  * 选股载荷：Worker 直连 SQLite 自己读池（见 dbPool.ts），主进程只传轻量参数，
@@ -101,13 +102,26 @@ export interface WalkForwardPayload {
   pool?: StockSeries[];
 }
 
+/** 参数稳健性热力图载荷（v0.9.26）：Worker 读一次池，网格每格复用跑回测 */
+export interface ParamRobustnessPayload {
+  kind: 'paramRobustness';
+  dbPath?: string;
+  limit?: number;
+  strategyId: StrategyId;
+  configs?: StrategyConfig[];
+  config: ParamRobustnessConfig;
+  /** 兜底/测试用：主进程已读好的池 */
+  pool?: StockSeries[];
+}
+
 export type WorkerPayload =
   | ScreenerPayload
   | BacktestPayload
   | LimitUpPayload
   | SentimentPayload
   | ResonanceRankPayload
-  | WalkForwardPayload;
+  | WalkForwardPayload
+  | ParamRobustnessPayload;
 
 export type WorkerRequest = WorkerPayload & { id: number };
 
@@ -118,4 +132,5 @@ export type WorkerResponse =
   | { kind: 'sentiment'; id: number; ok: true; result: SentimentResult }
   | { kind: 'resonanceRank'; id: number; ok: true; result: ResonanceRankResult }
   | { kind: 'walkForward'; id: number; ok: true; result: WalkForwardResult }
+  | { kind: 'paramRobustness'; id: number; ok: true; result: ParamRobustnessResult }
   | { id: number; ok: false; error: string };

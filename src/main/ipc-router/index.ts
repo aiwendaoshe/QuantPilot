@@ -9,6 +9,7 @@ import { sectorService } from '../services/sectorService';
 import { billboardService } from '../services/billboardService';
 import { resonanceService } from '../services/resonanceService';
 import { walkForwardService } from '../services/walkForwardService';
+import { paramRobustnessService } from '../services/paramRobustnessService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -28,6 +29,7 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
     strategyService.invalidateScreenCache('data:pullHistory');
     resonanceService.invalidate();
     walkForwardService.clearCache();
+    paramRobustnessService.clearCache();
     return r;
   },
   'data:status': () => dataService.getStatus(),
@@ -133,6 +135,8 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.BACKTEST_SENSITIVITY]: (_e, req) => strategyService.scanSensitivity(req),
   // v0.9.25 walk-forward 样本外检验（滚动窗口 + 双基准，非预测）
   [IPC.WALKFORWARD_RUN]: (_e, req) => walkForwardService.run(req),
+  // v0.9.26 参数稳健性热力图（双参数网格，识别过拟合，非找最优）
+  [IPC.PARAM_ROBUSTNESS_RUN]: (_e, req) => paramRobustnessService.run(req),
 };
 
 export function registerIpcHandlers(): void {

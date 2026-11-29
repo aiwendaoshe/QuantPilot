@@ -27,6 +27,8 @@ export const IPC = {
   BACKTEST_SENSITIVITY: 'backtest:sensitivity',
   /** v0.9.25 walk-forward 样本外检验（滚动窗口 + 双基准，非预测） */
   WALKFORWARD_RUN: 'walkforward:run',
+  /** v0.9.26 参数稳健性热力图（双参数网格，识别过拟合） */
+  PARAM_ROBUSTNESS_RUN: 'paramRobustness:run',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

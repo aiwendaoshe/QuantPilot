@@ -1,0 +1,85 @@
+import log from 'electron-log';
+import { computeService } from './computeService';
+import { dataService } from './dataService';
+import { buildStrategies } from './strategyService';
+import { computeParamRobustness } from '../../../strategy/paramRobustness';
+import { loadBacktestPool, openPoolDb } from '../../../strategy/dbPool';
+import type { StrategyId } from '../../shared/types/signal';
+import type {
+  ParamRobustnessConfig,
+  ParamRobustnessResult,
+} from '../../shared/types/paramRobustness';
+
+/**
+ * 参数稳健性热力图调度（v0.9.26）：N×M 格 × 严格回测，耗时随格数线性增长，
+ * 必须走 Worker；Worker 不可用时回退主进程（会卡界面，日志如实记录）。
+ * 指纹缓存：同一份数据 + 同一组参数重复点直接复用。网格参数与策略参数都进指纹。
+ */
+interface CacheEntry {
+  key: string;
+  result: ParamRobustnessResult;
+}
+
+let cache: CacheEntry | null = null;
+let running: Promise<ParamRobustnessResult> | null = null;
+
+function cacheKey(strategyId: StrategyId, config: ParamRobustnessConfig): string {
+  const status = dataService.getStatus();
+  const params = buildStrategies().find((s) => s.id === strategyId)?.getConfig().params ?? {};
+  return JSON.stringify({
+    strategyId,
+    config,
+    params,
+    barTo: status.barTo ?? '',
+    dataSource: status.dataSource ?? '',
+    poolLimit: dataService.poolLimit(),
+  });
+}
+
+async function compute(
+  strategyId: StrategyId,
+  config: ParamRobustnessConfig,
+): Promise<ParamRobustnessResult> {
+  const strategies = buildStrategies();
+  const configs = strategies.map((s) => s.getConfig());
+  const limit = config.poolLimit ?? dataService.poolLimit();
+  const dbPath = dataService.dbPath();
+
+  const res = await computeService.call({
+    kind: 'paramRobustness',
+    dbPath,
+    limit,
+    strategyId,
+    configs,
+    config,
+  });
+  if (res && res.ok && res.kind === 'paramRobustness') return res.result;
+  if (res && !res.ok) log.warn('[paramRobustness] Worker 计算失败，回退主进程:', res.error);
+
+  const pool = loadBacktestPool(openPoolDb(dbPath), limit);
+  return computeParamRobustness(pool, config);
+}
+
+async function run(req: {
+  strategyId: StrategyId;
+  config: ParamRobustnessConfig;
+}): Promise<ParamRobustnessResult> {
+  if (running) return running;
+  running = (async () => {
+    const key = cacheKey(req.strategyId, req.config);
+    if (cache?.key === key) return cache.result;
+    const result = await compute(req.strategyId, req.config);
+    cache = { key, result };
+    return result;
+  })().finally(() => {
+    running = null;
+  });
+  return running;
+}
+
+export const paramRobustnessService = {
+  run,
+  clearCache(): void {
+    cache = null;
+  },
+};

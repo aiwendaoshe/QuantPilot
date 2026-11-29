@@ -10,7 +10,7 @@
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
 
-> 当前版本：**v0.9.25 · 样本外检验版**（在 v0.9.24 审计修复基础上新增 walk-forward 滚动窗口检验 + 等权/随机双基准 + t 统计量；真实库实证：`maBullish` 样本外 -71.22%、同期等权 +11.18%，明确揭示频繁交易被成本吞噬。详见 [docs/AUDIT_2026-11-29.md](docs/AUDIT_2026-11-29.md)）。
+> 当前版本：**v0.9.26 · 参数稳健性版**（在 v0.9.25 基础上新增双参数网格热力图，用「孤立尖峰 vs 稳定平台」识别过拟合，而非寻找最优参数；真实库实证：多数参数组合在样本内即亏损。详见 [docs/AUDIT_2026-11-29.md](docs/AUDIT_2026-11-29.md)）。
 > 下方「阶段一~七」为历史交付日志，最新功能总览见下节。
 
 ## 快速开始
@@ -29,7 +29,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 
 > 数据说明：首次运行会从公开行情源（腾讯 / 新浪）拉取 A 股日 K 与名单，存于**本机 SQLite，不上传任何数据**。
 
-## 功能总览（v0.9.25）
+## 功能总览（v0.9.26）
 
 ### 行情数据层
 | 能力 | 说明 |
@@ -56,6 +56,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 | **我的自选** | 加自选/移出 + 分组 + 成本价→浮动盈亏（比例，**非券商账户**）+ 信号命中联查 |
 | **回测** | **审计修复版**：严格 T+1（买入当日不可卖）+ 涨跌停不可成交建模（涨停买不进/跌停顺延，按 ST5%/主板10%/创业科创20%/北交所30% 区分）+ 印花税千1仅卖出 + 最低5元佣金 + 区间强平 + 无风险利率夏普；**报告维度**（分年/分月收益、持仓期分布、离场原因、**最大回撤区间**、单笔极值）+ **导出 Excel(.xlsx)**（5 表：摘要/分年/分月/交易明细/权益曲线） |
 | **样本外检验**（v0.9.25） | 顶部导航「样本外检验」→ 按自然月滚动切窗口，逐段严格回测、段末清仓、资金滚动拼净值；对比**等权买入持有**与 **seeded 随机选股**（同撮合器/成本口径，可重复 N 次）双基准；输出逐窗超额、t 统计量、胜窗率与分级结论。Worker 后台计算，界面不卡；同参数同数据命中缓存 |
+| **参数稳健性热力图**（v0.9.26） | 顶部导航「参数稳健性」→ 任选两个参数（回测参数或策略数值参数）各取 2~9 个值构成 N×M 网格，Worker 读一次池逐格跑严格回测；红涨绿跌矩阵 + 悬停看夏普/回撤/交易数；**过拟合诊断**：正收益格占比、收益中位数、最优点落差、好格连通率，自动区分「稳定平台 / 孤立尖峰 / 大面积亏损 / 混合」，诚实标注网格搜索的数据窥探偏差 |
 | **个股详情** | K 线 + 信号标记 + **多周期趋势评估**（v0.9.22，短/中/长周期技术状态 + 共振度 + 支撑压力/赔率 + 小白守护红旗 + 条件情景，**评估非预测**）+ **筹码分布**（v0.9.21，本地 K 线估算的成本峰/获利盘/90%成本区间，ECharts 横向筹码图）+ **龙虎榜**（v0.9.21，东方财富上榜记录与买卖席位 TOP5，可展开/刷新） |
 
 ### 诚实性铁律（贯穿全项目）
@@ -67,6 +68,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 - **趋势评估≠走势预测**：多周期模块只评估「截至最新 K 线的短期/中期/长期技术状态 + 风险收益比」，**明确宣称短期价格不可确定性预测**；每个结论附「依据」，并原样展示免责声明。赔率高只代表上方空间大，不代表划算，UI 结合趋势与风险等级提示。
 - **回测成交真实**（v0.9.24）：涨停封板不买入（记 `unfillableBuys`）、跌停封死顺延卖出（记 `blockedSells`），结果页原样披露；修复前存在当日买当日卖与僵尸成交，修复后收益会下降——这是挤掉虚高后的正确方向。
 - **样本外检验≠策略有效**（v0.9.25）：策略参数固定、没有训练段，检验本质是「滚动稳定性 + 基准对比」，不是教科书意义的训练→测试 walk-forward；窗口数少时 t 统计量功效很低。真实库实证 `maBullish` 样本外 **-71.22%**、同期等权 **+11.18%**、随机选股 -62.60%，6 窗仅 1 窗跑赢（t=-1.25）——软件如实揭短，不粉饰策略。
+- **热力图≠最优参数推荐**（v0.9.26）：全样本网格搜索出的「最优格」天然乐观（数据窥探偏差）。本工具的价值是识别**孤立尖峰**（邻域差、单点突出＝过拟合警讯）与**稳定平台**（好参数连成片＝对参数不敏感），绝不给你一组「能赚钱的参数」。真实库实测 `maBullish` 在 3×3 网格中 0 格盈利，直接判定策略在这段行情失效。
 - **共振排行≠买入推荐**（v0.9.23）：批量榜的排序分对「下跌途中高赔率」「ST/*ST 涨跌停与退市结构」做了显式降权（验证时确实发现偏空票靠高赔率霸榜，已用方向权重 0.3 修正）；风险分只覆盖波动/追高/暴涨暴跌，**不含基本面**。榜单默认偏多优先，偏空结果可切换查看作规避名单；任何排名都不代表未来涨跌。
 
 ## 目录结构
@@ -77,12 +79,12 @@ quantpilot/
 │   ├── main/                # Electron 主进程（Node/TS）
 │   │   ├── ipc-router/      # 类型安全 IPC 统一注册（禁止裸 ipcMain.on）
 │   │   ├── workers/         # strategyWorker(worker_threads 计算线程) + protocol(通信协议)
-│   │   ├── services/        # dataService / strategyService / schedulerService / computeService(Worker调度) / sectorService(板块) / billboardService(龙虎榜·东财) / resonanceService(共振排行·缓存) / walkForwardService(样本外检验·缓存)
+│   │   ├── services/        # dataService / strategyService / schedulerService / computeService(Worker调度) / sectorService(板块) / billboardService(龙虎榜·东财) / resonanceService(共振排行·缓存) / walkForwardService(样本外检验·缓存) / paramRobustnessService(热力图·缓存)
 │   │   └── main.ts
 │   ├── preload/             # contextBridge 暴露 quantApi
 │   ├── renderer/            # Vue3 渲染进程
 │   │   └── src/
-│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / ResonanceRank(共振排行) / Watchlist(我的自选) / StrategyConfig / Backtest / WalkForward(样本外检验) / StockDetail / Settings / About
+│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / ResonanceRank(共振排行) / Watchlist(我的自选) / StrategyConfig / Backtest / WalkForward(样本外检验) / ParamRobustness(参数稳健性) / StockDetail / Settings / About
 │   │       ├── components/  # SignalTag / StockCard / KLineChart / ScoreRadar / EquityChart / ChipChart(筹码峰) / BillboardPanel(龙虎榜) / TrendPanel(多周期趋势)
 │   │       ├── utils/       # market.ts（行情表纯函数：涨跌配色/格式化/排序/统计，可离线单测）
 │   │       ├── stores/      # Pinia
@@ -103,6 +105,7 @@ quantpilot/
 │   ├── trend.ts             # 多周期趋势评估（v0.9.22：短/中/长技术状态+共振+赔率+小白守护，评估非预测）
 │   ├── resonance.ts         # 全市场共振排行（v0.9.23：Worker 流式扫 5000+ 只，风险/赔率/方向加权，非预测）
 │   ├── walkForward.ts       # 样本外检验（v0.9.25：滚动窗口 + 等权/随机双基准 + t 统计量，seeded 可复现）
+│   ├── paramRobustness.ts   # 参数稳健性热力图（v0.9.26：双参数网格 + 过拟合诊断，复用一次读池）
 │   ├── sentiment.ts         # 市场情绪（情绪温度/涨跌家数/连板分布，纯本地算）
 │   ├── xlsx.ts              # 零依赖 xlsx 生成器（手写 ZIP+XML，供回测导出）
 │   ├── MaBullish.ts         # 均线多头 + 量能确认

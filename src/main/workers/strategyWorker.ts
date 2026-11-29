@@ -13,6 +13,7 @@ import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../..
 import { computeSentiment } from '../../../strategy/sentiment';
 import { computeResonanceRank } from '../../../strategy/resonance';
 import { runWalkForward } from '../../../strategy/walkForward';
+import { runParamRobustness } from '../../../strategy/paramRobustness';
 import {
   openPoolDb,
   streamSeries,
@@ -208,10 +209,38 @@ function handleWalkForward(
   return runWalkForward(strat, pool, req.config);
 }
 
+/** 参数稳健性热力图（v0.9.26）：Worker 读一次池，网格每格复用跑回测 */
+function handleParamRobustness(
+  req: Extract<WorkerRequest, { kind: 'paramRobustness' }>,
+): ReturnType<typeof runParamRobustness> {
+  const strat = allStrategies().find((s) => s.id === req.strategyId);
+  if (!strat) throw new Error(`未知策略: ${req.strategyId}`);
+  if (req.configs) {
+    const cfg = req.configs.find((c) => c.id === req.strategyId);
+    if (cfg) strat.setConfig(cfg);
+  }
+  let pool: StockSeries[];
+  if (req.pool) {
+    pool = req.pool;
+  } else {
+    if (!req.dbPath) throw new Error('[worker] 热力图请求既未提供 pool 也未提供 dbPath');
+    pool = loadBacktestPool(openPoolDb(req.dbPath), req.limit ?? 0);
+  }
+  return runParamRobustness(strat, pool, req.config);
+}
+
 function handle(req: WorkerRequest): WorkerResponse {
   try {
     if (req.kind === 'walkForward') {
       return { kind: 'walkForward', id: req.id, ok: true, result: handleWalkForward(req) };
+    }
+    if (req.kind === 'paramRobustness') {
+      return {
+        kind: 'paramRobustness',
+        id: req.id,
+        ok: true,
+        result: handleParamRobustness(req),
+      };
     }
     if (req.kind === 'resonanceRank') {
       return { kind: 'resonanceRank', id: req.id, ok: true, result: handleResonanceRank(req) };
