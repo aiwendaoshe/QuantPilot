@@ -12,6 +12,7 @@
  */
 import type {
   JournalEntry,
+  JournalSource,
   JournalSourceFilter,
   ReviewRow,
   ExcessBin,
@@ -20,6 +21,10 @@ import type {
   AttributionGroup,
   AttributionResult,
   JournalAttribution,
+  RollingPoint,
+  RollingTrend,
+  SourceComparisonRow,
+  SourceComparison,
 } from '../src/shared/types/signalJournal';
 
 /** 服务层查库后填好的「一条信号的事后事实」；纯函数不再读盘 */
@@ -304,6 +309,227 @@ export function buildAttribution(rows: ReviewRow[], minSample: number): JournalA
   };
 }
 
+// ---------------------------------------------------------------------------
+// v0.9.30 · 按时间的批次表现 + live / replay 口径对比（纯函数，零 IO）
+//
+// 两个函数都只吃记分卡已经算好的 ReviewRow[]，不碰任何行情 / 数据库。
+// 刻意不做的事（延续「非预测 / 非投资建议 / 小白守护」）：
+//   - 滚动趋势绝不把各批次累加成净值 / 累计收益曲线（最易被误读成「策略在赚钱」）；
+//   - 按 asOf 时间升序、live→replay 固定序，绝不按表现重排；
+//   - 样本不足 minSample 明确标注、不下结论；
+//   - 早 / 晚两段对比只是描述，绝不给「软件可信度变好 / 变差」的方向性外推或评级；
+//   - 口径对比明确两类样本不能比高低，并把「replay 稀释真实记录」用真实占比点破。
+// ---------------------------------------------------------------------------
+
+/** 取一组 rows 里真正参与统计的超额序列（reviewed 且超额有效） */
+function reviewedExcessOf(rows: ReviewRow[]): number[] {
+  return rows
+    .filter((r) => r.status === 'reviewed' && r.excess !== null && Number.isFinite(r.excess))
+    .map((r) => r.excess as number);
+}
+
+/**
+ * 按基准交易日 asOf 分桶，逐批给事后表现。
+ * 这是「每一批冻结信号各自的结果」，彼此独立、不累加、按时间升序。
+ */
+export function buildRollingTrend(
+  rows: ReviewRow[],
+  minSample: number,
+  sourceFilter: JournalSourceFilter,
+): RollingTrend {
+  const buckets = new Map<string, ReviewRow[]>();
+  for (const r of rows) {
+    const arr = buckets.get(r.asOf);
+    if (arr) arr.push(r);
+    else buckets.set(r.asOf, [r]);
+  }
+  // 时间升序，刻意不按表现重排
+  const asOfKeys = [...buckets.keys()].sort();
+
+  const points: RollingPoint[] = asOfKeys.map((asOf) => {
+    const group = buckets.get(asOf)!;
+    const excess = reviewedExcessOf(group);
+    const n = excess.length;
+    let pending = 0;
+    let invalid = 0;
+    for (const r of group) {
+      if (r.status === 'pending') pending += 1;
+      else if (r.status === 'invalid') invalid += 1;
+    }
+    return {
+      asOf,
+      sample: n,
+      pending,
+      invalid,
+      avgExcess: mean(excess),
+      medianExcess: median(excess),
+      winRate: n > 0 ? excess.filter((x) => x > 0).length / n : null,
+      sufficient: n >= minSample,
+    };
+  });
+
+  const withData = points.filter((p) => p.sample > 0);
+  const sufficientBuckets = withData.filter((p) => p.sufficient).length;
+
+  // 早 / 晚两段「批次等权」对比：只对有到期样本的批次按时间切半
+  let earlyAvgExcess: number | null = null;
+  let lateAvgExcess: number | null = null;
+  let earlyLateDelta: number | null = null;
+  if (withData.length >= 2) {
+    const half = Math.floor(withData.length / 2);
+    const earlyVals = withData
+      .slice(0, half)
+      .map((p) => p.avgExcess)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const lateVals = withData
+      .slice(half)
+      .map((p) => p.avgExcess)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    earlyAvgExcess = mean(earlyVals);
+    lateAvgExcess = mean(lateVals);
+    if (earlyAvgExcess !== null && lateAvgExcess !== null) {
+      earlyLateDelta = lateAvgExcess - earlyAvgExcess;
+    }
+  }
+
+  let observation: string;
+  if (points.length === 0) {
+    observation = '当前筛选下没有任何冻结记录，暂时没有批次可看。';
+  } else if (withData.length === 0) {
+    observation = `共 ${points.length} 个基准日批次，但都还没有到期的可统计样本（窗口未到期或数据缺失），`
+      + '暂时画不出任何事后结果。';
+  } else {
+    const posBuckets = withData.filter((p) => (p.avgExcess ?? 0) > 0).length;
+    const negBuckets = withData.filter((p) => (p.avgExcess ?? 0) < 0).length;
+    const dir =
+      earlyLateDelta === null
+        ? '批次数量不足以做早晚两段对比'
+        : earlyLateDelta > 0.005
+          ? `后半段批次等权平均超额比前半段高 ${fmtPP(earlyLateDelta)}`
+          : earlyLateDelta < -0.005
+            ? `后半段批次等权平均超额比前半段低 ${fmtPP(Math.abs(earlyLateDelta))}`
+            : '前半段与后半段批次等权平均超额基本相近';
+    observation = `共 ${points.length} 个基准日批次，其中 ${withData.length} 个有到期样本、`
+      + `${sufficientBuckets} 个达到 ${minSample} 条门槛；这些批次里平均超额为正的 ${posBuckets} 个、为负的 ${negBuckets} 个。`
+      + `按时间切成前后两段看：${dir}。`
+      + '这只是把「已经发生的批次」摆出来描述，样本通常很薄、随机波动大，'
+      + '既不能据此判断软件可信度正在变好还是变差，更不能外推到未来。';
+  }
+
+  const caveat =
+    '这一栏是「每一批冻结信号各自的事后结果」，各批次彼此独立，'
+    + '刻意不累加成净值 / 累计收益曲线 —— 一旦连成曲线，很容易被误读成「策略一直在赚钱」。'
+    + '柱子按基准日时间顺序排列（不按表现重排），样本不足门槛的批次会单独标注、不下结论。'
+    + '早期与近期批次的对比纯属事后描述，行情阶段、样本数、启用策略都不同，'
+    + '不存在「软件越用越准 / 越来越差」这种可以外推的趋势；本栏不构成投资建议、不预测未来走势。';
+
+  const method =
+    '把已复盘的 ReviewRow 按基准交易日 asOf 分桶，每桶只统计 reviewed 且超额有效的样本，'
+    + '算该批的到期样本数、平均 / 中位超额、跑赢比例；pending（未到期）与 invalid（数据缺失）单列计数、不进统计。'
+    + '批次按 asOf 升序输出，样本数 < minSample 的批次标 sufficient=false。'
+    + '早 / 晚两段对比只对有到期样本的批次按时间切半，各段取「批次等权」的平均超额（不是按条数加权），'
+    + '两段之差仅作描述，不做显著性检验、不给方向性结论。收益口径与记分卡完全一致：库内前复权收盘、相对全市场等权、不含交易成本。';
+
+  return {
+    sourceFilter,
+    points,
+    minSample,
+    bucketsWithData: withData.length,
+    sufficientBuckets,
+    earlyAvgExcess,
+    lateAvgExcess,
+    earlyLateDelta,
+    observation,
+    caveat,
+    method,
+  };
+}
+
+/**
+ * live / replay 口径差异对比：把两类样本单列，并用真实占比点破「replay 稀释真实记录」。
+ * 记分卡上方的总平均超额是两类**混合**算的，这里明确告诉用户该以谁为准。
+ */
+export function buildSourceComparison(
+  rows: ReviewRow[],
+  minSample: number,
+  sourceFilter: JournalSourceFilter,
+): SourceComparison {
+  const makeRow = (source: JournalSource): SourceComparisonRow => {
+    const group = rows.filter((r) => r.source === source);
+    const excess = reviewedExcessOf(group);
+    const n = excess.length;
+    let pending = 0;
+    let invalid = 0;
+    for (const r of group) {
+      if (r.status === 'pending') pending += 1;
+      else if (r.status === 'invalid') invalid += 1;
+    }
+    const avgExcess = mean(excess);
+    const tStat = tStatOf(excess);
+    const verdict = verdictOf(n, minSample, avgExcess, tStat);
+    return {
+      source,
+      label: source === 'live' ? 'live · 真实记录' : 'replay · 历史重放',
+      total: group.length,
+      reviewed: n,
+      pending,
+      invalid,
+      avgExcess,
+      medianExcess: median(excess),
+      winRate: n > 0 ? excess.filter((x) => x > 0).length / n : null,
+      tStat,
+      verdict,
+      verdictLabel: VERDICT_LABEL[verdict],
+    };
+  };
+  // 固定 live → replay 顺序（即便某类为 0 条也保留该行，如实展示「没有被这类稀释」）
+  const resultRows: SourceComparisonRow[] = [makeRow('live'), makeRow('replay')];
+  const reviewedTotal = resultRows.reduce((a, r) => a + r.reviewed, 0);
+  const liveRow = resultRows[0]!;
+  const replayRow = resultRows[1]!;
+  const liveShare = reviewedTotal > 0 ? liveRow.reviewed / reviewedTotal : null;
+  const replayShare = reviewedTotal > 0 ? replayRow.reviewed / reviewedTotal : null;
+
+  let dilutionNote: string;
+  if (reviewedTotal === 0) {
+    dilutionNote = '当前筛选下还没有到期的可统计样本，谈不上稀释；先按真实节奏积累记录再回来看。';
+  } else {
+    const lp = fmtPct(liveShare, 1);
+    const rp = fmtPct(replayShare, 1);
+    if (replayRow.reviewed === 0) {
+      dilutionNote = '记分卡上方的「平均超额」目前全部来自 live（软件当时真实给出的结果）：'
+        + `到期样本 ${reviewedTotal} 条里 live ${liveRow.reviewed} 条（${lp}）、replay 0 条。`
+        + '总账没有被事后重建样本稀释，这是最干净的可证伪记录。';
+    } else {
+      dilutionNote = '记分卡上方的「平均超额」是把 live 与 replay 混在一起算的：'
+        + `当前到期样本 ${reviewedTotal} 条里，live ${liveRow.reviewed} 条（${lp}）、`
+        + `replay ${replayRow.reviewed} 条（${rp}）。`
+        + 'replay 是用历史数据事后重建、不是软件当时真的推荐过，占比越高，总账越被诊断样本稀释 / 主导。'
+        + '要看软件真实 track record，请把上方「来源」切到「仅 live」再看一遍记分卡，别把混合总账当成真实业绩。';
+    }
+    if (sourceFilter !== 'all') {
+      dilutionNote += `（当前已按「${sourceFilter === 'live' ? '仅 live' : '仅 replay'}」筛选，上面的占比只针对该筛选下的样本。）`;
+    }
+  }
+
+  const caveat =
+    'live 与 replay 是两种口径不同的样本，刻意单列对比、绝不直接比高低：'
+    + 'live 是软件在那一刻真实给出的选股结果（含实时板块真值），是唯一可证伪的真实 track record；'
+    + 'replay 是拿历史数据事后重建的，禁用板块真值以防未来函数，含幸存者偏差与固定参数偏差，'
+    + '它不是「软件当年真的推荐过」，看着跑赢或跑输都不能用来证明策略好坏。'
+    + '把两类混在一张记分卡里算总平均会污染真实记录，因此这里给出各自占比；'
+    + `两组结论都复用保守档位（样本不足 ${minSample} 条恒为「证据不足」）。`
+    + '本栏不构成投资建议、不预测未来走势。';
+
+  const method =
+    '把已复盘的 ReviewRow 按来源切成 live / replay 两组（固定 live→replay 顺序，不按表现重排），'
+    + '每组分别统计冻结总数、到期样本、pending / invalid、平均 / 中位超额、跑赢比例、t 统计，'
+    + '并复用记分卡的保守结论档位。再按两组到期样本数算出各自在「混合总账」里的占比，'
+    + '生成带真实数字的稀释警告。收益口径与记分卡完全一致，不含交易成本。';
+
+  return { sourceFilter, rows: resultRows, liveShare, replayShare, dilutionNote, caveat, method };
+}
+
 /**
  * 汇总一页「可证伪的记分卡」。
  * 所有结论只用已到期、数据齐全的 reviewed 样本；pending/invalid 一律单列不进统计。
@@ -520,5 +746,7 @@ export function buildSignalJournalReview(input: BuildReviewInput): SignalJournal
     method,
     disclaimer,
     attribution: buildAttribution(rows, minSample),
+    rolling: buildRollingTrend(rows, minSample, sourceFilter),
+    sourceComparison: buildSourceComparison(rows, minSample, sourceFilter),
   };
 }

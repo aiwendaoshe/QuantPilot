@@ -165,6 +165,10 @@ export interface SignalJournalReview {
   disclaimer: string;
   /** v0.9.29 分组归因（按策略 / 评分区间 / 来源切片；非排行榜、非推荐） */
   attribution: JournalAttribution;
+  /** v0.9.30 按时间的批次表现（滚动记分卡；非净值曲线、非预测、样本不足标注） */
+  rolling: RollingTrend;
+  /** v0.9.30 live / replay 口径差异对比（防 replay 稀释真实记录，带真实占比的稀释警告） */
+  sourceComparison: SourceComparison;
 }
 
 /** 冻结 / 批量重放返回 */
@@ -277,4 +281,97 @@ export interface AutoFreezeStatus {
   totalWritten: number;
   /** 诚实说明（UI 原样展示） */
   note: string;
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.30 · 按时间的批次表现（滚动记分卡）
+//
+// ⚠️ 刻意不做的事（延续「非预测 / 非投资建议 / 小白守护」）：
+//   - 这些点是「每一批冻结信号各自的事后结果」，彼此独立，
+//     **绝不累加成一条净值 / 累计收益曲线**（那样最容易被误读成「策略在赚钱」）；
+//   - 按 asOf 时间升序排列，不按表现重排；
+//   - 每批样本不足 minSample 明确标注 sufficient=false，不下任何结论；
+//   - 早/晚两段对比只是把已发生样本切成两半做**描述**，
+//     绝不给「软件可信度变好/变差」的方向性外推或评级。
+// ---------------------------------------------------------------------------
+
+/** 一个基准交易日那一批冻结信号的事后表现 */
+export interface RollingPoint {
+  asOf: string;
+  /** 该批到期且数据齐全、真正参与统计的条数 */
+  sample: number;
+  /** 该批未到期 / 数据缺失条数（单列，不进统计） */
+  pending: number;
+  invalid: number;
+  avgExcess: number | null;
+  medianExcess: number | null;
+  winRate: number | null;
+  /** sample >= minSample 才为 true；样本不足的点刻意标注，不下结论 */
+  sufficient: boolean;
+}
+
+export interface RollingTrend {
+  /** 当前来源筛选（切到「仅 live / 仅 replay」时如实标注统计范围） */
+  sourceFilter: JournalSourceFilter;
+  /** 按 asOf 升序（时间正序）；刻意不按表现重排、更不累加成净值 */
+  points: RollingPoint[];
+  /** 与记分卡一致的最小样本门槛 */
+  minSample: number;
+  /** 有到期样本的批次数 */
+  bucketsWithData: number;
+  /** 样本达标的批次数 */
+  sufficientBuckets: number;
+  /** 前半段 / 后半段各批次平均超额的「批次等权」均值（纯描述，样本极薄） */
+  earlyAvgExcess: number | null;
+  lateAvgExcess: number | null;
+  /** 后半 - 前半（小数）；仅作已发生样本的两段对比，不是趋势预测 */
+  earlyLateDelta: number | null;
+  /** 纯描述性观察，明确「不外推 / 不能据此判断未来」 */
+  observation: string;
+  /** 醒目提醒（UI 原样展示） */
+  caveat: string;
+  method: string;
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.30 · live / replay 口径差异对比（防 replay 稀释真实记录）
+//
+// 记分卡上方的「平均超额」是把 live 与 replay **混在一起**算的。
+// 本节把两类样本单列对比，并用真实占比数字点明：
+//   - 只有 live 是软件当时真实给出的结果（可证伪的真实 track record）；
+//   - replay 是事后重建、含幸存者与固定参数偏差，占比越高越稀释 / 主导总账；
+//   - 两类**不能直接比高低**（replay 看着好不等于策略好，反之亦然）。
+// ---------------------------------------------------------------------------
+
+export interface SourceComparisonRow {
+  source: JournalSource;
+  label: string;
+  /** 该来源冻结总条数 */
+  total: number;
+  /** 到期且数据齐全、真正参与统计的条数 */
+  reviewed: number;
+  pending: number;
+  invalid: number;
+  avgExcess: number | null;
+  medianExcess: number | null;
+  winRate: number | null;
+  tStat: number | null;
+  /** 复用记分卡保守结论档位：样本不足恒 insufficient */
+  verdict: TrackVerdict;
+  verdictLabel: string;
+}
+
+export interface SourceComparison {
+  /** 当前来源筛选 */
+  sourceFilter: JournalSourceFilter;
+  /** 固定 live → replay 顺序 */
+  rows: SourceComparisonRow[];
+  /** 记分卡总账里 live / replay 到期样本占比（0~1）；null=无到期样本 */
+  liveShare: number | null;
+  replayShare: number | null;
+  /** 稀释 / 污染警告，带真实数字（UI 醒目展示） */
+  dilutionNote: string;
+  /** 口径差异核心提醒（UI 原样展示） */
+  caveat: string;
+  method: string;
 }

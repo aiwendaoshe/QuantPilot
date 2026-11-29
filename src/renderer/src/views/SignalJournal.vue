@@ -14,6 +14,7 @@ import type {
   AutoFreezeStatus,
   AttributionDimension,
   AttributionResult,
+  RollingPoint,
 } from '@shared/types/signalJournal';
 
 const result = ref<SignalJournalReview | null>(null);
@@ -48,6 +49,9 @@ const currentAttribution = computed<AttributionResult | null>(
   () => result.value?.attribution.dimensions.find((d) => d.dimension === attributionTab.value) ?? null,
 );
 
+// v0.9.30 按时间的批次表现：图 / 表只显示最近 24 个基准日，避免长期积累后 x 轴挤爆
+const rollingPoints = computed<RollingPoint[]>(() => result.value?.rolling.points.slice(-24) ?? []);
+
 const horizon = ref(20);
 const sourceFilter = ref<JournalSourceFilter>('all');
 const from = ref('');
@@ -71,6 +75,7 @@ async function refresh(): Promise<void> {
     });
     await nextTick();
     renderChart();
+    renderRollingChart();
     // 自动冻结状态与记分卡一起刷新（冻结/重放/清空后状态可能变化）
     void loadAutoFreeze();
   } catch (e) {
@@ -182,13 +187,81 @@ function renderChart(): void {
   chart.resize();
 }
 
+// v0.9.30 按时间的批次表现：每个基准日一根柱（批次独立、刻意不连成净值曲线）
+// 红=该批平均跑赢等权 / 绿=平均跑输；样本不足门槛的柱淡色 + 灰描边，零线为「与等权持平」。
+const rollingChartEl = ref<HTMLDivElement | null>(null);
+let rollingChart: echarts.ECharts | null = null;
+
+function renderRollingChart(): void {
+  const pts = rollingPoints.value;
+  if (!rollingChartEl.value) return;
+  if (!rollingChart) rollingChart = echarts.init(rollingChartEl.value);
+  const option: EChartsOption = {
+    backgroundColor: 'transparent',
+    animation: false,
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: '#1a212e',
+      borderColor: '#2a3342',
+      textStyle: { color: '#e2e8f0' },
+    },
+    grid: { left: 54, right: 18, top: 16, bottom: 54 },
+    xAxis: {
+      type: 'category',
+      data: pts.map((p) => p.asOf),
+      axisLine: { lineStyle: { color: '#2a3342' } },
+      axisLabel: { color: '#94a3b8', fontSize: 10, rotate: 40 },
+    },
+    yAxis: {
+      type: 'value',
+      name: '平均超额 %',
+      nameTextStyle: { color: '#94a3b8', fontSize: 10 },
+      axisLabel: { color: '#94a3b8', fontSize: 10 },
+      splitLine: { lineStyle: { color: '#2a3342' } },
+    },
+    series: [
+      {
+        name: '该批平均超额',
+        type: 'bar',
+        barMaxWidth: 34,
+        data: pts.map((p) => {
+          const v = p.avgExcess === null ? 0 : p.avgExcess * 100;
+          return {
+            value: Number(v.toFixed(2)),
+            itemStyle: {
+              color: v >= 0 ? '#ef4444' : '#22c55e',
+              opacity: p.sufficient ? 0.95 : 0.32,
+              borderColor: p.sufficient ? 'transparent' : '#94a3b8',
+              borderWidth: p.sufficient ? 0 : 1.5,
+            },
+          };
+        }),
+        markLine: {
+          silent: true,
+          symbol: 'none',
+          lineStyle: { color: '#64748b', type: 'dashed', width: 1 },
+          data: [{ yAxis: 0 }],
+        },
+      },
+    ],
+  };
+  rollingChart.setOption(option, true);
+  rollingChart.resize();
+}
+
 watch(
   () => result.value,
-  () => void nextTick(renderChart),
+  () =>
+    void nextTick(() => {
+      renderChart();
+      renderRollingChart();
+    }),
 );
 onBeforeUnmount(() => {
   chart?.dispose();
   chart = null;
+  rollingChart?.dispose();
+  rollingChart = null;
 });
 
 // ---- 展示辅助 ----
@@ -474,6 +547,124 @@ const lastFreezeLabel = computed(() => {
           <span class="text-red-400">红 = 跑赢等权</span> · <span class="text-green-400">绿 = 跑输等权</span>（A 股涨红跌绿习惯）。
           只统计已到期且数据齐全的 {{ result.summary.reviewed }} 条；未到期与数据缺失不进图。
         </p>
+      </section>
+
+      <!-- v0.9.30 按时间的批次表现：滚动记分卡，非净值曲线、非预测 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <div class="flex items-center gap-3 flex-wrap mb-2">
+          <h2 class="text-sm font-semibold text-gray-200">
+            按时间的批次表现 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.30</span>
+          </h2>
+          <span class="ml-auto text-[11px] text-gray-500">
+            共 {{ result.rolling.points.length }} 个基准日 · 有到期样本 {{ result.rolling.bucketsWithData }} 个 ·
+            达标 {{ result.rolling.sufficientBuckets }} 个（门槛 {{ result.rolling.minSample }} 条）
+            <template v-if="result.rolling.points.length > rollingPoints.length"> · 图 / 表仅显示最近 {{ rollingPoints.length }} 个</template>
+            <template v-if="result.rolling.sourceFilter !== 'all'"> · 当前筛选 {{ result.rolling.sourceFilter === 'live' ? '仅 live' : '仅 replay' }}</template>
+          </span>
+        </div>
+
+        <div class="rounded-lg border border-amber-500/35 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300/90 leading-relaxed mb-3">
+          <b>这不是净值 / 累计收益曲线。</b>每根柱子是「那一天冻结的一批信号」各自的事后平均超额，批次彼此独立、按时间顺序排列、
+          <b class="text-amber-200">刻意不累加、不连成净值线</b>（连成线最容易被误读成「策略一直在赚钱」）。
+          颜色偏淡、带灰色描边的柱子 = 该批样本不足 {{ result.rolling.minSample }} 条，不下结论。{{ result.rolling.caveat }}
+        </div>
+
+        <div ref="rollingChartEl" class="w-full h-[240px]"></div>
+        <p class="text-[11px] text-gray-500 px-1 mt-1 mb-2 leading-relaxed">
+          纵轴 = 该批信号 {{ result.horizon }} 个交易日后相对全市场等权的平均超额（%）。
+          <span class="text-red-400">红 = 该批平均跑赢</span> · <span class="text-green-400">绿 = 平均跑输</span>（A 股涨红跌绿）。
+          零线 = 与等权基准持平；淡色柱为样本不足、仅作展示。
+        </p>
+        <p class="text-[11px] text-sky-300/90 px-1 mb-3 leading-relaxed">· 观察：{{ result.rolling.observation }}</p>
+
+        <div v-if="rollingPoints.length" class="overflow-auto max-h-[260px]">
+          <table class="w-full text-xs whitespace-nowrap">
+            <thead class="text-gray-400 sticky top-0 bg-panel2">
+              <tr class="border-b border-edge">
+                <th class="py-1.5 text-left">基准日</th>
+                <th class="text-center">到期样本</th>
+                <th class="text-center">未到期 / 缺失</th>
+                <th class="text-center">平均超额</th>
+                <th class="text-center">中位超额</th>
+                <th class="text-center">跑赢比例</th>
+                <th class="text-left">样本达标</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="p in rollingPoints" :key="p.asOf" class="border-b border-edge/50">
+                <td class="py-1.5 text-gray-300">{{ p.asOf }}</td>
+                <td class="text-center text-gray-300">{{ p.sample }}</td>
+                <td class="text-center text-gray-500">{{ p.pending }} / {{ p.invalid }}</td>
+                <td class="text-center font-medium" :class="excessClass(p.avgExcess)">{{ p.sample ? pct(p.avgExcess) : '—' }}</td>
+                <td class="text-center" :class="excessClass(p.medianExcess)">{{ p.sample ? pct(p.medianExcess) : '—' }}</td>
+                <td class="text-center" :class="p.winRate !== null && p.winRate > 0.5 ? 'text-red-400' : 'text-gray-400'">{{ pct(p.winRate, 1) }}</td>
+                <td class="text-left">
+                  <span
+                    class="text-[10px] px-1.5 py-0.5 rounded border"
+                    :class="p.sufficient ? 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10' : 'border-amber-500/35 text-amber-300/90 bg-amber-500/5'"
+                  >{{ p.sufficient ? '达标' : '样本不足' }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="text-xs text-gray-500 py-4 text-center">还没有任何基准日批次。冻结或重放之后，这里会按时间列出每一批信号的事后结果。</p>
+        <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ result.rolling.method }}</p>
+      </section>
+
+      <!-- v0.9.30 live / replay 口径差异对比：防 replay 稀释真实记录 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <div class="flex items-center gap-3 flex-wrap mb-2">
+          <h2 class="text-sm font-semibold text-gray-200">
+            live / replay 口径对比 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.30</span>
+          </h2>
+          <span class="ml-auto text-[11px] text-gray-500">
+            到期样本占比 live {{ pct(result.sourceComparison.liveShare, 1) }} / replay {{ pct(result.sourceComparison.replayShare, 1) }}
+            <template v-if="result.sourceComparison.sourceFilter !== 'all'"> · 当前筛选 {{ result.sourceComparison.sourceFilter === 'live' ? '仅 live' : '仅 replay' }}</template>
+          </span>
+        </div>
+
+        <div class="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200/95 leading-relaxed mb-3">
+          <b>⚠ 稀释警告：</b>{{ result.sourceComparison.dilutionNote }}
+        </div>
+
+        <div class="overflow-auto">
+          <table class="w-full text-xs whitespace-nowrap">
+            <thead class="text-gray-400">
+              <tr class="border-b border-edge">
+                <th class="py-1.5 text-left">来源</th>
+                <th class="text-center">冻结总数</th>
+                <th class="text-center">到期样本</th>
+                <th class="text-center">未到期 / 缺失</th>
+                <th class="text-center">平均超额</th>
+                <th class="text-center">中位超额</th>
+                <th class="text-center">跑赢比例</th>
+                <th class="text-center">t 统计</th>
+                <th class="text-left">结论</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="g in result.sourceComparison.rows" :key="g.source" class="border-b border-edge/50" :class="g.total === 0 ? 'opacity-50' : ''">
+                <td class="py-1.5">
+                  <span :class="g.source === 'live' ? 'text-sky-300' : 'text-amber-300'">{{ g.label }}</span>
+                  <span v-if="g.total === 0" class="ml-1.5 text-[10px] text-gray-500">（无记录）</span>
+                </td>
+                <td class="text-center text-gray-300">{{ g.total }}</td>
+                <td class="text-center text-gray-300">{{ g.reviewed }}</td>
+                <td class="text-center text-gray-500">{{ g.pending }} / {{ g.invalid }}</td>
+                <td class="text-center font-medium" :class="groupExcessClass(g.avgExcess)">{{ pct(g.avgExcess) }}</td>
+                <td class="text-center" :class="groupExcessClass(g.medianExcess)">{{ pct(g.medianExcess) }}</td>
+                <td class="text-center" :class="g.winRate !== null && g.winRate > 0.5 ? 'text-red-400' : 'text-gray-400'">{{ pct(g.winRate, 1) }}</td>
+                <td class="text-center text-gray-400">{{ num(g.tStat) }}</td>
+                <td class="text-left">
+                  <span class="text-[10px] px-1.5 py-0.5 rounded border" :class="groupVerdictBadge(g.verdict)">{{ g.verdictLabel }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="text-[11px] text-amber-300/85 mt-2 leading-relaxed">· {{ result.sourceComparison.caveat }}</p>
+        <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ result.sourceComparison.method }}</p>
       </section>
 
       <!-- v0.9.29 分组归因：事后切片，非排行榜、非推荐 -->
