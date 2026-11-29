@@ -295,6 +295,77 @@ export interface BillboardResult {
   fetchedAt: string;
 }
 
+// ---- v0.9.22 多周期趋势评估（技术状态评估，非未来走势预测）----
+/** 周期档位 */
+export type CycleKey = 'short' | 'mid' | 'long';
+/** 趋势状态标签（技术状态，非涨跌预言） */
+export type TrendState = '多头排列' | '偏强震荡' | '横盘震荡' | '偏弱震荡' | '空头排列';
+
+/** 单周期评估结果 */
+export interface CycleAssessment {
+  key: CycleKey;
+  label: string;
+  /** 该周期对应的均线组合与样本（人话，UI 展示） */
+  basis: string;
+  /** 趋势强度 0~100（多头排列且均线向上=高） */
+  strength: number;
+  state: TrendState;
+  /** 依据说明（为什么给这个状态/强度） */
+  detail: string;
+  bars: number;
+}
+
+/** 风险收益位置：基于近期高低点的支撑/压力与赔率 */
+export interface RiskReward {
+  price: number;
+  resistance: number;
+  support: number;
+  /** 上方空间 % */
+  upsidePct: number;
+  /** 下方空间 % */
+  downsidePct: number;
+  /** 风险收益比 = upside/downside；下方≈0 时 null（诚实留空） */
+  rewardRisk: number | null;
+  window: number;
+}
+
+/** 小白守护：风险等级 + 红旗清单 + 仓位纪律 */
+export interface BeginnerGuard {
+  riskLevel: '低' | '中' | '高' | '极高';
+  /** 风险分 0~100（越高越危险） */
+  riskScore: number;
+  /** 触发的红旗，空数组=无明显红旗 */
+  redFlags: string[];
+  /** 仓位纪律建议（保守话术，非投资建议） */
+  discipline: string;
+}
+
+/** 概率情景：以历史波动为尺度的区间估计，明确不是预测 */
+export interface Scenario {
+  name: string;
+  low: number;
+  high: number;
+  note: string;
+}
+
+/** 三周期趋势评估总结果 */
+export interface TrendAnalysisResult {
+  code: string;
+  date: string;
+  cycles: CycleAssessment[];
+  /** 共振度 0~100 */
+  consensus: number;
+  consensusLabel: string;
+  riskReward: RiskReward;
+  guard: BeginnerGuard;
+  scenarios: Scenario[];
+  /** 一句话总评（状态描述，不含买卖指令） */
+  summary: string;
+  /** 免责/口径说明（UI 原样展示） */
+  disclaimer: string;
+  bars: number;
+}
+
 /** 回填模式：full=全量重建 / incremental=增量 / fill-missing=补拉缺失标的（v0.9.2） */
 export type PullMode = 'full' | 'incremental' | 'fill-missing';
 
@@ -358,6 +429,8 @@ export interface IpcRequestMap {
   'stock:chip': { code: string; bins?: number };
   /** v0.9.21 龙虎榜：东财上榜记录 + 买卖席位（可指定日期，缺省最近 N 条） */
   'billboard:get': { code: string; limit?: number; date?: string };
+  /** v0.9.22 多周期趋势评估：技术状态评估（非未来走势预测） */
+  'stock:trend': { code: string };
   'scheduler:get': void;
   'scheduler:set': { config: SchedulerConfig };
   'app:info': void;
@@ -606,6 +679,7 @@ export interface IpcResponseMap {
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;
+  'stock:trend': TrendAnalysisResult | null;
   'scheduler:get': SchedulerConfig;
   'scheduler:set': { ok: boolean };
   'app:info': AppInfo;

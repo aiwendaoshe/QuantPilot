@@ -6,9 +6,10 @@ import KLineChart from '../components/KLineChart.vue';
 import SignalTag from '../components/SignalTag.vue';
 import ChipChart from '../components/ChipChart.vue';
 import BillboardPanel from '../components/BillboardPanel.vue';
+import TrendPanel from '../components/TrendPanel.vue';
 import { SIGNAL_TYPE_LABELS, strategyLabel } from '@shared/constants/strategies';
 import { quantApi } from '../api/quantApi';
-import type { ChipDistributionResult, BillboardResult } from '@shared/types/ipc';
+import type { ChipDistributionResult, BillboardResult, TrendAnalysisResult } from '@shared/types/ipc';
 
 const route = useRoute();
 const store = useStockStore();
@@ -83,13 +84,15 @@ const summary = computed(() => {
     .sort((a, b) => b.n - a.n);
 });
 
-// ---- 筹码分布 / 龙虎榜（v0.9.21）----
+// ---- 筹码分布 / 龙虎榜 / 多周期趋势（v0.9.21~22）----
 const chip = ref<ChipDistributionResult | null>(null);
 const billboard = ref<BillboardResult | null>(null);
 const billboardLoading = ref(false);
+const trend = ref<TrendAnalysisResult | null>(null);
 
 async function loadExtras(c: string): Promise<void> {
   chip.value = await quantApi().invoke('stock:chip', { code: c });
+  trend.value = await quantApi().invoke('stock:trend', { code: c });
   billboardLoading.value = true;
   try {
     billboard.value = await quantApi().invoke('billboard:get', { code: c });
@@ -245,6 +248,18 @@ watch(code, (c) => {
           副图 MACD：DIF（蓝）/ DEA（黄）/ 柱（红=今≥昨，绿=今&lt;昨）；
           K 线下方的红色小三角为涨停日（连板 ≥2 标注「板n」，交易所口径判定）。
         </div>
+      </div>
+
+      <!-- v0.9.22 多周期趋势评估（技术状态，非未来走势预测） -->
+      <div class="bg-panel2 border border-edge rounded-xl p-4">
+        <div class="flex items-center justify-between mb-3">
+          <div class="text-sm font-bold">
+            多周期趋势评估
+            <span class="text-[10px] text-gray-600 font-normal ml-1">短期 / 中期 / 长期 · 当前技术状态</span>
+          </div>
+          <span class="text-[10px] px-1.5 py-0.5 rounded border border-warn/30 text-warn">评估 ≠ 预测 · 不构成投资建议</span>
+        </div>
+        <TrendPanel :result="trend" />
       </div>
 
       <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">

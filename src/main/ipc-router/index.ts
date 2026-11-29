@@ -8,6 +8,7 @@ import { schedulerService } from '../services/schedulerService';
 import { sectorService } from '../services/sectorService';
 import { billboardService } from '../services/billboardService';
 import { computeChipDistribution } from '../../../strategy/chip';
+import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
 import { fitAboutWindow } from '../about';
 import { IPC } from '@shared/constants/channels';
@@ -71,6 +72,12 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   },
   // v0.9.21 龙虎榜：东财真实数据，失败时 error 原样回传（不让 UI 误以为没上榜）
   [IPC.BILLBOARD_GET]: (_e, req) => billboardService.get(req.code, req.limit ?? 10, req.date),
+  // v0.9.22 多周期趋势评估：本地 K 线算技术状态（非预测），取近 300 根足够覆盖长周期均线
+  [IPC.STOCK_TREND]: (_e, req) => {
+    const series = dataService.getSeries(req.code);
+    if (!series) return null;
+    return analyzeTrend(series.bars.slice(-300), req.code);
+  },
   'scheduler:get': () => schedulerService.getConfig(),
   'scheduler:set': (_e, req) => schedulerService.setConfig(req.config),
   'app:info': () => getAppInfo(),

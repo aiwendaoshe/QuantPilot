@@ -30,6 +30,8 @@ export const IPC = {
   STOCK_CHIP: 'stock:chip',
   /** v0.9.21 龙虎榜（东财真实数据） */
   BILLBOARD_GET: 'billboard:get',
+  /** v0.9.22 多周期趋势评估（技术状态，非预测） */
+  STOCK_TREND: 'stock:trend',
   SCHEDULER_GET: 'scheduler:get',
   SCHEDULER_SET: 'scheduler:set',
   SOURCE_CONFIG: 'data:sourceConfig',
