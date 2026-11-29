@@ -1,0 +1,193 @@
+/**
+ * 信号日志与事后复盘（v0.9.28）
+ *
+ * ⚠️ 定位：把软件「说过的话」在 asOf 时点冻结存档（永不回写），事后用真实 K 线逐条回看，
+ * 输出一张**可证伪的记分卡**——回答小白一句话：「这个软件历史上给出的观察信号，
+ * N 个交易日后到底跑赢还是跑输全市场？」
+ *
+ * 五条诚实铁律（与 v0.9.22~0.9.27 一脉相承）：
+ *   ① 只做事后统计，**绝不预测未来**、不给买卖方向、不给仓位指令；
+ *   ② 结论档位刻意不设「可用 / 推荐 / 能赚钱」，最乐观档叫 positive-history，
+ *      并明确「历史有正超额 ≠ 未来能复制 ≠ 买入依据」；
+ *   ③ 未到期（pending）与数据缺失（invalid）单列、绝不悄悄剔除来美化胜率；
+ *   ④ live（软件当时真实给出的结果）与 replay（历史重放重建的结果）**分开标注**——
+ *      replay 不是「软件当时真的推荐过」，存在幸存者/参数偏差，不能冒充真实记录；
+ *   ⑤ 这是**信号层面的价格变化观察**，不含手续费、滑点、T+1、涨跌停不可成交，
+ *      不是可交易收益，实盘只会更差。全部内容非投资建议。
+ */
+
+/** 信号来源：live=冻结当时真实选股结果 / replay=历史重放重建（非真实推荐记录） */
+export type JournalSource = 'live' | 'replay';
+
+/** 来源筛选 */
+export type JournalSourceFilter = 'all' | JournalSource;
+
+/** 冻结入库的一条信号快照（写入后永不回写、永不篡改） */
+export interface JournalEntry {
+  id: number;
+  /** 真实写入时刻（ISO），与 asOf 区分：asOf 是信号基准交易日 */
+  capturedAt: string;
+  /** 信号基准交易日（'YYYY-MM-DD'） */
+  asOf: string;
+  source: JournalSource;
+  code: string;
+  name: string;
+  strategyId: string;
+  signalType: string;
+  /** 触发时的综合评分 0~100（冻结快照，仅用于展示/分层，不参与事后收益计算） */
+  score: number;
+  /** 触发价（冻结快照）；复盘收益一律以库内收盘为准，此值只用于核对 */
+  price: number;
+  /** 触发理由（人类可读，冻结快照） */
+  reason: string;
+}
+
+/** 冻结写入时的入参（比 JournalEntry 多一个 extra_json 原文） */
+export interface JournalInsertRow {
+  capturedAt: string;
+  asOf: string;
+  source: JournalSource;
+  code: string;
+  name: string;
+  strategyId: string;
+  signalType: string;
+  score: number;
+  price: number;
+  reason: string;
+  /** 触发时的 extra 快照 JSON（只存档，不参与统计） */
+  extraJson: string;
+}
+
+/** 单条复盘的判定状态 */
+export type ReviewStatus = 'reviewed' | 'pending' | 'invalid';
+
+/** 单条信号的事后复盘明细 */
+export interface ReviewRow {
+  id: number;
+  asOf: string;
+  source: JournalSource;
+  code: string;
+  name: string;
+  strategyId: string;
+  score: number;
+  /** 冻结时记下的价格 */
+  frozenPrice: number;
+  /** 库内 ≤asOf 的最后一根收盘（收益计算的真实起点） */
+  basePrice: number | null;
+  /** 窗口终点日该股实际取到的收盘 */
+  endPrice: number | null;
+  /** 窗口终点交易日（全市场统一口径） */
+  endDate: string | null;
+  /** 冻结价与库内起点价的相对偏差；null=无法计算 */
+  priceGap: number | null;
+  /** 前向收益（小数，如 0.031 = +3.1%） */
+  forwardReturn: number | null;
+  /** 同期全市场等权收益（小数） */
+  benchmarkReturn: number | null;
+  /** 超额 = forwardReturn - benchmarkReturn */
+  excess: number | null;
+  /** 是否跑赢等权基准（excess > 0） */
+  hit: boolean | null;
+  status: ReviewStatus;
+  /** 状态说明：pending / invalid 的具体原因，reviewed 时为空串 */
+  note: string;
+  reason: string;
+}
+
+/** 超额收益分布的一个分箱（单位 %，供 ECharts 直方图） */
+export interface ExcessBin {
+  label: string;
+  /** 下界（含，%）；-Infinity 用 -100 表示展示下界 */
+  from: number;
+  /** 上界（不含，%）；Infinity 用 100 表示展示上界 */
+  to: number;
+  count: number;
+}
+
+/**
+ * 记分卡结论档位。刻意不设 ready/recommended/profitable 这类可当买入信号的档位：
+ *  - insufficient     到期样本不足，证据不足以下任何结论
+ *  - no-edge          历史上没跑赢等权市场
+ *  - mixed            有正超额但统计上不能排除运气
+ *  - positive-history 历史上有统计显著的正超额（仍绝不等于未来能复制）
+ */
+export type TrackVerdict = 'insufficient' | 'no-edge' | 'mixed' | 'positive-history';
+
+/** 事后复盘整页返回 */
+export interface SignalJournalReview {
+  generatedAt: string;
+  /** 复盘窗口（交易日） */
+  horizon: number;
+  /** 库内最新交易日；null=空库 */
+  latestDate: string | null;
+  sourceFilter: JournalSourceFilter;
+  summary: {
+    /** 冻结总条数（筛选后） */
+    total: number;
+    /** 已到期且数据齐全、真正参与统计的条数 */
+    reviewed: number;
+    /** 窗口未到期，不计入统计 */
+    pending: number;
+    /** 数据缺失（停牌/退市/基准不可算），不计入统计 */
+    invalid: number;
+    /** 冻结价与库内收盘偏差 >1% 的条数（口径核对，仍以库内为准） */
+    priceMismatch: number;
+    avgForward: number | null;
+    medianForward: number | null;
+    avgBenchmark: number | null;
+    avgExcess: number | null;
+    medianExcess: number | null;
+    /** 跑赢等权基准的比例 0~1 */
+    winRate: number | null;
+    bestExcess: number | null;
+    worstExcess: number | null;
+    /** 超额均值的 t 统计（样本标准差，n-1）；n<2 或 sd=0 时为 null */
+    tStat: number | null;
+    /** 参与统计所需的最小到期样本数 */
+    minSample: number;
+  };
+  verdict: TrackVerdict;
+  verdictLabel: string;
+  /** 给小白看的一句话结论（含真实数字，不粉饰） */
+  headline: string;
+  /** 判定依据，逐条摆出扎心数字 */
+  reasons: string[];
+  /** 保守的下一步动作 */
+  whatToDo: string[];
+  histogram: ExcessBin[];
+  /** 逐条明细（按 asOf 降序 → 超额降序） */
+  rows: ReviewRow[];
+  bySource: { live: number; replay: number };
+  byAsOf: { asOf: string; count: number }[];
+  /** 口径披露（UI 原样展示） */
+  notes: string[];
+  method: string;
+  disclaimer: string;
+}
+
+/** 冻结 / 批量重放返回 */
+export interface SnapshotResult {
+  ok: boolean;
+  /** 失败原因；成功为 null */
+  error: string | null;
+  /** 实际采用的信号基准日（live 时是库内最新交易日；replay 时是多个，见 perAsOf） */
+  asOf: string | null;
+  source: JournalSource;
+  written: number;
+  /** 因 UNIQUE(as_of,source,code,strategy_id) 被忽略的条数（重复冻结不会污染统计） */
+  skipped: number;
+  /** 本次涉及的基准日数量 */
+  asOfCount: number;
+  perAsOf: { asOf: string; written: number; skipped: number }[];
+  /** true=Worker 计算成功；false=Worker 不可用（此时应如实失败，不伪造） */
+  worker: boolean;
+  /** 供 UI 提示的一句人话 */
+  message: string;
+}
+
+/** 清空日志返回 */
+export interface JournalClearResult {
+  ok: boolean;
+  deleted: number;
+  error: string | null;
+}

@@ -31,6 +31,11 @@ export const IPC = {
   PARAM_ROBUSTNESS_RUN: 'paramRobustness:run',
   /** v0.9.27 策略健康度总览（只读缓存汇总，非预测） */
   STRATEGY_HEALTH: 'health:strategy',
+  /** v0.9.28 信号日志与事后复盘（冻结 / 重放 / 复盘 / 清空，非预测、非投资建议） */
+  JOURNAL_SNAPSHOT_LIVE: 'journal:snapshotLive',
+  JOURNAL_REPLAY: 'journal:replay',
+  JOURNAL_REVIEW: 'journal:review',
+  JOURNAL_CLEAR: 'journal:clear',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

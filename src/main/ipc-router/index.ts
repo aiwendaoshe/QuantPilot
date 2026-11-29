@@ -11,6 +11,7 @@ import { resonanceService } from '../services/resonanceService';
 import { walkForwardService } from '../services/walkForwardService';
 import { paramRobustnessService } from '../services/paramRobustnessService';
 import { strategyHealthService } from '../services/strategyHealthService';
+import { signalJournalService } from '../services/signalJournalService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -140,6 +141,11 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.PARAM_ROBUSTNESS_RUN]: (_e, req) => paramRobustnessService.run(req),
   // v0.9.27 策略健康度总览（纯读缓存，毫秒级，不触发重算）
   [IPC.STRATEGY_HEALTH]: () => strategyHealthService.get(),
+  // v0.9.28 信号日志与事后复盘（冻结真实记录 / 历史重放 / 复盘 / 二次确认清空）
+  [IPC.JOURNAL_SNAPSHOT_LIVE]: (_e, req) => signalJournalService.snapshotLive(req),
+  [IPC.JOURNAL_REPLAY]: (_e, req) => signalJournalService.snapshotReplay(req),
+  [IPC.JOURNAL_REVIEW]: (_e, req) => signalJournalService.review(req),
+  [IPC.JOURNAL_CLEAR]: (_e, req) => signalJournalService.clear(req),
 };
 
 export function registerIpcHandlers(): void {

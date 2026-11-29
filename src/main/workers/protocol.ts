@@ -114,6 +114,25 @@ export interface ParamRobustnessPayload {
   pool?: StockSeries[];
 }
 
+/**
+ * 信号日志批量历史重放载荷（v0.9.28）。
+ * 为什么不循环调 screener：全市场读一次池约 25 秒，重放 8 个历史日若各扫一次要 3 分钟以上。
+ * 这里让 Worker **只读一次池**，在内存里对每个 asOf 切片分别生成信号，一次扫描产出全部样本。
+ */
+export interface JournalReplayPayload {
+  kind: 'journalReplay';
+  dbPath: string;
+  limit?: number;
+  /** 用户保存的策略配置（与实时选股同一口径） */
+  configs: StrategyConfig[];
+  /** 需要重放的历史基准交易日（升序；服务层从全市场交易日历采样） */
+  asOfList: string[];
+  /** 每只取最近 N 根；必须覆盖「最早 asOf + 策略所需样本(约 250 根)」 */
+  recentBars?: number;
+  /** 每个 asOf 保留的 TOP N 信号 */
+  topN?: number;
+}
+
 export type WorkerPayload =
   | ScreenerPayload
   | BacktestPayload
@@ -121,7 +140,8 @@ export type WorkerPayload =
   | SentimentPayload
   | ResonanceRankPayload
   | WalkForwardPayload
-  | ParamRobustnessPayload;
+  | ParamRobustnessPayload
+  | JournalReplayPayload;
 
 export type WorkerRequest = WorkerPayload & { id: number };
 
@@ -133,4 +153,10 @@ export type WorkerResponse =
   | { kind: 'resonanceRank'; id: number; ok: true; result: ResonanceRankResult }
   | { kind: 'walkForward'; id: number; ok: true; result: WalkForwardResult }
   | { kind: 'paramRobustness'; id: number; ok: true; result: ParamRobustnessResult }
+  | {
+      kind: 'journalReplay';
+      id: number;
+      ok: true;
+      snapshots: { asOf: string; signals: Signal[] }[];
+    }
   | { id: number; ok: false; error: string };

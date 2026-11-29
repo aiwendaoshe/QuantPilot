@@ -1,0 +1,475 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import * as echarts from 'echarts';
+import type { EChartsOption } from 'echarts';
+import { quantApi } from '../api/quantApi';
+import type {
+  JournalClearResult,
+  JournalSourceFilter,
+  ReviewRow,
+  SignalJournalReview,
+  SnapshotResult,
+  TrackVerdict,
+} from '@shared/types/signalJournal';
+
+const result = ref<SignalJournalReview | null>(null);
+const loading = ref(false);
+const errorMsg = ref('');
+const actionMsg = ref('');
+const actionOk = ref(true);
+const busy = ref<'live' | 'replay' | 'clear' | ''>('');
+const clearArmed = ref(false);
+
+const horizon = ref(20);
+const sourceFilter = ref<JournalSourceFilter>('all');
+const from = ref('');
+const to = ref('');
+const stepDays = ref(15);
+const maxPoints = ref(8);
+const topN = ref(30);
+
+function showAction(text: string, ok: boolean): void {
+  actionMsg.value = text;
+  actionOk.value = ok;
+}
+
+async function refresh(): Promise<void> {
+  loading.value = true;
+  errorMsg.value = '';
+  try {
+    result.value = await quantApi().invoke('journal:review', {
+      horizon: horizon.value,
+      source: sourceFilter.value,
+    });
+    await nextTick();
+    renderChart();
+  } catch (e) {
+    errorMsg.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function doLive(): Promise<void> {
+  busy.value = 'live';
+  actionMsg.value = '';
+  try {
+    const r: SnapshotResult = await quantApi().invoke('journal:snapshotLive', { topN: topN.value });
+    showAction(r.message, r.ok);
+    if (r.ok) await refresh();
+  } catch (e) {
+    showAction(`冻结失败：${String(e)}`, false);
+  } finally {
+    busy.value = '';
+  }
+}
+
+async function doReplay(): Promise<void> {
+  busy.value = 'replay';
+  actionMsg.value = '';
+  try {
+    const r: SnapshotResult = await quantApi().invoke('journal:replay', {
+      ...(from.value ? { from: from.value } : {}),
+      ...(to.value ? { to: to.value } : {}),
+      stepDays: stepDays.value,
+      maxPoints: maxPoints.value,
+      topN: topN.value,
+      horizon: horizon.value,
+    });
+    showAction(r.message, r.ok);
+    if (r.ok) await refresh();
+  } catch (e) {
+    showAction(`历史重放失败：${String(e)}`, false);
+  } finally {
+    busy.value = '';
+  }
+}
+
+async function doClear(): Promise<void> {
+  if (!clearArmed.value) {
+    clearArmed.value = true;
+    showAction('再点一次「确认清空」才会真正删除。信号日志是不可重建的真实记录，请谨慎。', false);
+    return;
+  }
+  clearArmed.value = false;
+  busy.value = 'clear';
+  try {
+    const r: JournalClearResult = await quantApi().invoke('journal:clear', { confirm: true });
+    showAction(r.ok ? `已清空 ${r.deleted} 条记录。` : (r.error ?? '未清空'), r.ok);
+    if (r.ok) await refresh();
+  } catch (e) {
+    showAction(`清空失败：${String(e)}`, false);
+  } finally {
+    busy.value = '';
+  }
+}
+
+onMounted(() => void refresh());
+
+// ---- 超额分布直方图：红=跑赢等权基准 / 绿=跑输（A 股习惯，与股价涨跌同色义）----
+const chartEl = ref<HTMLDivElement | null>(null);
+let chart: echarts.ECharts | null = null;
+
+function renderChart(): void {
+  const r = result.value;
+  if (!chartEl.value || !r) return;
+  if (!chart) chart = echarts.init(chartEl.value);
+  const option: EChartsOption = {
+    backgroundColor: 'transparent',
+    animation: false,
+    tooltip: {
+      trigger: 'axis',
+      backgroundColor: '#1a212e',
+      borderColor: '#2a3342',
+      textStyle: { color: '#e2e8f0' },
+    },
+    grid: { left: 48, right: 18, top: 18, bottom: 48 },
+    xAxis: {
+      type: 'category',
+      data: r.histogram.map((b) => b.label),
+      axisLine: { lineStyle: { color: '#2a3342' } },
+      axisLabel: { color: '#94a3b8', fontSize: 10, rotate: 30 },
+    },
+    yAxis: {
+      type: 'value',
+      minInterval: 1,
+      axisLabel: { color: '#94a3b8', fontSize: 10 },
+      splitLine: { lineStyle: { color: '#2a3342' } },
+    },
+    series: [
+      {
+        name: '信号条数',
+        type: 'bar',
+        barMaxWidth: 44,
+        data: r.histogram.map((b) => ({
+          value: b.count,
+          itemStyle: { color: b.from >= 0 ? '#ef4444' : '#22c55e' },
+        })),
+      },
+    ],
+  };
+  chart.setOption(option, true);
+  chart.resize();
+}
+
+watch(
+  () => result.value,
+  () => void nextTick(renderChart),
+);
+onBeforeUnmount(() => {
+  chart?.dispose();
+  chart = null;
+});
+
+// ---- 展示辅助 ----
+function pct(v: number | null | undefined, digits = 2): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return `${(v * 100).toFixed(digits)}%`;
+}
+function num(v: number | null | undefined, digits = 2): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return v.toFixed(digits);
+}
+function fixed(v: number | null | undefined, digits = 2): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return v.toFixed(digits);
+}
+/** 超额为正=红（跑赢），为负=绿（跑输）：中国 A 股习惯 */
+function excessClass(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return 'text-gray-500';
+  return v > 0 ? 'text-red-400' : v < 0 ? 'text-green-400' : 'text-gray-400';
+}
+
+const VERDICT_META: Record<TrackVerdict, { box: string; badge: string }> = {
+  insufficient: {
+    box: 'border-gray-500/45 bg-gray-500/10',
+    badge: 'bg-gray-500/20 text-gray-300 border-gray-500/40',
+  },
+  'no-edge': {
+    box: 'border-green-500/45 bg-green-500/10',
+    badge: 'bg-green-500/20 text-green-300 border-green-500/40',
+  },
+  mixed: {
+    box: 'border-amber-500/45 bg-amber-500/10',
+    badge: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+  },
+  'positive-history': {
+    box: 'border-red-500/45 bg-red-500/10',
+    badge: 'bg-red-500/20 text-red-300 border-red-500/40',
+  },
+};
+const verdictMeta = computed(() =>
+  result.value ? VERDICT_META[result.value.verdict] : VERDICT_META.insufficient,
+);
+
+const shownRows = computed<ReviewRow[]>(() => (result.value ? result.value.rows.slice(0, 200) : []));
+const statCards = computed(() => {
+  const s = result.value?.summary;
+  if (!s) return [];
+  return [
+    { label: '冻结总数', value: String(s.total), sub: `live ${result.value?.bySource.live ?? 0} / replay ${result.value?.bySource.replay ?? 0}`, cls: 'text-gray-200' },
+    { label: '已复盘（参与统计）', value: String(s.reviewed), sub: `门槛 ${s.minSample} 条`, cls: 'text-sky-400' },
+    { label: '未到期 / 数据缺失', value: `${s.pending} / ${s.invalid}`, sub: '均不计入统计', cls: 'text-amber-300' },
+    { label: '平均超额', value: pct(s.avgExcess), sub: `中位数 ${pct(s.medianExcess)}`, cls: excessClass(s.avgExcess) },
+    { label: '跑赢等权比例', value: pct(s.winRate, 1), sub: `最好 ${pct(s.bestExcess)} / 最差 ${pct(s.worstExcess)}`, cls: s.winRate !== null && s.winRate > 0.5 ? 'text-red-400' : 'text-green-400' },
+    { label: '平均前向收益', value: pct(s.avgForward), sub: `同期等权 ${pct(s.avgBenchmark)}`, cls: excessClass(s.avgForward) },
+    { label: '超额 t 统计', value: num(s.tStat), sub: '|t| ≥ 2 才谈得上显著', cls: 'text-gray-200' },
+    { label: '冻结价偏差 >1%', value: String(s.priceMismatch), sub: '收益以库内收盘为准', cls: s.priceMismatch > 0 ? 'text-amber-300' : 'text-gray-400' },
+  ];
+});
+const generatedLabel = computed(() => {
+  if (!result.value) return '';
+  const d = new Date(result.value.generatedAt);
+  return Number.isNaN(d.getTime()) ? result.value.generatedAt : d.toLocaleString('zh-CN');
+});
+</script>
+
+<template>
+  <div class="p-4 space-y-4 max-w-[1400px] mx-auto">
+    <header class="flex items-start justify-between gap-4 flex-wrap">
+      <div>
+        <h1 class="text-xl font-bold">信号日志与事后复盘</h1>
+        <p class="text-xs text-gray-400 mt-1 leading-relaxed">
+          把软件「说过的话」在当天冻结存档（永不回写），等窗口到期后用真实 K 线逐条回看：
+          这批观察信号后来到底跑赢还是跑输全市场？<span class="text-amber-400">这是事后统计，不是涨跌预测，更不是投资建议。</span>
+        </p>
+      </div>
+      <div class="flex items-center gap-3 shrink-0">
+        <span v-if="generatedLabel" class="text-[11px] text-gray-500">复盘于 {{ generatedLabel }}</span>
+        <button
+          class="px-3 py-1.5 rounded-lg border border-panel2 text-sm hover:bg-panel2 disabled:opacity-50"
+          :disabled="loading || busy !== ''"
+          @click="refresh"
+        >{{ loading ? '读取中…' : '刷新复盘' }}</button>
+      </div>
+    </header>
+
+    <div v-if="errorMsg" class="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+      读取失败：{{ errorMsg }}
+    </div>
+
+    <!-- 操作区：冻结 / 重放 / 复盘参数 / 清空 -->
+    <section class="bg-panel2 border border-edge rounded-xl p-3 space-y-3">
+      <div class="flex items-center gap-3 flex-wrap">
+        <button
+          class="px-4 py-1.5 rounded-lg bg-accent text-black font-medium disabled:opacity-50"
+          :disabled="busy !== ''"
+          @click="doLive"
+        >{{ busy === 'live' ? '正在冻结…' : '冻结当前选股信号' }}</button>
+        <span class="text-[11px] text-gray-500 leading-relaxed">
+          把仪表盘上那批<b class="text-gray-300">真实结果</b>存档为 live 记录；命中缓存时毫秒级完成，重复冻结不会灌水。
+        </span>
+      </div>
+
+      <div class="border-t border-edge pt-3">
+        <div class="grid grid-cols-2 md:grid-cols-5 gap-3 text-sm">
+          <label class="flex flex-col gap-1">
+            <span class="text-gray-400 text-xs">重放起始日（留空=约一年前）</span>
+            <input v-model="from" type="date" class="bg-panel border border-edge rounded px-2 py-1.5" />
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-gray-400 text-xs">重放结束日（留空=保证到期）</span>
+            <input v-model="to" type="date" class="bg-panel border border-edge rounded px-2 py-1.5" />
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-gray-400 text-xs">采样间隔（交易日）</span>
+            <input v-model.number="stepDays" type="number" min="5" max="60" step="5" class="bg-panel border border-edge rounded px-2 py-1.5" />
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-gray-400 text-xs">最多采样点数</span>
+            <input v-model.number="maxPoints" type="number" min="2" max="16" class="bg-panel border border-edge rounded px-2 py-1.5" />
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-gray-400 text-xs">每日冻结 TOP N</span>
+            <input v-model.number="topN" type="number" min="10" max="100" step="10" class="bg-panel border border-edge rounded px-2 py-1.5" />
+          </label>
+        </div>
+        <div class="flex items-center gap-3 flex-wrap mt-3">
+          <button
+            class="px-4 py-1.5 rounded-lg border border-panel2 text-sm hover:bg-panel2 disabled:opacity-50"
+            :disabled="busy !== ''"
+            @click="doReplay"
+          >{{ busy === 'replay' ? '正在后台重放（约 30 秒）…' : '生成历史复盘样本' }}</button>
+          <span class="text-[11px] text-gray-500 leading-relaxed">
+            一次读池、多日切片，快速凑够统计样本。<b class="text-amber-300/90">replay 是历史重建，不是软件当时真的推荐过。</b>
+          </span>
+        </div>
+      </div>
+
+      <div class="border-t border-edge pt-3 flex items-center gap-3 flex-wrap text-sm">
+        <label class="flex items-center gap-1.5">
+          <span class="text-gray-400 text-xs">复盘窗口</span>
+          <select v-model.number="horizon" class="bg-panel border border-edge rounded px-2 py-1.5" @change="refresh">
+            <option :value="5">5 个交易日</option>
+            <option :value="10">10 个交易日</option>
+            <option :value="20">20 个交易日</option>
+            <option :value="30">30 个交易日</option>
+            <option :value="60">60 个交易日</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5">
+          <span class="text-gray-400 text-xs">来源</span>
+          <select v-model="sourceFilter" class="bg-panel border border-edge rounded px-2 py-1.5" @change="refresh">
+            <option value="all">全部</option>
+            <option value="live">仅 live（真实记录）</option>
+            <option value="replay">仅 replay（历史重放）</option>
+          </select>
+        </label>
+        <span class="ml-auto"></span>
+        <button
+          class="px-3 py-1.5 rounded-lg border text-xs disabled:opacity-50"
+          :class="clearArmed ? 'border-red-500/50 bg-red-500/10 text-red-300' : 'border-panel2 text-gray-400 hover:bg-panel2'"
+          :disabled="busy !== ''"
+          @click="doClear"
+        >{{ clearArmed ? '确认清空（再点一次）' : '清空日志' }}</button>
+      </div>
+
+      <div
+        v-if="actionMsg"
+        class="text-xs px-3 py-2 rounded-lg border"
+        :class="actionOk ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300' : 'border-amber-500/35 bg-amber-500/5 text-amber-300'"
+      >{{ actionMsg }}</div>
+    </section>
+
+    <template v-if="result">
+      <!-- 结论卡 -->
+      <section class="border rounded-xl p-5" :class="verdictMeta.box">
+        <div class="flex items-start gap-3">
+          <span class="shrink-0 px-2.5 py-1 rounded-lg border text-xs font-bold" :class="verdictMeta.badge">
+            {{ result.verdictLabel }}
+          </span>
+          <div class="min-w-0">
+            <h2 class="text-base font-bold text-gray-100 leading-relaxed">{{ result.headline }}</h2>
+            <p class="text-[11px] text-gray-500 mt-1">
+              窗口 {{ result.horizon }} 个交易日 · 库内最新 {{ result.latestDate ?? '—' }} ·
+              筛选 {{ result.sourceFilter }} · 到期样本 {{ result.summary.reviewed }}/{{ result.summary.total }}
+            </p>
+          </div>
+        </div>
+        <div class="grid md:grid-cols-2 gap-4 mt-4">
+          <div class="bg-panel/60 border border-edge rounded-lg p-3">
+            <div class="text-xs font-semibold text-gray-300 mb-2">判定依据（含真实数字）</div>
+            <ul class="space-y-1.5 text-xs text-gray-400 leading-relaxed">
+              <li v-for="(r, i) in result.reasons" :key="i" class="flex gap-1.5">
+                <span class="text-gray-600 shrink-0">{{ i + 1 }}.</span><span>{{ r }}</span>
+              </li>
+            </ul>
+          </div>
+          <div class="bg-panel/60 border border-edge rounded-lg p-3">
+            <div class="text-xs font-semibold text-gray-300 mb-2">接下来该做什么</div>
+            <ul class="space-y-1.5 text-xs text-gray-400 leading-relaxed">
+              <li v-for="(w, i) in result.whatToDo" :key="i" class="flex gap-1.5">
+                <span class="text-accent shrink-0">→</span><span>{{ w }}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- 指标格 -->
+      <section class="grid grid-cols-2 md:grid-cols-4 gap-2">
+        <div v-for="c in statCards" :key="c.label" class="bg-panel2 border border-edge rounded-lg p-3">
+          <div class="text-[11px] text-gray-500">{{ c.label }}</div>
+          <div class="text-lg font-bold mt-0.5" :class="c.cls">{{ c.value }}</div>
+          <div class="text-[10px] text-gray-500 mt-0.5 truncate" :title="c.sub">{{ c.sub }}</div>
+        </div>
+      </section>
+
+      <!-- 超额分布直方图 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-2">
+        <div ref="chartEl" class="w-full h-[280px]"></div>
+        <p class="text-[11px] text-gray-500 px-2 pb-1 leading-relaxed">
+          横轴 = 单条信号相对全市场等权的超额收益区间，纵轴 = 条数。
+          <span class="text-red-400">红 = 跑赢等权</span> · <span class="text-green-400">绿 = 跑输等权</span>（A 股涨红跌绿习惯）。
+          只统计已到期且数据齐全的 {{ result.summary.reviewed }} 条；未到期与数据缺失不进图。
+        </p>
+      </section>
+
+      <!-- 样本构成 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <h2 class="text-sm font-semibold text-gray-200 mb-2">样本构成（按基准日）</h2>
+        <div v-if="result.byAsOf.length" class="flex flex-wrap gap-2">
+          <span
+            v-for="a in result.byAsOf"
+            :key="a.asOf"
+            class="text-[11px] px-2 py-1 rounded border border-edge bg-panel text-gray-300"
+          >{{ a.asOf }} · {{ a.count }} 条</span>
+        </div>
+        <p v-else class="text-xs text-gray-500">还没有冻结任何信号。先点「冻结当前选股信号」，或用「生成历史复盘样本」凑一批诊断样本。</p>
+      </section>
+
+      <!-- 逐条明细 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-sm font-semibold text-gray-200">逐条复盘明细</h2>
+          <span class="text-[11px] text-gray-500">
+            共 {{ result.rows.length }} 条{{ result.rows.length > shownRows.length ? `，仅显示前 ${shownRows.length} 条` : '' }}
+          </span>
+        </div>
+        <div class="overflow-auto max-h-[460px]">
+          <table class="w-full text-xs whitespace-nowrap">
+            <thead class="text-gray-400 sticky top-0 bg-panel2">
+              <tr class="border-b border-edge">
+                <th class="py-1.5 text-left">基准日</th>
+                <th class="text-left">来源</th>
+                <th class="text-left">代码 / 名称</th>
+                <th class="text-left">策略</th>
+                <th>评分</th>
+                <th>冻结价</th>
+                <th>终点日</th>
+                <th>前向收益</th>
+                <th>等权基准</th>
+                <th>超额</th>
+                <th>状态 / 说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in shownRows" :key="r.id" class="border-b border-edge/50">
+                <td class="py-1.5 text-gray-400">{{ r.asOf }}</td>
+                <td class="text-left">
+                  <span
+                    class="text-[10px] px-1.5 py-0.5 rounded border"
+                    :class="r.source === 'live' ? 'border-sky-500/35 text-sky-300' : 'border-amber-500/35 text-amber-300'"
+                  >{{ r.source }}</span>
+                </td>
+                <td class="text-left">
+                  <span class="text-gray-200">{{ r.name }}</span>
+                  <span class="text-gray-500 ml-1">{{ r.code }}</span>
+                </td>
+                <td class="text-left text-gray-400">{{ r.strategyId }}</td>
+                <td class="text-center text-gray-400">{{ fixed(r.score, 0) }}</td>
+                <td class="text-center text-gray-400">{{ fixed(r.frozenPrice) }}</td>
+                <td class="text-center text-gray-500">{{ r.endDate ?? '—' }}</td>
+                <td class="text-center" :class="excessClass(r.forwardReturn)">{{ pct(r.forwardReturn) }}</td>
+                <td class="text-center text-sky-400">{{ pct(r.benchmarkReturn) }}</td>
+                <td class="text-center font-medium" :class="excessClass(r.excess)">{{ pct(r.excess) }}</td>
+                <td class="text-left max-w-[260px] truncate" :title="r.note || r.reason">
+                  <span v-if="r.status === 'reviewed'" :class="r.hit ? 'text-red-400' : 'text-green-400'">
+                    {{ r.hit ? '跑赢' : '跑输' }}
+                  </span>
+                  <span v-else-if="r.status === 'pending'" class="text-amber-300/90">未到期 · {{ r.note }}</span>
+                  <span v-else class="text-gray-500">数据缺失 · {{ r.note }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="!result.rows.length" class="text-xs text-gray-500 py-6 text-center">
+          暂无冻结记录。冻结或重放之后，这里会逐条列出「当时说了什么 → 后来真实走成什么样」。
+        </p>
+      </section>
+
+      <!-- 口径与免责 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-4 space-y-2 text-[11px] leading-relaxed text-gray-500">
+        <h2 class="text-sm font-semibold text-gray-300">口径披露（原样展示，不粉饰）</h2>
+        <p v-for="(n, i) in result.notes" :key="i">· {{ n }}</p>
+        <div class="border-t border-edge pt-2"><b class="text-gray-300">汇总方法：</b>{{ result.method }}</div>
+        <div class="border-t border-edge pt-2 text-amber-300/90"><b>免责声明：</b>{{ result.disclaimer }}</div>
+      </section>
+    </template>
+
+    <section v-else-if="!loading && !errorMsg" class="bg-panel2 border border-edge rounded-xl p-8 text-center text-gray-500 text-sm">
+      点「刷新复盘」读取记分卡；若还没有冻结记录，先点「冻结当前选股信号」或「生成历史复盘样本」。
+    </section>
+  </div>
+</template>

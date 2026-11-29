@@ -7,6 +7,12 @@ import type { ParamRobustnessConfig, ParamRobustnessResult } from './paramRobust
 import type { StrategyId } from './signal';
 import type { StockDetail } from './stock';
 import type { SchedulerConfig } from './scheduler';
+import type {
+  SignalJournalReview,
+  SnapshotResult,
+  JournalClearResult,
+  JournalSourceFilter,
+} from './signalJournal';
 
 /** 策略组合预设概览（只读，持久化由 strategy:applyPreset 触发） */
 export interface StrategyPresetInfo {
@@ -489,6 +495,21 @@ export interface IpcRequestMap {
   'paramRobustness:run': { strategyId: StrategyId; config: ParamRobustnessConfig };
   /** v0.9.27 策略健康度总览：只读三个工具的缓存结论做保守汇总，不触发任何重算 */
   'health:strategy': void;
+  /** v0.9.28 冻结「当前真实选股结果」为 live 日志（命中仪表盘缓存，毫秒级） */
+  'journal:snapshotLive': { topN?: number };
+  /** v0.9.28 批量历史重放（replay）：Worker 一次读池、多 asOf 切片，禁用板块真值防未来函数 */
+  'journal:replay': {
+    from?: string;
+    to?: string;
+    stepDays?: number;
+    maxPoints?: number;
+    topN?: number;
+    horizon?: number;
+  };
+  /** v0.9.28 事后复盘记分卡（只用已发生数据，非预测、非投资建议） */
+  'journal:review': { horizon?: number; source?: JournalSourceFilter };
+  /** v0.9.28 清空日志：必须显式二次确认 */
+  'journal:clear': { confirm: boolean };
   /** M5 参数敏感度扫描：某数值参数网格取值各跑一次回测（不写回用户配置） */
   'backtest:sensitivity': {
     strategyId: string;
@@ -755,6 +776,10 @@ export interface IpcResponseMap {
   'walkforward:run': WalkForwardResult;
   'paramRobustness:run': ParamRobustnessResult;
   'health:strategy': StrategyHealthResult;
+  'journal:snapshotLive': SnapshotResult;
+  'journal:replay': SnapshotResult;
+  'journal:review': SignalJournalReview;
+  'journal:clear': JournalClearResult;
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;

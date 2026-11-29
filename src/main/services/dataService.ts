@@ -6,6 +6,7 @@ import { statSync } from 'node:fs';
 import log from 'electron-log';
 import type { DailyBar, StockMeta, StockSeries } from '@shared/types/stock';
 import type { Signal } from '@shared/types/signal';
+import type { JournalEntry, JournalInsertRow } from '@shared/types/signalJournal';
 import type {
   AdjustBiasEntry,
   Capability,
@@ -91,6 +92,25 @@ CREATE INDEX IF NOT EXISTS idx_daily_code ON daily(code);
 CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date);
 CREATE INDEX IF NOT EXISTS idx_watchlist_grp ON watchlist(grp);
 CREATE INDEX IF NOT EXISTS idx_sector_members_code ON sector_members(code);
+-- v0.9.28 信号日志：asOf 时点冻结存档，写入后永不回写。
+-- UNIQUE 保证「同一天 / 同一来源 / 同一股 / 同一策略」只记一条 —— 重复点冻结按钮不会灌水放大样本。
+CREATE TABLE IF NOT EXISTS signal_journal (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  captured_at TEXT NOT NULL,
+  as_of TEXT NOT NULL,
+  source TEXT NOT NULL,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL,
+  strategy_id TEXT NOT NULL,
+  signal_type TEXT NOT NULL,
+  score REAL NOT NULL,
+  price REAL NOT NULL,
+  reason TEXT NOT NULL,
+  extra_json TEXT NOT NULL DEFAULT '{}',
+  UNIQUE (as_of, source, code, strategy_id)
+);
+CREATE INDEX IF NOT EXISTS idx_journal_asof ON signal_journal(as_of);
+CREATE INDEX IF NOT EXISTS idx_journal_code ON signal_journal(code);
 `;
 
 // Python 脚本路径：dev 取项目根（app.getAppPath()）；
@@ -734,6 +754,119 @@ export const dataService = {
       .prepare('SELECT date,open,high,low,close,volume,amount,preClose FROM daily WHERE code=? ORDER BY date ASC')
       .all(code) as DailyBar[];
     return { meta, bars };
+  },
+
+  // ---- v0.9.28 信号日志（冻结存档 + 事后复盘取数）--------------------------
+
+  /**
+   * 幂等冻结：UNIQUE(as_of,source,code,strategy_id) 让重复点按钮只被忽略，不灌水。
+   * 逐条累加 run().changes，如实回传 written/skipped，便于 UI 说明「这次没新增」。
+   */
+  journalInsert(rows: JournalInsertRow[]): { written: number; skipped: number } {
+    if (rows.length === 0) return { written: 0, skipped: 0 };
+    const d = getDb();
+    const stmt = d.prepare(
+      `INSERT OR IGNORE INTO signal_journal
+         (captured_at, as_of, source, code, name, strategy_id, signal_type, score, price, reason, extra_json)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    );
+    let written = 0;
+    let skipped = 0;
+    d.transaction((items: JournalInsertRow[]) => {
+      for (const r of items) {
+        const res = stmt.run(
+          r.capturedAt,
+          r.asOf,
+          r.source,
+          r.code,
+          r.name,
+          r.strategyId,
+          r.signalType,
+          r.score,
+          r.price,
+          r.reason,
+          r.extraJson,
+        );
+        if (res.changes > 0) written += 1;
+        else skipped += 1;
+      }
+    })(rows);
+    return { written, skipped };
+  },
+
+  /** 全部冻结记录（as_of 降序 → 评分降序）。SQL 别名直接对齐 JournalEntry 字段名 */
+  journals(): JournalEntry[] {
+    return getDb()
+      .prepare(
+        `SELECT id, captured_at AS capturedAt, as_of AS asOf, source, code, name,
+                strategy_id AS strategyId, signal_type AS signalType, score, price, reason
+           FROM signal_journal ORDER BY as_of DESC, score DESC, id ASC`,
+      )
+      .all() as JournalEntry[];
+  },
+
+  journalCount(): number {
+    const r = getDb().prepare('SELECT COUNT(*) AS n FROM signal_journal').get() as { n: number };
+    return r.n;
+  },
+
+  /** 清空日志（用户显式二次确认后调用）；返回实际删除条数 */
+  journalClear(): number {
+    return getDb().prepare('DELETE FROM signal_journal').run().changes;
+  },
+
+  /** 全市场交易日历（升序、去重）。GROUP BY date 走 idx_daily_date，服务层缓存复用 */
+  tradingDays(): string[] {
+    const rows = getDb()
+      .prepare('SELECT date FROM daily GROUP BY date ORDER BY date ASC')
+      .all() as { date: string }[];
+    return rows.map((r) => r.date);
+  },
+
+  /** 把用户填的任意日期钉到「≤该日的最大真实交易日」；空库返回 null */
+  tradingDayAtOrBefore(date: string): string | null {
+    const r = getDb()
+      .prepare('SELECT date FROM daily WHERE date<=? ORDER BY date DESC LIMIT 1')
+      .get(date) as { date: string } | undefined;
+    return r?.date ?? null;
+  },
+
+  /** 收益起点：库内 ≤asOf 的最后一根收盘（停牌/非交易日自动容错） */
+  journalBasePrice(code: string, asOf: string): number | null {
+    const r = getDb()
+      .prepare('SELECT close FROM daily WHERE code=? AND date<=? ORDER BY date DESC LIMIT 1')
+      .get(code, asOf) as { close: number } | undefined;
+    return r && Number.isFinite(r.close) && r.close > 0 ? r.close : null;
+  },
+
+  /** 收益终点：窗口 (asOf, endDate] 内该股最后一根收盘（停牌取窗口内最后一根） */
+  journalEndPrice(code: string, asOf: string, endDate: string): number | null {
+    const r = getDb()
+      .prepare('SELECT close FROM daily WHERE code=? AND date>? AND date<=? ORDER BY date DESC LIMIT 1')
+      .get(code, asOf, endDate) as { close: number } | undefined;
+    return r && Number.isFinite(r.close) && r.close > 0 ? r.close : null;
+  },
+
+  /**
+   * 同期全市场等权收益：逐只取 asOf 收盘 → 窗口内最后一根收盘，等权平均。
+   * 用 CTE 先算每只的终点日，再用 PK(code,date) 精确 join 起止两根，
+   * 避免「JOIN daily b ON code」把 388 万行全展开；与个股口径完全对齐（同一终点交易日）。
+   */
+  journalBenchmark(asOf: string, endDate: string): number | null {
+    const r = getDb()
+      .prepare(
+        `WITH ends AS (
+           SELECT code, MAX(date) AS end_date
+             FROM daily WHERE date > ? AND date <= ? GROUP BY code
+         )
+         SELECT AVG((b.close - a.close) / a.close) AS r
+           FROM daily a
+           JOIN ends e ON e.code = a.code
+           JOIN daily b ON b.code = a.code AND b.date = e.end_date
+          WHERE a.date = ? AND a.close > 0 AND b.close > 0`,
+      )
+      .get(asOf, endDate, asOf) as { r: number | null } | undefined;
+    return r && r.r !== null && Number.isFinite(r.r) ? r.r : null;
   },
 };
 

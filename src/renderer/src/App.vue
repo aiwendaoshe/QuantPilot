@@ -32,7 +32,7 @@ onUnmounted(() => offNavigate?.());
         <span class="text-accent text-lg font-black">QuantPilot</span>
         <span class="text-xs text-gray-500">A股短线选股引擎</span>
       </div>
-      <!-- 导航已 15 项：允许换行，窄窗口下不挤出可视区 -->
+      <!-- 导航已 16 项：允许换行，窄窗口下不挤出可视区 -->
       <nav class="flex flex-wrap justify-end gap-1 text-sm">
         <RouterLink to="/" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">仪表盘</RouterLink>
         <RouterLink to="/market" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">A股行情</RouterLink>
@@ -46,6 +46,7 @@ onUnmounted(() => offNavigate?.());
         <RouterLink to="/walkforward" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">样本外检验</RouterLink>
         <RouterLink to="/paramrobustness" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">参数稳健性</RouterLink>
         <RouterLink to="/health" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">健康度</RouterLink>
+        <RouterLink to="/journal" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">信号复盘</RouterLink>
         <RouterLink to="/settings" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">设置</RouterLink>
         <RouterLink to="/stock/sh.600000" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">个股</RouterLink>
       </nav>

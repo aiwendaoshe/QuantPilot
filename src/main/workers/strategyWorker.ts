@@ -130,6 +130,62 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
   return aggregateSignals(signals).slice(0, req.topN);
 }
 
+/**
+ * v0.9.28 信号日志批量历史重放：一次读池，对多个 asOf 分别切片生成信号。
+ *
+ * 为什么不循环调 screener：全市场读一次池约 25 秒，重放 8 个历史日若各扫一次要 3 分钟以上。
+ * 这里只读一次池，按每只股票的升序 K 线对每个 asOf 做 <= 截断，分别喂给策略。
+ *
+ * ⚠️ 历史回看一律**禁用板块真值注入**（sectors 表只存最新快照，用 T+N 的板块涨幅
+ * 去评 T 日的 bar 是教科书式未来函数），与 handleScreener 的 asOf 分支口径完全一致：
+ * 评分「板块」轴自动回退价格派生代理值（sectorReal=false）。
+ * 每个 asOf 桶独立聚合（同股多策略合并），互不影响，绝不会串日期。
+ */
+function handleJournalReplay(
+  req: Extract<WorkerRequest, { kind: 'journalReplay' }>,
+): { asOf: string; signals: Signal[] }[] {
+  const strategies = allStrategies();
+  for (const s of strategies) {
+    const cfg = req.configs.find((c) => c.id === s.id);
+    if (cfg) s.setConfig(cfg);
+  }
+  if (!req.dbPath) throw new Error('[worker] 历史重放请求缺少 dbPath');
+  if (req.asOfList.length === 0) return [];
+
+  const db = openPoolDb(req.dbPath);
+  const cap = clampPool(req.limit ?? 0, POOL_HARD_CAP);
+  const maxAsOf = req.asOfList.reduce((a, b) => (a > b ? a : b), '');
+  const scan = screeningSql(maxAsOf);
+  const recent = req.recentBars ?? SCREEN_BARS;
+  const topN = req.topN ?? 30;
+  const buckets = req.asOfList.map((asOf) => ({ asOf, signals: [] as Signal[] }));
+
+  streamSeries(
+    db,
+    scan.sql,
+    scan.params(cap),
+    (meta, revBars) => {
+      const bars = revBars.slice().reverse(); // SQL 逆序取最近 N → 反转为升序
+      for (const bucket of buckets) {
+        const slice = bars.filter((b) => b.date <= bucket.asOf);
+        if (slice.length === 0) continue;
+        for (const strat of strategies) {
+          if (!strat.getConfig().enabled) continue;
+          // 刻意不注入 withSector：历史回看禁用板块真值，防未来函数
+          const sig = strat.generateSignal(slice, meta);
+          if (sig) bucket.signals.push(sig);
+        }
+      }
+    },
+    recent,
+  );
+
+  return buckets.map((b) => ({
+    asOf: b.asOf,
+    signals: aggregateSignals(b.signals).slice(0, topN),
+  }));
+}
+
 /** 涨停池：Worker 直连 SQLite 流式扫（兜底 pool 由主进程预取传入） */
 function handleLimitup(
   req: Extract<WorkerRequest, { kind: 'limitup' }>,
@@ -247,6 +303,14 @@ function handle(req: WorkerRequest): WorkerResponse {
     }
     if (req.kind === 'screener') {
       return { kind: 'screener', id: req.id, ok: true, signals: handleScreener(req) };
+    }
+    if (req.kind === 'journalReplay') {
+      return {
+        kind: 'journalReplay',
+        id: req.id,
+        ok: true,
+        snapshots: handleJournalReplay(req),
+      };
     }
     if (req.kind === 'limitup') {
       return { kind: 'limitup', id: req.id, ok: true, result: handleLimitup(req) };
