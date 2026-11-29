@@ -10,7 +10,7 @@
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
 
-> 当前版本：**v0.9.22 · 1.0 功能全部落地**（数据层去 Python 迁移 P0–P6 完成 + 四大工作台 M1–M6 完成 + 筹码分布/龙虎榜 + 多周期趋势评估）。
+> 当前版本：**v0.9.23 · 1.0 功能全部落地**（数据层去 Python 迁移 P0–P6 完成 + 四大工作台 M1–M6 完成 + 筹码分布/龙虎榜 + 多周期趋势评估 + **全市场多周期共振排行**）。
 > 下方「阶段一~七」为历史交付日志，最新功能总览见下节。
 
 ## 快速开始
@@ -29,7 +29,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 
 > 数据说明：首次运行会从公开行情源（腾讯 / 新浪）拉取 A 股日 K 与名单，存于**本机 SQLite，不上传任何数据**。
 
-## 功能总览（v0.9.22）
+## 功能总览（v0.9.23）
 
 ### 行情数据层
 | 能力 | 说明 |
@@ -51,6 +51,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 | **仪表盘** | 选股结果（TOP20）+ 雷达图 + 引擎感知进度 + 陈旧结果提示 |
 | **市场情绪** | 情绪温度计 0–100（涨停占比/涨跌比/连板高度/打板溢价固定权重）+ 30日曲线 + 连板梯队（**交易所严格涨跌停口径**） |
 | **板块 / 行业** | 49 行业涨幅榜（按涨幅/成交额排序）+ 成分股详情（叠加库内行情） |
+| **共振排行**（v0.9.23） | 全市场 5000+ 只批量扫短/中/长周期状态 → 方向分布 + 共振度 + 赔率 + 红旗的 TOP 榜；Worker 直连 SQLite 流式扫描（约 25 秒），方向/风险/排序可筛，**评估非预测、榜单非推荐** |
 | **涨停池** | 连板高度 + N天M板（严格口径，含一字板/ST 标注） |
 | **我的自选** | 加自选/移出 + 分组 + 成本价→浮动盈亏（比例，**非券商账户**）+ 信号命中联查 |
 | **回测** | T+1/手续费/滑点/止损 + **报告维度**（分年/分月收益、持仓期分布、离场原因、**最大回撤区间**、单笔极值）+ **导出 Excel(.xlsx)**（5 表：摘要/分年/分月/交易明细/权益曲线） |
@@ -63,6 +64,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 - **筹码分布是估算**：本地无逐笔成交/流通股本，筹码分布用「三角分布摊派 + 换手率代理衰减」的成本密集区估算，UI 明示口径，不当作交易所真实持仓分布。
 - **龙虎榜失败如实报**：龙虎榜取数失败（网络/接口变更）显示错误原因而非伪造席位；未上榜是正常结果，与故障区分。
 - **趋势评估≠走势预测**：多周期模块只评估「截至最新 K 线的短期/中期/长期技术状态 + 风险收益比」，**明确宣称短期价格不可确定性预测**；每个结论附「依据」，并原样展示免责声明。赔率高只代表上方空间大，不代表划算，UI 结合趋势与风险等级提示。
+- **共振排行≠买入推荐**（v0.9.23）：批量榜的排序分对「下跌途中高赔率」「ST/*ST 涨跌停与退市结构」做了显式降权（验证时确实发现偏空票靠高赔率霸榜，已用方向权重 0.3 修正）；风险分只覆盖波动/追高/暴涨暴跌，**不含基本面**。榜单默认偏多优先，偏空结果可切换查看作规避名单；任何排名都不代表未来涨跌。
 
 ## 目录结构
 
@@ -72,12 +74,12 @@ quantpilot/
 │   ├── main/                # Electron 主进程（Node/TS）
 │   │   ├── ipc-router/      # 类型安全 IPC 统一注册（禁止裸 ipcMain.on）
 │   │   ├── workers/         # strategyWorker(worker_threads 计算线程) + protocol(通信协议)
-│   │   ├── services/        # dataService / strategyService / schedulerService / computeService(Worker调度) / sectorService(板块) / billboardService(龙虎榜·东财)
+│   │   ├── services/        # dataService / strategyService / schedulerService / computeService(Worker调度) / sectorService(板块) / billboardService(龙虎榜·东财) / resonanceService(共振排行·缓存)
 │   │   └── main.ts
 │   ├── preload/             # contextBridge 暴露 quantApi
 │   ├── renderer/            # Vue3 渲染进程
 │   │   └── src/
-│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / Watchlist(我的自选) / StrategyConfig / Backtest / StockDetail / Settings / About
+│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / ResonanceRank(共振排行) / Watchlist(我的自选) / StrategyConfig / Backtest / StockDetail / Settings / About
 │   │       ├── components/  # SignalTag / StockCard / KLineChart / ScoreRadar / EquityChart / ChipChart(筹码峰) / BillboardPanel(龙虎榜) / TrendPanel(多周期趋势)
 │   │       ├── utils/       # market.ts（行情表纯函数：涨跌配色/格式化/排序/统计，可离线单测）
 │   │       ├── stores/      # Pinia
@@ -96,6 +98,7 @@ quantpilot/
 │   ├── sentiment.ts         # 市场情绪看板（涨跌停/连板/情绪温度）
 │   ├── chip.ts              # 筹码分布估算（v0.9.21：三角分布+换手衰减，纯 TS 可单测）
 │   ├── trend.ts             # 多周期趋势评估（v0.9.22：短/中/长技术状态+共振+赔率+小白守护，评估非预测）
+│   ├── resonance.ts         # 全市场共振排行（v0.9.23：Worker 流式扫 5000+ 只，风险/赔率/方向加权，非预测）
 │   ├── sentiment.ts         # 市场情绪（情绪温度/涨跌家数/连板分布，纯本地算）
 │   ├── xlsx.ts              # 零依赖 xlsx 生成器（手写 ZIP+XML，供回测导出）
 │   ├── MaBullish.ts         # 均线多头 + 量能确认

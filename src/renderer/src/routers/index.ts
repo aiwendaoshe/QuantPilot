@@ -10,6 +10,7 @@ import About from '../views/About.vue';
 import Watchlist from '../views/Watchlist.vue';
 import Sentiment from '../views/Sentiment.vue';
 import Sectors from '../views/Sectors.vue';
+import ResonanceRank from '../views/ResonanceRank.vue';
 
 const routes = [
   { path: '/', name: 'dashboard', component: Dashboard, meta: { title: '选股仪表盘' } },
@@ -17,6 +18,7 @@ const routes = [
   { path: '/limitup', name: 'limitup', component: LimitUp, meta: { title: '涨停池' } },
   { path: '/sentiment', name: 'sentiment', component: Sentiment, meta: { title: '市场情绪' } },
   { path: '/sectors', name: 'sectors', component: Sectors, meta: { title: '板块/行业' } },
+  { path: '/ranking', name: 'ranking', component: ResonanceRank, meta: { title: '共振排行' } },
   { path: '/watchlist', name: 'watchlist', component: Watchlist, meta: { title: '我的自选' } },
   { path: '/strategy', name: 'strategy', component: StrategyConfig, meta: { title: '策略配置' } },
   { path: '/backtest', name: 'backtest', component: Backtest, meta: { title: '回测面板' } },

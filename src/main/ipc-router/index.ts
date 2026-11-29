@@ -7,6 +7,7 @@ import { strategyService } from '../services/strategyService';
 import { schedulerService } from '../services/schedulerService';
 import { sectorService } from '../services/sectorService';
 import { billboardService } from '../services/billboardService';
+import { resonanceService } from '../services/resonanceService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -24,6 +25,7 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   'data:pullHistory': async (_e, req) => {
     const r = await dataService.pullHistory(req);
     strategyService.invalidateScreenCache('data:pullHistory');
+    resonanceService.invalidate();
     return r;
   },
   'data:status': () => dataService.getStatus(),
@@ -78,6 +80,8 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
     if (!series) return null;
     return analyzeTrend(series.bars.slice(-300), req.code);
   },
+  // v0.9.23 全市场共振排行：Worker 流式扫描 + 指纹缓存，force=true 强制重扫
+  [IPC.RANKING_RESONANCE]: (_e, req) => resonanceService.get(req),
   'scheduler:get': () => schedulerService.getConfig(),
   'scheduler:set': (_e, req) => schedulerService.setConfig(req.config),
   'app:info': () => getAppInfo(),
@@ -90,12 +94,18 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // 换数据源/引擎＝换口径（历史 K 线可能整体改写），旧选股结果一定不可信，直接作废
   [IPC.SET_SOURCE_PREFERENCE]: async (_e, req) => {
     const r = await dataService.setSourcePreference(req.cap, req.provider);
-    if (r.ok) strategyService.invalidateScreenCache('setSourcePreference');
+    if (r.ok) {
+      strategyService.invalidateScreenCache('setSourcePreference');
+      resonanceService.invalidate();
+    }
     return r;
   },
   [IPC.SET_PULL_ENGINE]: async (_e, req) => {
     const r = await dataService.setEngine(req.engine);
-    if (r.ok) strategyService.invalidateScreenCache('setPullEngine');
+    if (r.ok) {
+      strategyService.invalidateScreenCache('setPullEngine');
+      resonanceService.invalidate();
+    }
     return r;
   },
   // ---- 自选股（M4）----

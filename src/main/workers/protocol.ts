@@ -4,7 +4,11 @@ import type { StockSeries } from '../../shared/types/stock';
 import type { Signal, StrategyId } from '../../shared/types/signal';
 import type { StrategyConfig } from '../../shared/types/strategy';
 import type { BacktestOptions, BacktestResult } from '../../shared/types/backtest';
-import type { LimitUpPoolResult, SentimentResult } from '../../shared/types/ipc';
+import type {
+  LimitUpPoolResult,
+  SentimentResult,
+  ResonanceRankResult,
+} from '../../shared/types/ipc';
 
 /**
  * 选股载荷：Worker 直连 SQLite 自己读池（见 dbPool.ts），主进程只传轻量参数，
@@ -73,7 +77,23 @@ export interface SentimentPayload {
   historyDays?: number;
 }
 
-export type WorkerPayload = ScreenerPayload | BacktestPayload | LimitUpPayload | SentimentPayload;
+/** 全市场共振排行载荷（v0.9.23）：Worker 直连 SQLite 流式扫尾部 300 根 */
+export interface ResonanceRankPayload {
+  kind: 'resonanceRank';
+  dbPath?: string;
+  /** 池上限（0 = 硬顶 5400） */
+  limit?: number;
+  /** 返回条数（默认 200） */
+  topN?: number;
+  asOf?: string;
+}
+
+export type WorkerPayload =
+  | ScreenerPayload
+  | BacktestPayload
+  | LimitUpPayload
+  | SentimentPayload
+  | ResonanceRankPayload;
 
 export type WorkerRequest = WorkerPayload & { id: number };
 
@@ -82,4 +102,5 @@ export type WorkerResponse =
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }
   | { kind: 'limitup'; id: number; ok: true; result: LimitUpPoolResult }
   | { kind: 'sentiment'; id: number; ok: true; result: SentimentResult }
+  | { kind: 'resonanceRank'; id: number; ok: true; result: ResonanceRankResult }
   | { id: number; ok: false; error: string };

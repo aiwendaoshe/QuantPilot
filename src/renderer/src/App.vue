@@ -38,6 +38,7 @@ onUnmounted(() => offNavigate?.());
         <RouterLink to="/limitup" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">涨停池</RouterLink>
         <RouterLink to="/sentiment" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">市场情绪</RouterLink>
         <RouterLink to="/sectors" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">板块</RouterLink>
+        <RouterLink to="/ranking" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">共振榜</RouterLink>
         <RouterLink to="/watchlist" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">我的自选</RouterLink>
         <RouterLink to="/strategy" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">策略配置</RouterLink>
         <RouterLink to="/backtest" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">回测</RouterLink>

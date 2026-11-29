@@ -32,6 +32,8 @@ export const IPC = {
   BILLBOARD_GET: 'billboard:get',
   /** v0.9.22 多周期趋势评估（技术状态，非预测） */
   STOCK_TREND: 'stock:trend',
+  /** v0.9.23 全市场共振排行（批量技术状态扫描，非预测） */
+  RANKING_RESONANCE: 'ranking:resonance',
   SCHEDULER_GET: 'scheduler:get',
   SCHEDULER_SET: 'scheduler:set',
   SOURCE_CONFIG: 'data:sourceConfig',

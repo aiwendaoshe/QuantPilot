@@ -11,6 +11,7 @@ import { runBacktest } from '../../../strategy/backtest';
 import { aggregateSignals } from '../../../strategy/aggregate';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
+import { computeResonanceRank } from '../../../strategy/resonance';
 import {
   openPoolDb,
   streamSeries,
@@ -22,7 +23,12 @@ import {
 } from '../../../strategy/dbPool';
 import type { Signal } from '../../../src/shared/types/signal';
 import type { StockMeta, StockSeries } from '../../../src/shared/types/stock';
-import type { LimitUpPoolResult, LimitUpRow, SentimentResult } from '../../../src/shared/types/ipc';
+import type {
+  LimitUpPoolResult,
+  LimitUpRow,
+  SentimentResult,
+  ResonanceRankResult,
+} from '../../../src/shared/types/ipc';
 import type { WorkerRequest, WorkerResponse } from './protocol';
 
 /**
@@ -162,8 +168,23 @@ function handleSentiment(
   });
 }
 
+/** 全市场共振排行（v0.9.23）：Worker 直连 SQLite 流式扫，主进程零克隆 */
+function handleResonanceRank(
+  req: Extract<WorkerRequest, { kind: 'resonanceRank' }>,
+): ResonanceRankResult {
+  if (!req.dbPath) throw new Error('[worker] 共振排行请求未提供 dbPath');
+  return computeResonanceRank(openPoolDb(req.dbPath), {
+    limit: req.limit,
+    topN: req.topN,
+    asOf: req.asOf,
+  });
+}
+
 function handle(req: WorkerRequest): WorkerResponse {
   try {
+    if (req.kind === 'resonanceRank') {
+      return { kind: 'resonanceRank', id: req.id, ok: true, result: handleResonanceRank(req) };
+    }
     if (req.kind === 'screener') {
       return { kind: 'screener', id: req.id, ok: true, signals: handleScreener(req) };
     }

@@ -366,6 +366,63 @@ export interface TrendAnalysisResult {
   bars: number;
 }
 
+// ---- v0.9.23 全市场多周期共振排行（批量技术状态扫描，非涨跌预测）----
+/**
+ * 共振排行单行：把单票 analyzeTrend 的关键结论压成可排序的一行。
+ * ⚠️ consensus 是「技术状态一致性 + 强度」，不是上涨概率；riskAdjusted 只是风险惩罚后的展示分，
+ * 排序靠前 ≠ 值得买。UI 必须连同 disclaimer 一起展示。
+ */
+export interface ResonanceRankRow {
+  code: string;
+  name: string;
+  industry: string;
+  /** 该股最后一根 K 线日期 */
+  date: string;
+  /** 名称含 ST（含 *ST）——风险结构不同（5% 涨跌停/退市风险），UI 必须显著标注 */
+  isSt: boolean;
+  /** 收盘（复权口径，与本地 K 线一致） */
+  close: number;
+  /** 最新涨跌幅 %（相对上一根 K 线收盘） */
+  changePct: number;
+  consensus: number;
+  /** 方向：偏多 / 偏空 / 分歧（由三周期状态计数得出） */
+  direction: '偏多' | '偏空' | '分歧';
+  /** 三周期状态与强度（短/中/长） */
+  states: { short: TrendState; mid: TrendState; long: TrendState };
+  strengths: { short: number; mid: number; long: number };
+  riskLevel: BeginnerGuard['riskLevel'];
+  riskScore: number;
+  /** 风险调整分 = consensus × (100 - riskScore) / 100，仅用于「不让高风险票霸榜」的排序 */
+  riskAdjusted: number;
+  rewardRisk: number | null;
+  upsidePct: number;
+  downsidePct: number;
+  /** 红旗条数（越多越危险） */
+  redFlagCount: number;
+  bars: number;
+}
+
+/** 全市场共振扫描结果 */
+export interface ResonanceRankResult {
+  /** 全库最新交易日（扫描基准日） */
+  date: string | null;
+  /** 实际扫到的标的数 */
+  scanned: number;
+  /** 样本足够、成功评估的标的数 */
+  eligible: number;
+  /** 按 consensus 降序的 TOP N 行 */
+  rows: ResonanceRankRow[];
+  /** 方向分布（基于 eligible） */
+  distribution: { bull: number; bear: number; mixed: number };
+  computedAt: string;
+  /** true = 命中内存缓存，本次没有真扫 */
+  cached: boolean;
+  /** 口径说明（UI 原样展示） */
+  method: string;
+  /** 免责声明（UI 原样展示） */
+  disclaimer: string;
+}
+
 /** 回填模式：full=全量重建 / incremental=增量 / fill-missing=补拉缺失标的（v0.9.2） */
 export type PullMode = 'full' | 'incremental' | 'fill-missing';
 
@@ -431,6 +488,8 @@ export interface IpcRequestMap {
   'billboard:get': { code: string; limit?: number; date?: string };
   /** v0.9.22 多周期趋势评估：技术状态评估（非未来走势预测） */
   'stock:trend': { code: string };
+  /** v0.9.23 全市场共振排行：Worker 流式扫描，force=true 强制重算 */
+  'ranking:resonance': { force?: boolean };
   'scheduler:get': void;
   'scheduler:set': { config: SchedulerConfig };
   'app:info': void;
@@ -680,6 +739,7 @@ export interface IpcResponseMap {
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;
   'stock:trend': TrendAnalysisResult | null;
+  'ranking:resonance': ResonanceRankResult;
   'scheduler:get': SchedulerConfig;
   'scheduler:set': { ok: boolean };
   'app:info': AppInfo;
