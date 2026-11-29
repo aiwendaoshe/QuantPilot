@@ -1,6 +1,7 @@
 import type { Signal } from './signal';
 import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
+import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
 import type { StrategyId } from './signal';
 import type { StockDetail } from './stock';
 import type { SchedulerConfig } from './scheduler';
@@ -480,6 +481,8 @@ export interface IpcRequestMap {
     endDate: string;
     options: BacktestOptions;
   };
+  /** v0.9.25 walk-forward 样本外检验：滚动窗口 + 双基准（非预测，仅诊断） */
+  'walkforward:run': { strategyId: StrategyId; config: WalkForwardConfig };
   /** M5 参数敏感度扫描：某数值参数网格取值各跑一次回测（不写回用户配置） */
   'backtest:sensitivity': {
     strategyId: string;
@@ -743,6 +746,7 @@ export interface IpcResponseMap {
   'backtest:exportExcel': { ok: boolean; path?: string | null; error?: string | null; canceled?: boolean };
   'backtest:compare': StrategyCompareResult;
   'backtest:sensitivity': SensitivityResult;
+  'walkforward:run': WalkForwardResult;
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;

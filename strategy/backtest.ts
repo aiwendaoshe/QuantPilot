@@ -131,7 +131,10 @@ export function runBacktest(
     positions.delete(code);
   };
 
-  for (const date of allDates) {
+  // 性能修复（v0.9.25）：range 指定时只遍历区间内交易日。
+  // 原实现遍历全库日期再靠 inRange 跳过，walk-forward 多窗口会把全区间重复扫 N 倍。
+  // 区间外日期原本只执行空挂单/空退出，跳过完全等价；idxOf 仍用全局索引，T+1/持有天数口径不变。
+  for (const date of range ? tradingDates : allDates) {
     const inRange = !range || (date >= range.startDate && date <= range.endDate);
 
     // 1) 执行 T+1 挂单（次日开盘成交）；涨停封板则放弃本次信号并计数

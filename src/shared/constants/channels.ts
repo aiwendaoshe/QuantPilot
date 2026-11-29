@@ -25,6 +25,8 @@ export const IPC = {
   BACKTEST_COMPARE: 'backtest:compare',
   /** M5 参数敏感度扫描 */
   BACKTEST_SENSITIVITY: 'backtest:sensitivity',
+  /** v0.9.25 walk-forward 样本外检验（滚动窗口 + 双基准，非预测） */
+  WALKFORWARD_RUN: 'walkforward:run',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

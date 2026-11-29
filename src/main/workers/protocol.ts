@@ -9,6 +9,7 @@ import type {
   SentimentResult,
   ResonanceRankResult,
 } from '../../shared/types/ipc';
+import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
 
 /**
  * 选股载荷：Worker 直连 SQLite 自己读池（见 dbPool.ts），主进程只传轻量参数，
@@ -88,12 +89,25 @@ export interface ResonanceRankPayload {
   asOf?: string;
 }
 
+/** walk-forward 样本外检验载荷（v0.9.25）：多次回测 + 双基准，Worker 直连 SQLite 读池 */
+export interface WalkForwardPayload {
+  kind: 'walkForward';
+  dbPath?: string;
+  limit?: number;
+  strategyId: StrategyId;
+  configs?: StrategyConfig[];
+  config: WalkForwardConfig;
+  /** 兜底/测试用：主进程已读好的池 */
+  pool?: StockSeries[];
+}
+
 export type WorkerPayload =
   | ScreenerPayload
   | BacktestPayload
   | LimitUpPayload
   | SentimentPayload
-  | ResonanceRankPayload;
+  | ResonanceRankPayload
+  | WalkForwardPayload;
 
 export type WorkerRequest = WorkerPayload & { id: number };
 
@@ -103,4 +117,5 @@ export type WorkerResponse =
   | { kind: 'limitup'; id: number; ok: true; result: LimitUpPoolResult }
   | { kind: 'sentiment'; id: number; ok: true; result: SentimentResult }
   | { kind: 'resonanceRank'; id: number; ok: true; result: ResonanceRankResult }
+  | { kind: 'walkForward'; id: number; ok: true; result: WalkForwardResult }
   | { id: number; ok: false; error: string };

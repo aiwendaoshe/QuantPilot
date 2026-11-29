@@ -111,7 +111,8 @@ function baseStrategies(): StrategyBase[] {
   return allStrategies();
 }
 
-function buildStrategies(): StrategyBase[] {
+/** 构造应用了用户持久化参数的策略实例（walkForwardService 复用，保证口径一致） */
+export function buildStrategies(): StrategyBase[] {
   const saved = store.get('configs');
   const hasSaved = Array.isArray(saved) && saved.length > 0;
   if (hasSaved) {

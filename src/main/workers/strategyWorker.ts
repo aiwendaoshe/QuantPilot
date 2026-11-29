@@ -12,6 +12,7 @@ import { aggregateSignals } from '../../../strategy/aggregate';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
 import { computeResonanceRank } from '../../../strategy/resonance';
+import { runWalkForward } from '../../../strategy/walkForward';
 import {
   openPoolDb,
   streamSeries,
@@ -187,8 +188,31 @@ function handleResonanceRank(
   });
 }
 
+/** walk-forward 样本外检验（v0.9.25）：Worker 直连 SQLite 读全量历史，多次回测 + 双基准 */
+function handleWalkForward(
+  req: Extract<WorkerRequest, { kind: 'walkForward' }>,
+): ReturnType<typeof runWalkForward> {
+  const strat = allStrategies().find((s) => s.id === req.strategyId);
+  if (!strat) throw new Error(`未知策略: ${req.strategyId}`);
+  if (req.configs) {
+    const cfg = req.configs.find((c) => c.id === req.strategyId);
+    if (cfg) strat.setConfig(cfg);
+  }
+  let pool: StockSeries[];
+  if (req.pool) {
+    pool = req.pool;
+  } else {
+    if (!req.dbPath) throw new Error('[worker] walk-forward 请求既未提供 pool 也未提供 dbPath');
+    pool = loadBacktestPool(openPoolDb(req.dbPath), req.limit ?? 0);
+  }
+  return runWalkForward(strat, pool, req.config);
+}
+
 function handle(req: WorkerRequest): WorkerResponse {
   try {
+    if (req.kind === 'walkForward') {
+      return { kind: 'walkForward', id: req.id, ok: true, result: handleWalkForward(req) };
+    }
     if (req.kind === 'resonanceRank') {
       return { kind: 'resonanceRank', id: req.id, ok: true, result: handleResonanceRank(req) };
     }

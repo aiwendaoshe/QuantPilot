@@ -42,6 +42,7 @@ onUnmounted(() => offNavigate?.());
         <RouterLink to="/watchlist" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">我的自选</RouterLink>
         <RouterLink to="/strategy" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">策略配置</RouterLink>
         <RouterLink to="/backtest" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">回测</RouterLink>
+        <RouterLink to="/walkforward" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">样本外检验</RouterLink>
         <RouterLink to="/settings" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">设置</RouterLink>
         <RouterLink to="/stock/sh.600000" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">个股</RouterLink>
       </nav>
