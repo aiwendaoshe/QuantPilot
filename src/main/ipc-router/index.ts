@@ -10,6 +10,7 @@ import { billboardService } from '../services/billboardService';
 import { resonanceService } from '../services/resonanceService';
 import { walkForwardService } from '../services/walkForwardService';
 import { paramRobustnessService } from '../services/paramRobustnessService';
+import { strategyHealthService } from '../services/strategyHealthService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -137,6 +138,8 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.WALKFORWARD_RUN]: (_e, req) => walkForwardService.run(req),
   // v0.9.26 参数稳健性热力图（双参数网格，识别过拟合，非找最优）
   [IPC.PARAM_ROBUSTNESS_RUN]: (_e, req) => paramRobustnessService.run(req),
+  // v0.9.27 策略健康度总览（纯读缓存，毫秒级，不触发重算）
+  [IPC.STRATEGY_HEALTH]: () => strategyHealthService.get(),
 };
 
 export function registerIpcHandlers(): void {

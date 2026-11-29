@@ -29,6 +29,8 @@ export const IPC = {
   WALKFORWARD_RUN: 'walkforward:run',
   /** v0.9.26 参数稳健性热力图（双参数网格，识别过拟合） */
   PARAM_ROBUSTNESS_RUN: 'paramRobustness:run',
+  /** v0.9.27 策略健康度总览（只读缓存汇总，非预测） */
+  STRATEGY_HEALTH: 'health:strategy',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

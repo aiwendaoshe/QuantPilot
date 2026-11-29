@@ -13,6 +13,7 @@ import Sectors from '../views/Sectors.vue';
 import ResonanceRank from '../views/ResonanceRank.vue';
 import WalkForward from '../views/WalkForward.vue';
 import ParamRobustness from '../views/ParamRobustness.vue';
+import StrategyHealth from '../views/StrategyHealth.vue';
 
 const routes = [
   { path: '/', name: 'dashboard', component: Dashboard, meta: { title: '选股仪表盘' } },
@@ -26,6 +27,7 @@ const routes = [
   { path: '/backtest', name: 'backtest', component: Backtest, meta: { title: '回测面板' } },
   { path: '/walkforward', name: 'walkforward', component: WalkForward, meta: { title: '样本外检验' } },
   { path: '/paramrobustness', name: 'paramrobustness', component: ParamRobustness, meta: { title: '参数稳健性' } },
+  { path: '/health', name: 'health', component: StrategyHealth, meta: { title: '策略健康度总览' } },
   { path: '/stock/:code', name: 'stock', component: StockDetail, meta: { title: '个股详情' } },
   { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置' } },
   // fullscreen：关于窗独占整窗（不渲染 App.vue 的 header 导航条）

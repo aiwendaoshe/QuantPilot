@@ -77,8 +77,17 @@ async function run(req: {
   return running;
 }
 
+/**
+ * v0.9.27 策略健康度总览专用：只读最近一次缓存，绝不触发重算（N×M 格回测耗时随格数线性增长）。
+ * 没跑过返回 null，由总览页标「未评估」并引导用户去参数稳健性页。
+ */
+function peek(): ParamRobustnessResult | null {
+  return cache ? cache.result : null;
+}
+
 export const paramRobustnessService = {
   run,
+  peek,
   clearCache(): void {
     cache = null;
   },

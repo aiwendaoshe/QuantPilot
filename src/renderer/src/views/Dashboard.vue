@@ -1,9 +1,33 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
+import { RouterLink } from 'vue-router';
 import { useStockStore, UNIVERSE_OPTIONS } from '../stores/stockStore';
+import { quantApi } from '../api/quantApi';
+import type { StrategyHealthResult } from '@shared/types/strategyHealth';
 import StockCard from '../components/StockCard.vue';
 
 const store = useStockStore();
+
+/**
+ * v0.9.27 首页健康度横幅：纯读缓存（毫秒级），不阻塞选股主流程。
+ * 让小白打开软件第一眼就看到「这个策略现在到底能不能用」的一句话结论。
+ */
+const health = ref<StrategyHealthResult | null>(null);
+const healthBorder = computed(() => {
+  const v = health.value?.overall.verdict;
+  if (v === 'not-recommended') return 'border-red-500/40 bg-red-500/5';
+  if (v === 'caution') return 'border-amber-500/40 bg-amber-500/5';
+  if (v === 'no-red-flags') return 'border-emerald-500/40 bg-emerald-500/5';
+  return 'border-edge bg-panel2';
+});
+async function loadStrategyHealth(): Promise<void> {
+  try {
+    health.value = await quantApi().invoke('health:strategy');
+  } catch {
+    // 横幅是锦上添花，读失败静默不显示，绝不打断主页面
+    health.value = null;
+  }
+}
 const signals = computed(() => store.signals);
 const loading = computed(() => store.loading);
 const confirmFull = ref(false);
@@ -99,6 +123,7 @@ const progressPct = computed(() => {
 });
 
 onMounted(async () => {
+  void loadStrategyHealth(); // 不 await：健康度读缓存毫秒级，但绝不能挡住选股
   await store.refreshStatus();
   void store.loadHealth();
   await store.runScreener();
@@ -126,6 +151,25 @@ function doFillMissing(): void {
 
 <template>
   <div>
+    <!-- v0.9.27 策略健康度一句话结论：首页直达，不必自己找诊断页 -->
+    <div
+      v-if="health"
+      class="mb-4 rounded-xl border px-4 py-2.5 flex items-center gap-3"
+      :class="healthBorder"
+    >
+      <span class="text-xs font-bold text-gray-300 shrink-0">策略健康度</span>
+      <span class="text-[11px] px-2 py-0.5 rounded border border-edge text-gray-300 shrink-0">
+        {{ health.overall.verdictLabel }}
+      </span>
+      <span class="text-xs text-gray-200 truncate min-w-0">{{ health.overall.headline }}</span>
+      <span class="text-[11px] text-gray-500 shrink-0 hidden lg:inline">
+        已评估 {{ health.overall.assessedCount }}/{{ health.overall.totalChecks }} 项
+      </span>
+      <RouterLink
+        to="/health"
+        class="ml-auto shrink-0 text-[11px] px-2.5 py-1 rounded-lg border border-panel2 hover:bg-panel2 text-accent"
+      >查看总览 →</RouterLink>
+    </div>
     <div class="flex items-center justify-between mb-4">
       <div>
         <h1 class="text-xl font-bold">今日选股 · TOP {{ signals.length }}</h1>

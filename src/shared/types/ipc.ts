@@ -2,6 +2,7 @@ import type { Signal } from './signal';
 import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
+import type { StrategyHealthResult } from './strategyHealth';
 import type { ParamRobustnessConfig, ParamRobustnessResult } from './paramRobustness';
 import type { StrategyId } from './signal';
 import type { StockDetail } from './stock';
@@ -486,6 +487,8 @@ export interface IpcRequestMap {
   'walkforward:run': { strategyId: StrategyId; config: WalkForwardConfig };
   /** v0.9.26 参数稳健性热力图：双参数网格 × 严格回测（识别过拟合，非找最优） */
   'paramRobustness:run': { strategyId: StrategyId; config: ParamRobustnessConfig };
+  /** v0.9.27 策略健康度总览：只读三个工具的缓存结论做保守汇总，不触发任何重算 */
+  'health:strategy': void;
   /** M5 参数敏感度扫描：某数值参数网格取值各跑一次回测（不写回用户配置） */
   'backtest:sensitivity': {
     strategyId: string;
@@ -751,6 +754,7 @@ export interface IpcResponseMap {
   'backtest:sensitivity': SensitivityResult;
   'walkforward:run': WalkForwardResult;
   'paramRobustness:run': ParamRobustnessResult;
+  'health:strategy': StrategyHealthResult;
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;

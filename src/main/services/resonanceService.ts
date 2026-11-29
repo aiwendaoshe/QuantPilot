@@ -89,4 +89,13 @@ function invalidate(): void {
   cache = null;
 }
 
-export const resonanceService = { get, invalidate };
+/**
+ * v0.9.27 策略健康度总览专用：**只读缓存，绝不触发重算**。
+ * 全市场扫描约 25 秒，总览页打开时静默跑一遍会卡住界面且毫无必要——
+ * 没跑过就如实返回 null，由总览页标「未评估」并引导用户去共振榜页跑。
+ */
+function peek(): ResonanceRankResult | null {
+  return cache ? { ...cache.result, cached: true } : null;
+}
+
+export const resonanceService = { get, peek, invalidate };

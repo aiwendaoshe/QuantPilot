@@ -79,8 +79,19 @@ async function run(req: {
   return running;
 }
 
+/**
+ * v0.9.27 策略健康度总览专用：只读最近一次缓存，绝不触发重算。
+ * 单次检验约一分钟，总览页打开时静默重跑会卡界面；没跑过返回 null，
+ * 由总览页标「未评估」并引导用户去样本外检验页。结果自带 strategyId/strategyName，
+ * 总览页会如实显示「这是针对哪个策略的检验」，不冒充全策略结论。
+ */
+function peek(): WalkForwardResult | null {
+  return cache ? cache.result : null;
+}
+
 export const walkForwardService = {
   run,
+  peek,
   clearCache(): void {
     cache = null;
   },
