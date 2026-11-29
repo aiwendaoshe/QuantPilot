@@ -32,7 +32,7 @@ import type {
   SentimentResult,
   ResonanceRankResult,
 } from '../../../src/shared/types/ipc';
-import type { WorkerRequest, WorkerResponse } from './protocol';
+import type { WorkerRequest, WorkerResponse, WorkerProgressResponse } from './protocol';
 
 /**
  * M2：板块当日涨幅热力图（code → 所属板块涨跌幅 %）。
@@ -291,13 +291,17 @@ function handleParamRobustness(
  * 主界面不再被同步查库卡住。刻意复用 strategy/journalFacts.ts 的共享编排 ——
  * 与主进程退化路径同一份 SQL（journalSql.ts）、同一个 buildSignalJournalReview 算法，
  * 绝不为了「跑在 Worker 里」另写简化口径。Worker 直连只读 db，主进程零数据克隆。
+ *
+ * v0.9.33：onProgress 每算完一个窗口由共享编排回调一次，这里转成一条中间进度消息
+ * 发回主进程（只带 done/total/horizon，绝不带该窗口的超额 / 结论）。
  */
 function handleWindowSensitivity(
   req: Extract<WorkerRequest, { kind: 'windowSensitivity' }>,
+  onProgress?: (p: WorkerProgressResponse['payload']) => void,
 ): ReturnType<typeof computeWindowSensitivity> {
   if (!req.dbPath) throw new Error('[worker] 窗口敏感度请求缺少 dbPath');
   const q = asJournalQuery(openPoolDb(req.dbPath));
-  return computeWindowSensitivity(q, req.source ?? 'all', req.horizons ?? []);
+  return computeWindowSensitivity(q, req.source ?? 'all', req.horizons ?? [], undefined, onProgress);
 }
 
 function handle(req: WorkerRequest): WorkerResponse {
@@ -365,5 +369,36 @@ function handle(req: WorkerRequest): WorkerResponse {
 }
 
 parentPort?.on('message', (req: WorkerRequest) => {
+  // v0.9.33 窗口敏感度：唯一带中间进度的任务。
+  // 先逐窗口发 progress 消息（主进程只转发、不结束请求），最后再发一次 ok 完整结果。
+  // 其他 kind 一律走 handle() 的一次 request-response，行为完全不变。
+  if (req.kind === 'windowSensitivity') {
+    try {
+      const result = handleWindowSensitivity(req, (p) => {
+        const msg: WorkerProgressResponse = {
+          id: req.id,
+          progress: true,
+          kind: 'windowSensitivity',
+          payload: p,
+        };
+        parentPort?.postMessage(msg);
+      });
+      const done: WorkerResponse = {
+        kind: 'windowSensitivity',
+        id: req.id,
+        ok: true,
+        result,
+      };
+      parentPort?.postMessage(done);
+    } catch (e) {
+      const failed: WorkerResponse = {
+        id: req.id,
+        ok: false,
+        error: e instanceof Error ? e.message : String(e),
+      };
+      parentPort?.postMessage(failed);
+    }
+    return;
+  }
   parentPort?.postMessage(handle(req));
 });

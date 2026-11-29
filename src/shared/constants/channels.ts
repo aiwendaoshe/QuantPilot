@@ -43,6 +43,8 @@ export const IPC = {
   JOURNAL_EXPORT_CSV: 'journal:exportCsv',
   /** v0.9.32 导出全部窗口长度敏感度结果为本地 CSV（自带口径与免责、仅本地写盘、不联网） */
   JOURNAL_EXPORT_WINDOW_CSV: 'journal:exportWindowCsv',
+  /** v0.9.33 一键回补最近 N 个交易日（诊断样本，恒标 replay、绝不冒充真实推荐） */
+  JOURNAL_BACKFILL_RECENT: 'journal:backfillRecent',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',
@@ -71,4 +73,6 @@ export const IPC = {
 export const IPC_EVENT = {
   PULL_PROGRESS: 'data:pullProgress',
   APP_NAVIGATE: 'app:navigate', // 主进程（托盘/菜单）→ 渲染进程路由跳转
+  /** v0.9.33 窗口敏感度逐窗口计算进度（只带 done/total/horizon，绝不带中间结果） */
+  JOURNAL_WINDOW_PROGRESS: 'journal:windowProgress',
 } as const satisfies Record<string, IpcEvent>;

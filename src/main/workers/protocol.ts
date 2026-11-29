@@ -14,6 +14,7 @@ import type { ParamRobustnessConfig, ParamRobustnessResult } from '../../shared/
 import type {
   JournalSourceFilter,
   WindowSensitivity,
+  WindowProgress,
 } from '../../shared/types/signalJournal';
 
 /**
@@ -182,3 +183,27 @@ export type WorkerResponse =
       snapshots: { asOf: string; signals: Signal[] }[];
     }
   | { id: number; ok: false; error: string };
+
+/**
+ * v0.9.33 · Worker 逐窗口「进度」中间消息（不是最终响应）。
+ *
+ * 为什么单独一条消息类型：computeService.call 原本是严格的一次 request-response，
+ * 收到任何 WorkerResponse 就 finish(resolve)。窗口最多 8 个、每个窗口都要跑一次
+ * 等权基准 CTE，全程同步算可能十几秒，UI 只显示「后台计算中…」不知道到哪一步。
+ * 这里让 Worker 在每算完一个窗口时先 postMessage 一条 progress 消息，
+ * computeService 收到后**只转发给 onProgress、不结束 Promise**，
+ * 最终仍由那条 ok:true 的 WorkerResponse 一次性返回完整结果。
+ *
+ * ⚠️ payload 只带 done/total/horizon（WindowProgress 的 via/phase 由服务层附加），
+ * 绝不带某窗口的超额 / 胜率 / verdict —— 中途泄露好看窗口会诱导按窗口下单(p-hacking)。
+ */
+export interface WorkerProgressResponse {
+  id: number;
+  /** 判别标志：true=中间进度，不参与 finish */
+  progress: true;
+  kind: 'windowSensitivity';
+  payload: WindowProgress;
+}
+
+/** Worker → 主进程的所有消息（最终响应 / 中间进度） */
+export type WorkerMessage = WorkerResponse | WorkerProgressResponse;

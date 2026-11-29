@@ -454,3 +454,57 @@ export interface JournalExportResult {
   rows: number;
   error: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// v0.9.33 · 一键回补最近 N 个交易日（显式「诊断入口」）
+//
+// ⚠️ 诚实定位（断言锁死，不是口号）：
+//   - 按**当前策略配置**对历史行情做事后回放，落库 source **恒为 replay**；
+//   - 它**不是**「软件当时真的给出过这些信号」，绝不是 live 真实 track record，
+//     不能冒充业绩、不能当买入依据；
+//   - 「最近 N 个交易日」里越靠近今天的样本，在 N 日复盘窗口下**必然未到期(pending)**，
+//     复盘时单列、绝不计入统计；本结果如实给出到期提示，绝不粉饰；
+//   - 回补会抬高 replay 占比、稀释真实 live 记录（呼应 v0.9.30 口径对比），必须醒目提示。
+// 只用于快速凑「诊断样本」观察复盘链路，不构成投资建议、不预测未来走势。
+// ---------------------------------------------------------------------------
+
+export interface BackfillResult extends SnapshotResult {
+  /** 固定标记：一次「最近 N 日连续回补」诊断动作 */
+  mode: 'recent-backfill';
+  /** 实际回补的连续交易日（升序，长度 = days） */
+  asOfList: string[];
+  /** 最新一个基准日（= 库内最新交易日） */
+  latestAsOf: string | null;
+  /** 经 clamp 后实际回补的交易日数 */
+  days: number;
+  /** 到期情况诚实提示（UI 原样展示） */
+  expiryNote: string;
+  /** replay 稀释警告（UI 醒目展示） */
+  dilutionWarning: string;
+  /** 醒目免责（UI 原样展示） */
+  disclaimer: string;
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.33 · 窗口敏感度逐窗口计算进度（主进程 → 渲染进程单向推送）
+//
+// ⚠️ 刻意只带「进度」不带任何结果：绝不在中途泄露某窗口的超额 / 胜率 / verdict ——
+// 那会诱导用户看到某个好看窗口就急着按它下单，正是 p-hacking。
+// 完整结果只在全部窗口算完后一次性返回。
+// ---------------------------------------------------------------------------
+
+export interface WindowProgress {
+  /** 已完成窗口数（1..total） */
+  done: number;
+  /** 总窗口数 = normalizeHorizons(horizons).length */
+  total: number;
+  /** 刚完成的窗口（交易日） */
+  horizon: number;
+  /** 计算通道（服务层附加，共享纯编排不猜）：worker=后台线程 / main-fallback=主进程退化 */
+  via?: 'worker' | 'main-fallback';
+  /** 阶段（服务层附加）：running=还在算 / done=全部窗口完成 */
+  phase?: 'running' | 'done';
+}
+
+/** 共享编排的进度回调：只产出「完成到第几个窗口」，不带任何结果字段 */
+export type WindowProgressCallback = (p: Pick<WindowProgress, 'done' | 'total' | 'horizon'>) => void;

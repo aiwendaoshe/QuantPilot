@@ -15,6 +15,8 @@ import type {
   AutoFreezeStatus,
   WindowSensitivity,
   JournalExportResult,
+  BackfillResult,
+  WindowProgress,
 } from './signalJournal';
 
 /** 策略组合预设概览（只读，持久化由 strategy:applyPreset 触发） */
@@ -523,8 +525,18 @@ export interface IpcRequestMap {
   };
   /** v0.9.31 导出记分卡 + 逐条明细为本地 CSV（弹保存框选路径，仅本地写盘、不联网） */
   'journal:exportCsv': { horizon?: number; source?: JournalSourceFilter };
-  /** v0.9.32 导出全部窗口长度敏感度结果为本地 CSV（自带口径与免责，仅本地写盘、非投资建议） */
+  /** v0.9.32 导出全部窗口长度敏感度结果为本地 CSV（自带口径与免责、仅本地写盘、非投资建议） */
   'journal:exportWindowCsv': { source?: JournalSourceFilter; horizons?: number[] };
+  /**
+   * v0.9.33 一键回补最近 N 个连续交易日：按当前策略配置做事后回放。
+   * ⚠️ 产物恒为 replay 诊断样本，绝不是「软件当时真实推荐过」，不能冒充 live 记录。
+   */
+  'journal:backfillRecent': {
+    /** 回补最近几个连续交易日（1~20，缺省 5） */
+    days?: number;
+    /** 每个基准日冻结的 TOP N（10~100，缺省 30） */
+    topN?: number;
+  };
   /** M5 参数敏感度扫描：某数值参数网格取值各跑一次回测（不写回用户配置） */
   'backtest:sensitivity': {
     strategyId: string;
@@ -799,6 +811,7 @@ export interface IpcResponseMap {
   'journal:windowSensitivity': WindowSensitivity;
   'journal:exportCsv': JournalExportResult;
   'journal:exportWindowCsv': JournalExportResult;
+  'journal:backfillRecent': BackfillResult;
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;
@@ -821,6 +834,8 @@ export interface IpcResponseMap {
 export interface IpcEventMap {
   'data:pullProgress': PullProgress;
   'app:navigate': { path: string };
+  /** v0.9.33 窗口敏感度逐窗口进度（只带进度、不带任何中间结果） */
+  'journal:windowProgress': WindowProgress;
 }
 
 export type IpcChannel = keyof IpcRequestMap;

@@ -18,6 +18,8 @@ import type {
   WindowSensitivity,
   WindowConsistency,
   JournalExportResult,
+  BackfillResult,
+  WindowProgress,
 } from '@shared/types/signalJournal';
 
 const result = ref<SignalJournalReview | null>(null);
@@ -25,7 +27,7 @@ const loading = ref(false);
 const errorMsg = ref('');
 const actionMsg = ref('');
 const actionOk = ref(true);
-const busy = ref<'live' | 'replay' | 'clear' | 'sensitivity' | 'csv' | 'wincsv' | ''>('');
+const busy = ref<'live' | 'replay' | 'backfill' | 'clear' | 'sensitivity' | 'csv' | 'wincsv' | ''>('');
 const clearArmed = ref(false);
 
 // v0.9.29 收盘自动冻结状态（只读内存态 + 定时任务配置）
@@ -123,6 +125,39 @@ async function doReplay(): Promise<void> {
   }
 }
 
+// ---- v0.9.33 一键回补最近 N 个交易日（显式「诊断入口」，产物恒为 replay）----
+// 与「冻结当前选股信号(live)」分开：这里补的是历史回放诊断样本，
+// 不是软件当时真的推荐过。UI 用醒目警示把「不能当真实业绩」写在最前面。
+const backfillDays = ref(5);
+const backfill = ref<BackfillResult | null>(null);
+const backfillMsg = ref('');
+const backfillOk = ref(true);
+const backfillPerAsOfText = computed(() =>
+  backfill.value
+    ? backfill.value.perAsOf.map((x) => `${x.asOf}: ${x.written} 条`).join('、')
+    : '',
+);
+
+async function doBackfill(): Promise<void> {
+  busy.value = 'backfill';
+  backfillMsg.value = '';
+  try {
+    const r: BackfillResult = await quantApi().invoke('journal:backfillRecent', {
+      days: backfillDays.value,
+      topN: topN.value,
+    });
+    backfill.value = r;
+    backfillMsg.value = r.message;
+    backfillOk.value = r.ok;
+    if (r.ok) await refresh();
+  } catch (e) {
+    backfillMsg.value = `回补失败：${String(e)}`;
+    backfillOk.value = false;
+  } finally {
+    busy.value = '';
+  }
+}
+
 async function doClear(): Promise<void> {
   if (!clearArmed.value) {
     clearArmed.value = true;
@@ -146,6 +181,21 @@ async function doClear(): Promise<void> {
 // 独立触发：要按 5 个窗口分别查真实日 K（等权基准 CTE 较重），
 // 刻意不塞进每次主记分卡刷新；v0.9.32 起查库放进 Worker 线程，主界面不再被卡住。
 // Worker 不可用/超时/失败会退化主进程同步算，computeVia 字段如实标注，绝不静默改口径。
+// ---- v0.9.33 Worker 逐窗口进度（主进程推送，只带 done/total/horizon）----
+// 刻意不显示任何单个窗口的超额/结论：完整结果只在全部窗口算完后一次性给出。
+const windowProgress = ref<WindowProgress | null>(null);
+let unsubWindowProgress: (() => void) | null = null;
+const progressText = computed(() => {
+  const p = windowProgress.value;
+  if (!p) return '';
+  const via = p.via === 'main-fallback' ? '（主进程退化）' : '（后台线程）';
+  return `已完成 ${p.done}/${p.total} 个窗口 · 刚算完 ${p.horizon} 日窗口${via}`;
+});
+const progressPct = computed(() => {
+  const p = windowProgress.value;
+  return p && p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
+});
+
 const sensitivity = ref<WindowSensitivity | null>(null);
 const sensError = ref('');
 const sensActionMsg = ref('');
@@ -165,6 +215,7 @@ async function doSensitivity(): Promise<void> {
   busy.value = 'sensitivity';
   sensError.value = '';
   sensActionMsg.value = '';
+  windowProgress.value = null; // 每次重跑先清掉上一轮的进度
   try {
     sensitivity.value = await quantApi().invoke('journal:windowSensitivity', {
       source: sourceFilter.value,
@@ -244,7 +295,13 @@ async function doExportCsv(): Promise<void> {
   }
 }
 
-onMounted(() => void refresh());
+onMounted(() => {
+  void refresh();
+  // v0.9.33 订阅逐窗口进度；只在「跑敏感度」时更新，导出 CSV 等动作不会误刷进度条
+  unsubWindowProgress = quantApi().onWindowProgress((p) => {
+    if (busy.value === 'sensitivity') windowProgress.value = p;
+  });
+});
 
 // ---- 超额分布直方图：红=跑赢等权基准 / 绿=跑输（A 股习惯，与股价涨跌同色义）----
 const chartEl = ref<HTMLDivElement | null>(null);
@@ -367,6 +424,8 @@ onBeforeUnmount(() => {
   chart = null;
   rollingChart?.dispose();
   rollingChart = null;
+  unsubWindowProgress?.();
+  unsubWindowProgress = null;
 });
 
 // ---- 展示辅助 ----
@@ -563,6 +622,51 @@ const lastFreezeLabel = computed(() => {
             一次读池、多日切片，快速凑够统计样本。<b class="text-amber-300/90">replay 是历史重建，不是软件当时真的推荐过。</b>
           </span>
         </div>
+      </div>
+
+      <!-- v0.9.33 一键回补最近 N 个交易日：显式「诊断入口」，产物恒为 replay -->
+      <div class="border-t border-edge pt-3">
+        <div class="flex items-center gap-3 flex-wrap">
+          <label class="flex items-center gap-1.5">
+            <span class="text-gray-400 text-xs">回补最近</span>
+            <input
+              v-model.number="backfillDays"
+              type="number"
+              min="1"
+              max="20"
+              step="1"
+              class="bg-panel border border-edge rounded px-2 py-1.5 w-20"
+            />
+            <span class="text-gray-400 text-xs">个连续交易日</span>
+          </label>
+          <button
+            class="px-4 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-200 text-sm hover:bg-amber-500/20 disabled:opacity-50"
+            :disabled="busy !== ''"
+            @click="doBackfill"
+          >{{ busy === 'backfill' ? '正在后台回补…' : '一键回补（诊断样本）' }}</button>
+          <span class="text-[11px] text-gray-500 leading-relaxed">
+            按<b class="text-gray-300">当前策略配置</b>回放最近 N 日，快速凑诊断样本。
+            <b class="text-amber-300/90">产物是 replay，不是软件当时真的推荐过，绝不能当真实业绩。</b>
+          </span>
+        </div>
+        <div class="rounded-lg border border-amber-500/35 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300/90 leading-relaxed mt-2">
+          <b>为什么单列一个「诊断入口」：</b>它只是把历史行情重放一遍，用来观察复盘链路能不能跑通；
+          回补出来的记录<b class="text-amber-200">不是 live 真实记录</b>，不能冒充「软件给过这些信号」，
+          更不能当买入依据。最近几天的样本在复盘窗口下大多还<b class="text-amber-200">未到期（pending）</b>，
+          会被单列、不计入统计 —— 这是事实，不会为了让数字好看而剔除。
+          <template v-if="backfill"> {{ backfill.disclaimer }}</template>
+        </div>
+        <div v-if="backfill && backfill.ok" class="mt-2 space-y-1 text-[11px] leading-relaxed">
+          <p class="text-sky-300/90">· 回补区间：{{ backfill.asOfList.join(' / ') }}（{{ backfill.days }} 个连续交易日，最新 {{ backfill.latestAsOf }}）</p>
+          <p class="text-amber-300/90">· {{ backfill.expiryNote }}</p>
+          <p class="text-amber-300/90">· {{ backfill.dilutionWarning }}</p>
+          <p class="text-gray-500">· 逐日冻结：{{ backfillPerAsOfText }}；重复 {{ backfill.skipped }} 条已忽略（幂等，不灌水）。</p>
+        </div>
+        <div
+          v-if="backfillMsg"
+          class="text-xs px-3 py-2 rounded-lg border mt-2"
+          :class="backfillOk ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300' : 'border-amber-500/35 bg-amber-500/5 text-amber-300'"
+        >{{ backfillMsg }}</div>
       </div>
 
       <div class="border-t border-edge pt-3 flex items-center gap-3 flex-wrap text-sm">
@@ -830,6 +934,23 @@ const lastFreezeLabel = computed(() => {
         <p v-if="busy === 'sensitivity'" class="text-[11px] text-sky-300/90 mb-2">
           正在后台线程按 5 个窗口分别查真实日 K（等权基准较重，可能十几秒）——主界面保持可操作，不会被卡住。
         </p>
+        <!-- v0.9.33 逐窗口进度：只显示「已完成 N/total」，绝不显示任何单个窗口的超额或结论 -->
+        <div v-if="busy === 'sensitivity' && windowProgress" class="mb-3 px-1">
+          <div class="flex items-center justify-between text-[11px] text-sky-300/90 mb-1">
+            <span>{{ progressText }}</span>
+            <span class="text-gray-500">{{ progressPct }}%</span>
+          </div>
+          <div class="h-1.5 rounded-full bg-panel2 overflow-hidden">
+            <div
+              class="h-full rounded-full bg-sky-500/70 transition-all duration-200"
+              :style="{ width: progressPct + '%' }"
+            ></div>
+          </div>
+          <p class="text-[10px] text-gray-600 mt-1 leading-relaxed">
+            进度只表示「算完了几个窗口」，这里刻意不显示任何单个窗口的超额或结论 ——
+            完整结果只在全部窗口算完后一次性给出，避免看到某个好看窗口就急着按它下单。
+          </p>
+        </div>
 
         <template v-if="sensitivity">
           <p class="text-[11px] text-sky-300/90 px-1 mb-3 leading-relaxed">· 观察：{{ sensitivity.observation }}</p>

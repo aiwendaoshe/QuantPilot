@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { IpcRequestMap, IpcResponseMap, IpcChannel } from '@shared/types/ipc';
 import type { PullProgress, AppInfo } from '@shared/types/ipc';
+import type { WindowProgress } from '@shared/types/signalJournal';
 import { IPC, IPC_EVENT } from '@shared/constants/channels';
 
 // 暴露给渲染进程的类型安全 API（仅 invoke + 白名单事件订阅，
@@ -31,6 +32,15 @@ const api = {
     const handler = (_e: unknown, p: { path: string }): void => cb(p);
     ipcRenderer.on(IPC_EVENT.APP_NAVIGATE, handler);
     return () => ipcRenderer.removeListener(IPC_EVENT.APP_NAVIGATE, handler);
+  },
+  /**
+   * v0.9.33 订阅窗口敏感度逐窗口计算进度，返回取消订阅函数。
+   * 事件只带「已完成 N/total 个窗口」，绝不带任何中间收益 / 结论。
+   */
+  onWindowProgress(cb: (p: WindowProgress) => void): () => void {
+    const handler = (_e: unknown, p: WindowProgress): void => cb(p);
+    ipcRenderer.on(IPC_EVENT.JOURNAL_WINDOW_PROGRESS, handler);
+    return () => ipcRenderer.removeListener(IPC_EVENT.JOURNAL_WINDOW_PROGRESS, handler);
   },
 };
 

@@ -35,6 +35,7 @@ import type {
   SignalJournalReview,
   WindowSensitivity,
   WindowSensitivityRow,
+  WindowProgressCallback,
 } from '../src/shared/types/signalJournal';
 
 /**
@@ -197,12 +198,18 @@ export function computeReview(
  * 最后交给 buildWindowSensitivity 汇总。跨窗口共享 FactCaches 压掉重复 CTE。
  *
  * 这是主进程退化路径与 Worker 主路径**共同调用**的唯一编排入口。
+ *
+ * v0.9.33：新增**可选** onProgress 回调，每算完一个窗口报一次「已完成 N/total」。
+ * 回调只带 done/total/horizon、绝不带收益 / verdict；它是不影响返回值的纯副作用，
+ * 不传时行为与 v0.9.32 完全一致（验证脚本逐字段 JSON 一致断言不受影响）。
+ * 主进程退化路径与 Worker 主路径都把同一个回调传进来，故 UI 进度语义一致。
  */
 export function computeWindowSensitivity(
   q: JournalQuery,
   sourceFilter: JournalSourceFilter,
   horizons: number[],
   generatedAt?: string,
+  onProgress?: WindowProgressCallback,
 ): WindowSensitivity {
   const hs = normalizeHorizons(horizons);
   const days = loadTradingDays(q);
@@ -213,7 +220,7 @@ export function computeWindowSensitivity(
 
   // minSample 直接取纯函数返回，避免另写常量造成口径漂移
   let minSample = 30;
-  const rows: WindowSensitivityRow[] = hs.map((h) => {
+  const rows: WindowSensitivityRow[] = hs.map((h, i) => {
     const facts = computeFacts(q, entries, h, days, dayIdx, caches);
     const r = buildSignalJournalReview({
       facts,
@@ -223,6 +230,8 @@ export function computeWindowSensitivity(
       generatedAt,
     });
     minSample = r.summary.minSample;
+    // 逐窗口进度：只报「第几个算完了」，不泄露任何中间结果（防 p-hacking）
+    onProgress?.({ done: i + 1, total: hs.length, horizon: h });
     return {
       horizon: h,
       reviewed: r.summary.reviewed,

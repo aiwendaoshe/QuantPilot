@@ -16,7 +16,7 @@ import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
 import { fitAboutWindow } from '../about';
-import { IPC } from '@shared/constants/channels';
+import { IPC, IPC_EVENT } from '@shared/constants/channels';
 
 type Handler<C extends IpcChannel> = (
   event: IpcMainInvokeEvent,
@@ -150,7 +150,14 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.JOURNAL_AUTO_FREEZE_STATUS]: () =>
     signalJournalService.autoFreezeStatus(schedulerService.getConfig()),
   // v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐）
-  [IPC.JOURNAL_WINDOW_SENSITIVITY]: (_e, req) => signalJournalService.windowSensitivity(req),
+  // v0.9.33 逐窗口进度：只发给**发起请求的那个 sender**，不广播，避免多窗口串扰；
+  // 窗口已关闭则跳过（isDestroyed 检查），事件只带 done/total/horizon、不带任何中间结果。
+  [IPC.JOURNAL_WINDOW_SENSITIVITY]: (e, req) =>
+    signalJournalService.windowSensitivity(req, (p) => {
+      if (!e.sender.isDestroyed()) e.sender.send(IPC_EVENT.JOURNAL_WINDOW_PROGRESS, p);
+    }),
+  // v0.9.33 一键回补最近 N 个交易日（显式诊断入口；产物恒为 replay，绝不冒充真实推荐）
+  [IPC.JOURNAL_BACKFILL_RECENT]: (_e, req) => signalJournalService.backfillRecent(req),
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];

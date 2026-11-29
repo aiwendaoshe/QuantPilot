@@ -37,12 +37,17 @@ import type {
   AutoFreezeStatus,
   WindowSensitivity,
   JournalExportResult,
+  WindowProgress,
+  BackfillResult,
 } from '../../shared/types/signalJournal';
 
 const DEFAULT_TOP_N = 30;
 const DEFAULT_HORIZON = 20;
 const DEFAULT_STEP_DAYS = 15;
 const DEFAULT_MAX_POINTS = 8;
+/** v0.9.33 一键回补：默认最近 5 个连续交易日，上限 20（每多一天多切一个全市场 asOf，线性变慢） */
+const DEFAULT_BACKFILL_DAYS = 5;
+const MAX_BACKFILL_DAYS = 20;
 
 function clampInt(v: number | undefined, fallback: number, min: number, max: number): number {
   const n = Number(v);
@@ -93,6 +98,102 @@ function fail(source: JournalSource, error: string): SnapshotResult {
     perAsOf: [],
     worker: false,
     message: error,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.33 · 一键回补最近 N 个交易日（显式「诊断入口」）
+//
+// 与 snapshotReplay 的区别：snapshotReplay 按 stepDays 稀疏采样，且强制「之后还留够
+// horizon 个交易日」以保证到期；回补取的是**连续最近 N 个交易日**，天然包含刚发生的
+// 日期，复盘时大多是 pending —— 这是事实，如实提示，绝不为了「好看」偷偷剔除。
+//
+// ★诚实性架构保证：replayAndFreeze 把落库 source **写死为 replay**，不给调用方任何
+//   写成 live 的入口。live 只代表「软件当时真实给出的结果」，绝不能由事后回放伪造。
+// ---------------------------------------------------------------------------
+
+const BACKFILL_DISCLAIMER =
+  '本功能只是按「当前策略配置」对已发生行情做事后回放，用来快速凑诊断样本、观察复盘链路；'
+  + '它不代表软件当时真的给出过这些信号，不是真实 track record，不能冒充业绩，更不能当买入依据。'
+  + '历史重放含幸存者偏差与固定参数偏差；收益为库内收盘价变化观察，不含佣金/印花税/滑点，'
+  + '不模拟 T+1 与涨跌停不可成交。全部内容为事后统计，不预测未来走势，不构成投资建议。';
+
+interface ReplayOutcome {
+  ok: boolean;
+  error: string | null;
+  written: number;
+  skipped: number;
+  perAsOf: { asOf: string; written: number; skipped: number }[];
+}
+
+/**
+ * 「调用 Worker journalReplay + 幂等落库」的公共实现。
+ * snapshotReplay 与 backfillRecent 都走这里，冻结口径一字不差；
+ * Worker 不可用/失败一律不写任何记录，绝不伪造样本。
+ */
+async function replayAndFreeze(
+  picks: string[],
+  topN: number,
+  recentBars: number,
+  capturedAt: string,
+): Promise<ReplayOutcome> {
+  // ⚠️ 写死 replay：live 是「软件当时真实给出的结果」，只能由 freezeFromResult 产生，
+  // 任何事后回放 / 回补都不许伪装成 live（源码级断言锁死）。
+  const source: JournalSource = 'replay';
+  let res;
+  try {
+    res = await computeService.call({
+      kind: 'journalReplay',
+      dbPath: dataService.dbPath(),
+      limit: dataService.poolLimit(),
+      configs: strategyService.getConfig(),
+      asOfList: picks,
+      recentBars,
+      topN,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log.warn(`[signalJournal] ${source} Worker 调用异常:`, msg);
+    return {
+      ok: false,
+      error: `后台重放失败：${msg}（未写入任何记录）`,
+      written: 0,
+      skipped: 0,
+      perAsOf: [],
+    };
+  }
+  if (!res || !res.ok || res.kind !== 'journalReplay') {
+    return {
+      ok: false,
+      error: '后台计算不可用或已超时，本次未写入任何记录（绝不伪造样本）',
+      written: 0,
+      skipped: 0,
+      perAsOf: [],
+    };
+  }
+  const perAsOf: { asOf: string; written: number; skipped: number }[] = [];
+  let written = 0;
+  let skipped = 0;
+  for (const snap of res.snapshots) {
+    const rows = toInsertRows(snap.signals, snap.asOf, source, capturedAt);
+    const r = dataService.journalInsert(rows);
+    written += r.written;
+    skipped += r.skipped;
+    perAsOf.push({ asOf: snap.asOf, written: r.written, skipped: r.skipped });
+  }
+  return { ok: true, error: null, written, skipped, perAsOf };
+}
+
+function backfillFail(days: number, error: string): BackfillResult {
+  return {
+    ...fail('replay', error),
+    mode: 'recent-backfill',
+    asOfList: [],
+    latestAsOf: null,
+    days,
+    expiryNote: '本次未回补，没有产生任何样本。',
+    dilutionWarning: '未写入任何记录，不影响 live / replay 占比。',
+    disclaimer: BACKFILL_DISCLAIMER,
   };
 }
 
@@ -199,36 +300,10 @@ async function snapshotReplay(req: {
   const span = Math.max(0, lastIdx - firstIdx);
   const recentBars = Math.min(1500, SCREEN_BARS + span + 20);
 
-  let res;
-  try {
-    res = await computeService.call({
-      kind: 'journalReplay',
-      dbPath: dataService.dbPath(),
-      limit: dataService.poolLimit(),
-      configs: strategyService.getConfig(),
-      asOfList: picks,
-      recentBars,
-      topN,
-    });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    log.warn('[signalJournal] replay Worker 调用异常:', msg);
-    return fail('replay', `后台重放失败：${msg}（未写入任何记录）`);
-  }
-  if (!res || !res.ok || res.kind !== 'journalReplay') {
-    return fail('replay', '后台计算不可用或已超时，本次未写入任何记录（绝不伪造样本）');
-  }
-
-  const perAsOf: { asOf: string; written: number; skipped: number }[] = [];
-  let written = 0;
-  let skipped = 0;
-  for (const snap of res.snapshots) {
-    const rows = toInsertRows(snap.signals, snap.asOf, 'replay', capturedAt);
-    const r = dataService.journalInsert(rows);
-    written += r.written;
-    skipped += r.skipped;
-    perAsOf.push({ asOf: snap.asOf, written: r.written, skipped: r.skipped });
-  }
+  // v0.9.33：调用 + 幂等落库统一走 replayAndFreeze（与「一键回补」同一口径）
+  const outcome = await replayAndFreeze(picks, topN, recentBars, capturedAt);
+  if (!outcome.ok) return fail('replay', outcome.error ?? '后台重放失败（未写入任何记录）');
+  const { written, skipped, perAsOf } = outcome;
   const message =
     `已重放 ${picks.length} 个历史基准日（${picks[0]} ~ ${picks[picks.length - 1]}），`
     + `冻结 ${written} 条 replay 样本，重复 ${skipped} 条已忽略。`
@@ -247,6 +322,65 @@ async function snapshotReplay(req: {
     perAsOf,
     worker: true,
     message,
+  };
+}
+
+/**
+ * v0.9.33 一键回补最近 N 个**连续**交易日（显式「诊断入口」）。
+ *
+ * 按当前策略配置走 Worker 一次读池、多 asOf 切片回放，产物**恒为 replay 诊断样本**。
+ * 与「冻结当前选股信号(live)」是两回事：这里补出来的记录不是软件当时真的推荐过，
+ * 不能冒充真实 track record。重复点击靠 UNIQUE 幂等，不灌水。
+ */
+async function backfillRecent(req: { days?: number; topN?: number }): Promise<BackfillResult> {
+  const capturedAt = new Date().toISOString();
+  const days = clampInt(req.days, DEFAULT_BACKFILL_DAYS, 1, MAX_BACKFILL_DAYS);
+  const topN = clampInt(req.topN, DEFAULT_TOP_N, 10, 100);
+
+  const cal = dataService.tradingDays();
+  if (!cal.length || cal.length < 60) {
+    return backfillFail(days, '库内交易日不足 60 个，无法回补（请先拉取历史数据）');
+  }
+  const picks = cal.slice(-days); // 连续最近 N 个交易日，升序
+  const latestAsOf = picks[picks.length - 1]!;
+  // 每多回补一天，最早 asOf 就要多往前取一根；SCREEN_BARS 已含约 250 根策略所需样本
+  const recentBars = Math.min(1500, SCREEN_BARS + (picks.length - 1) + 20);
+
+  const outcome = await replayAndFreeze(picks, topN, recentBars, capturedAt);
+  if (!outcome.ok) return backfillFail(days, outcome.error ?? '后台重放失败（未写入任何记录）');
+  const { written, skipped, perAsOf } = outcome;
+
+  const message =
+    `已按当前策略配置回补最近 ${days} 个连续交易日（${picks[0]} ~ ${latestAsOf}），`
+    + `冻结 ${written} 条 replay 诊断样本，重复 ${skipped} 条已忽略。`
+    + '注意：这是历史重建，不是软件当时真的推荐过。';
+  log.info(
+    `[signalJournal] 最近 ${days} 日诊断回补完成 / ${written} 条 / 忽略 ${skipped} 条 · recentBars=${recentBars}`,
+  );
+  return {
+    ok: true,
+    error: null,
+    asOf: latestAsOf,
+    source: 'replay',
+    written,
+    skipped,
+    asOfCount: picks.length,
+    perAsOf,
+    worker: true,
+    message,
+    mode: 'recent-backfill',
+    asOfList: picks,
+    latestAsOf,
+    days,
+    expiryNote:
+      `回补的是「最近 ${days} 个连续交易日」，越靠近今天的样本越可能尚未到期：`
+      + '在默认 20 日复盘窗口下，末尾 20 个交易日内的基准日都会被单列为 pending、不计入统计；'
+      + '刚回补的日期要等行情真正走完才有事后结果。pending 绝不从统计里悄悄剔除来美化胜率。',
+    dilutionWarning:
+      '这次回补写入的是 replay 样本，会抬高记分卡里 replay 的占比、稀释真实 live 记录'
+      + '（v0.9.30「live / replay 口径对比」已点破）。想看软件真实给过什么，请把「来源」切到「仅 live」；'
+      + '不要把回补出来的诊断样本当成真实业绩。',
+    disclaimer: BACKFILL_DISCLAIMER,
   };
 }
 
@@ -353,24 +487,40 @@ function autoFreezeStatus(cfg: SchedulerConfig): AutoFreezeStatus {
 //   - 主路径 db 句柄 = Worker 内 openPoolDb(dbPath)（只读直连，主进程零数据克隆）
 //   - 退化路径 db 句柄 = 主进程 dataService.journalQuery()
 //   同一份共享 SQL（journalSql.ts）+ 同一个 buildSignalJournalReview，口径一字不差。
+//
+// v0.9.33：新增可选 onProgress，逐窗口回报「已完成 N/total」。两条路径都把回调透传给
+// 同一个共享编排，并各自如实标注 via（worker / main-fallback）；回调只带进度、
+// 不带任何中间收益，完整结果仍只在算完后一次性返回。导出 CSV 复用本方法但不传回调，
+// 因此不会误触发度事件。
 // ---------------------------------------------------------------------------
 
-async function windowSensitivity(req: {
-  source?: JournalSourceFilter;
-  horizons?: number[];
-}): Promise<WindowSensitivity> {
+async function windowSensitivity(
+  req: {
+    source?: JournalSourceFilter;
+    horizons?: number[];
+  },
+  onProgress?: (p: WindowProgress) => void,
+): Promise<WindowSensitivity> {
   const sourceFilter: JournalSourceFilter = req.source ?? 'all';
   const horizons = normalizeHorizons(req.horizons);
   const t0 = Date.now();
 
   // ① 主路径：Worker 线程查库 + 复盘，主进程 / UI 不被 CTE 重查询阻塞
   try {
-    const res = await computeService.call({
-      kind: 'windowSensitivity',
-      dbPath: dataService.dbPath(),
-      source: sourceFilter,
-      horizons,
-    });
+    const res = await computeService.call(
+      {
+        kind: 'windowSensitivity',
+        dbPath: dataService.dbPath(),
+        source: sourceFilter,
+        horizons,
+      },
+      (p) =>
+        onProgress?.({
+          ...p,
+          via: 'worker',
+          phase: p.done >= p.total ? 'done' : 'running',
+        }),
+    );
     if (res && res.ok && res.kind === 'windowSensitivity' && res.result) {
       const elapsedMs = Date.now() - t0;
       log.info(
@@ -385,7 +535,19 @@ async function windowSensitivity(req: {
   }
 
   // ② 退化路径：Worker 不可用/失败/超时 → 主进程同步算，如实标注，绝不静默改口径
-  const fallback = computeWindowSensitivity(dataService.journalQuery(), sourceFilter, horizons);
+  //    同样透传进度回调（via=main-fallback），让 UI 知道退化后算到第几个窗口。
+  const fallback = computeWindowSensitivity(
+    dataService.journalQuery(),
+    sourceFilter,
+    horizons,
+    undefined,
+    (p) =>
+      onProgress?.({
+        ...p,
+        via: 'main-fallback',
+        phase: p.done >= p.total ? 'done' : 'running',
+      }),
+  );
   const elapsedMs = Date.now() - t0;
   log.info(
     `[signalJournal] 窗口敏感度主进程退化完成 · ${horizons.join('/')} 日 · ${elapsedMs}ms · via=main-fallback`,
@@ -480,6 +642,7 @@ async function exportWindowCsv(
 export const signalJournalService = {
   snapshotLive,
   snapshotReplay,
+  backfillRecent,
   review,
   clear,
   autoFreezeTick,

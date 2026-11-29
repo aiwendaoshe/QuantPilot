@@ -6,6 +6,7 @@ import type {
   PullProgress,
   AppInfo,
 } from '@shared/types/ipc';
+import type { WindowProgress } from '@shared/types/signalJournal';
 
 declare global {
   interface Window {
@@ -23,6 +24,11 @@ export interface QuantApi {
   fitWindowHeight(height: number): Promise<void>;
   /** 订阅主进程路由跳转（托盘菜单 / 应用菜单），返回取消订阅函数 */
   onNavigate(cb: (p: { path: string }) => void): () => void;
+  /**
+   * v0.9.33 订阅窗口敏感度逐窗口计算进度，返回取消订阅函数。
+   * 事件只带「已完成 N/total 个窗口」，绝不带任何中间收益 / 结论。
+   */
+  onWindowProgress(cb: (p: WindowProgress) => void): () => void;
 }
 
 export {};
