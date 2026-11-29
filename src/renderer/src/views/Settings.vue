@@ -163,6 +163,19 @@ async function runNow(): Promise<void> {
             <input type="checkbox" v-model="draft.notifyDesktop" class="accent-[#f59e0b] w-5 h-5" />
           </label>
 
+          <!-- v0.9.29 收盘自动冻结：默认关闭，显式知情开启；与「非预测 / 可证伪」立身之本一致 -->
+          <label class="flex items-center justify-between border-t border-edge pt-4">
+            <div class="pr-4">
+              <div class="font-medium">收盘自动冻结信号日志 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 ml-1">v0.9.29</span></div>
+              <div class="text-xs text-gray-500 leading-relaxed mt-0.5">
+                选股完成后，把同一份真实结果幂等存档为 live 记录，供「信号复盘」日后用真实 K 线自我证伪。
+                应用需保持运行 + 定时任务启用 + 到点触发才会留痕；默认关闭，是否让软件每天自动留痕由你决定。
+                <span class="text-amber-400/90">这只是事后统计素材，不构成投资建议、不预测未来。</span>
+              </div>
+            </div>
+            <input type="checkbox" v-model="draft.autoFreeze" class="accent-[#f59e0b] w-5 h-5 shrink-0" />
+          </label>
+
           <label class="flex flex-col gap-1 text-xs text-gray-500">
             飞书 Webhook 地址（自定义机器人）
             <input

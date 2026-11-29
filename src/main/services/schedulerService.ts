@@ -2,7 +2,12 @@ import Store from 'electron-store';
 import { Notification } from 'electron';
 import log from 'electron-log';
 import { strategyService } from './strategyService';
-import { DEFAULT_SCHEDULER, type SchedulerConfig } from '../../../src/shared/types/scheduler';
+import { signalJournalService } from './signalJournalService';
+import {
+  DEFAULT_SCHEDULER,
+  normalizeScheduler,
+  type SchedulerConfig,
+} from '../../../src/shared/types/scheduler';
 import type { Signal } from '@shared/types/signal';
 
 interface StoreSchema {
@@ -14,13 +19,15 @@ const store = new Store<StoreSchema>({ defaults: { scheduler: DEFAULT_SCHEDULER 
 let timer: ReturnType<typeof setInterval> | null = null;
 
 export const schedulerService = {
+  /** 读配置一律过 normalizeScheduler：老版本落盘的配置没有 autoFreeze 字段，避免 undefined 混入 UI/IPC */
   getConfig(): SchedulerConfig {
-    return store.get('scheduler');
+    return normalizeScheduler(store.get('scheduler'));
   },
 
   setConfig(config: SchedulerConfig): { ok: boolean } {
-    store.set('scheduler', config);
-    log.info('[scheduler] 配置已保存', config);
+    const normalized = normalizeScheduler(config);
+    store.set('scheduler', normalized);
+    log.info('[scheduler] 配置已保存', normalized);
     this.restart();
     return { ok: true };
   },
@@ -62,6 +69,13 @@ export const schedulerService = {
     if (res.cached) log.info('[scheduler] 复用选股缓存，未重算');
     const summary = this.formatSummary(signals.slice(0, 10));
     log.info(`[scheduler] 选股完成，命中 ${signals.length} 只`);
+
+    // v0.9.29 收盘自动冻结：复用**同一份**真实结果幂等留痕，绝不重跑全市场扫描。
+    // 默认关闭；开关开启时才调用。signalJournalService 内部已吞异常，不会拖垮通知 / 飞书主流程。
+    if (cfg.autoFreeze) {
+      signalJournalService.autoFreezeTick(signals, res.dataDate);
+      log.info(`[scheduler] 已按 autoFreeze 开关冻结本次信号（asOf=${res.dataDate ?? '—'}）`);
+    }
 
     if (cfg.notifyDesktop && typeof Notification !== 'undefined') {
       const top1 = signals[0];

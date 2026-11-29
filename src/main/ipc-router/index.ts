@@ -146,6 +146,9 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.JOURNAL_REPLAY]: (_e, req) => signalJournalService.snapshotReplay(req),
   [IPC.JOURNAL_REVIEW]: (_e, req) => signalJournalService.review(req),
   [IPC.JOURNAL_CLEAR]: (_e, req) => signalJournalService.clear(req),
+  // v0.9.29 收盘自动冻结状态（只读内存态 + 定时任务配置，非预测）
+  [IPC.JOURNAL_AUTO_FREEZE_STATUS]: () =>
+    signalJournalService.autoFreezeStatus(schedulerService.getConfig()),
 };
 
 export function registerIpcHandlers(): void {

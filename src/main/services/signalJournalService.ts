@@ -19,6 +19,7 @@ import { strategyService } from './strategyService';
 import { buildSignalJournalReview, type JournalFact } from '../../../strategy/journalReview';
 import { SCREEN_BARS } from '../../../strategy/dbPool';
 import type { Signal } from '../../shared/types/signal';
+import type { SchedulerConfig } from '../../shared/types/scheduler';
 import type {
   JournalEntry,
   JournalInsertRow,
@@ -27,6 +28,7 @@ import type {
   SignalJournalReview,
   SnapshotResult,
   JournalClearResult,
+  AutoFreezeStatus,
 } from '../../shared/types/signalJournal';
 
 const DEFAULT_TOP_N = 30;
@@ -87,36 +89,49 @@ function fail(source: JournalSource, error: string): SnapshotResult {
 }
 
 /**
- * 冻结当前选股信号（live）。
- * 刻意调 strategyService.runScreener 而不是自己重算：冻结的必须是**用户屏幕上看到的那批结果**，
- * 且实时链路含板块真值；命中仪表盘的指纹缓存时毫秒级返回，不重复扫全市场。
+ * 幂等冻结一批「已经算好的」信号 —— 不重跑选股，直接落库。
+ * 供两条链路复用：
+ *   ① snapshotLive：先跑实时选股（含板块真值）→ 再冻结屏幕上那批真实结果；
+ *   ② autoFreezeTick：定时任务刚跑完选股 → 复用同一份结果，绝不为留痕再扫一遍全市场。
+ * 复用同一份结果是诚实性要求：另起一次扫描可能因指纹/时点差异拿到「另一批」信号，
+ * 那就不是「软件当时真实给出的结果」了。
  */
+function freezeFromResult(
+  signals: Signal[],
+  asOf: string | null,
+  source: JournalSource,
+  capturedAt: string,
+): SnapshotResult {
+  if (!asOf) return fail(source, '库内没有交易日，无法冻结信号（请先拉取历史数据）');
+  const rows = toInsertRows(signals, asOf, source, capturedAt);
+  const { written, skipped } = dataService.journalInsert(rows);
+  const message =
+    rows.length === 0
+      ? `${asOf} 没有命中任何选股信号，本次没有可冻结的记录。`
+      : `已冻结 ${written} 条真实信号（${asOf}，基于库内最新交易日数据）；重复 ${skipped} 条已忽略。`;
+  log.info(`[signalJournal] ${source} 冻结 ${written} 条 / 忽略 ${skipped} 条 · asOf=${asOf}`);
+  return {
+    ok: true,
+    error: null,
+    asOf,
+    source,
+    written,
+    skipped,
+    asOfCount: 1,
+    perAsOf: [{ asOf, written, skipped }],
+    // 信令来自实时选股链路（Worker 或指纹缓存）；冻结本身只做幂等 INSERT，不另起计算
+    worker: true,
+    message,
+  };
+}
+
+/** 冻结当前选股信号（live）。命中仪表盘指纹缓存时毫秒级返回，不重复扫全市场。 */
 async function snapshotLive(req: { topN?: number }): Promise<SnapshotResult> {
   const topN = clampInt(req.topN, DEFAULT_TOP_N, 10, 100);
   const capturedAt = new Date().toISOString();
   try {
     const res = await strategyService.runScreener({}, topN);
-    const asOf = res.dataDate;
-    if (!asOf) return fail('live', '库内没有交易日，无法冻结信号（请先拉取历史数据）');
-    const rows = toInsertRows(res.signals, asOf, 'live', capturedAt);
-    const { written, skipped } = dataService.journalInsert(rows);
-    const message =
-      rows.length === 0
-        ? `${asOf} 没有命中任何选股信号，本次没有可冻结的记录。`
-        : `已冻结 ${written} 条真实信号（${asOf}，基于 ${res.dataDate ?? '—'} 数据）；重复 ${skipped} 条已忽略。`;
-    log.info(`[signalJournal] live 冻结 ${written} 条 / 忽略 ${skipped} 条 · asOf=${asOf}`);
-    return {
-      ok: true,
-      error: null,
-      asOf,
-      source: 'live',
-      written,
-      skipped,
-      asOfCount: 1,
-      perAsOf: [{ asOf, written, skipped }],
-      worker: true,
-      message,
-    };
+    return freezeFromResult(res.signals, res.dataDate, 'live', capturedAt);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     log.warn('[signalJournal] live 冻结失败:', msg);
@@ -290,9 +305,86 @@ function clear(req: { confirm: boolean }): JournalClearResult {
   return { ok: true, deleted, error: null };
 }
 
+// ---------------------------------------------------------------------------
+// v0.9.29 · 收盘定时自动冻结
+//
+// 由 schedulerService 在「选股已完成、同一份真实结果还在手里」时调用，
+// 复用 freezeFromResult 幂等落库，绝不为留痕再跑一次全市场扫描。
+// 状态是**进程内内存态**：只反映本次启动以来的自动冻结动作，重启即清零，
+// 如实标注，绝不伪装成持久统计；永久留痕以 signal_journal 表为准。
+// ---------------------------------------------------------------------------
+interface AutoFreezeMemory {
+  last: AutoFreezeStatus['last'];
+  totalRuns: number;
+  totalWritten: number;
+}
+
+const autoFreezeMemory: AutoFreezeMemory = {
+  last: null,
+  totalRuns: 0,
+  totalWritten: 0,
+};
+
+/**
+ * 定时任务调用：把本次选股的真实结果冻结为 live 记录。
+ * 任何异常都吞成一条失败留痕，绝不让自动冻结拖垮通知 / 飞书主流程。
+ * @param signals 定时任务刚算出的信号（与推送给用户的是同一份）
+ * @param asOf    本次选股所依赖的库内最新交易日
+ */
+function autoFreezeTick(signals: Signal[], asOf: string | null): void {
+  const at = new Date().toISOString();
+  autoFreezeMemory.totalRuns += 1;
+  try {
+    const r = freezeFromResult(signals, asOf, 'live', at);
+    autoFreezeMemory.totalWritten += r.written;
+    autoFreezeMemory.last = {
+      at,
+      asOf,
+      written: r.written,
+      skipped: r.skipped,
+      ok: r.ok,
+      error: r.ok ? null : r.error,
+    };
+    log.info(
+      `[signalJournal] 定时自动冻结完成 · asOf=${asOf ?? '—'} 写入 ${r.written} 条 / 忽略 ${r.skipped} 条`,
+    );
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    autoFreezeMemory.last = { at, asOf, written: 0, skipped: 0, ok: false, error: msg };
+    log.warn('[signalJournal] 定时自动冻结失败（不影响通知主流程）:', msg);
+  }
+}
+
+/** 只读状态查询：把内存态与当前定时任务配置拼成 UI 可展示的诚实说明 */
+function autoFreezeStatus(cfg: SchedulerConfig): AutoFreezeStatus {
+  const schedule = `${String(cfg.hour).padStart(2, '0')}:${String(cfg.minute).padStart(2, '0')}`;
+  const effective = cfg.enabled && cfg.autoFreeze;
+  const note = effective
+    ? `自动冻结已开启：定时任务在每日 ${schedule} 选股完成后，会把同一份真实结果幂等冻结为 live 记录（不重跑选股）。`
+      + '仅当「应用正在运行 + 定时任务启用 + 到达触发时刻」三者同时满足才会留痕；'
+      + '应用关闭、休眠、非交易日或当天未触发的日子不会自动补记录，也不会伪造。'
+      + '同一交易日重复触发只会被 UNIQUE 约束忽略，不会灌水放大样本。'
+    : cfg.enabled
+      ? '定时任务已启用，但「收盘自动冻结」开关关闭 —— 当前只做选股与通知，不会自动往信号日志里写记录。'
+        + '如需长期积累真实 track record，请在「设置 → 定时任务」里显式开启该开关。'
+      : '定时任务未启用，自动冻结不会运行。需要「定时任务启用 + 收盘自动冻结开启」两者同时满足才会在每日触发时留痕。'
+        + '开关默认关闭，是否让软件自动留痕完全由你决定。';
+  return {
+    schedulerEnabled: cfg.enabled,
+    autoFreeze: cfg.autoFreeze,
+    schedule,
+    last: autoFreezeMemory.last,
+    totalRuns: autoFreezeMemory.totalRuns,
+    totalWritten: autoFreezeMemory.totalWritten,
+    note: `${note} 上面的「最近一次 / 累计」是本次启动以来的内存统计，重启即清零；永久留痕以 signal_journal 表为准。`,
+  };
+}
+
 export const signalJournalService = {
   snapshotLive,
   snapshotReplay,
   review,
   clear,
+  autoFreezeTick,
+  autoFreezeStatus,
 };

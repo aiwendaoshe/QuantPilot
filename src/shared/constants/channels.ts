@@ -36,6 +36,8 @@ export const IPC = {
   JOURNAL_REPLAY: 'journal:replay',
   JOURNAL_REVIEW: 'journal:review',
   JOURNAL_CLEAR: 'journal:clear',
+  /** v0.9.29 收盘自动冻结状态（只读内存态） */
+  JOURNAL_AUTO_FREEZE_STATUS: 'journal:autoFreezeStatus',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

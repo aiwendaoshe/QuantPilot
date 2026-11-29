@@ -17,6 +17,9 @@ import type {
   ExcessBin,
   SignalJournalReview,
   TrackVerdict,
+  AttributionGroup,
+  AttributionResult,
+  JournalAttribution,
 } from '../src/shared/types/signalJournal';
 
 /** 服务层查库后填好的「一条信号的事后事实」；纯函数不再读盘 */
@@ -137,6 +140,169 @@ const VERDICT_LABEL: Record<TrackVerdict, string> = {
   mixed: '有正超额 · 但可能只是运气',
   'positive-history': '历史有正超额 · 不等于未来',
 };
+
+// ---------------------------------------------------------------------------
+// v0.9.29 · 分组归因（纯函数，事后切片，非排行榜）
+//
+// 刻意不做的事（与产品「非预测 / 非投资建议 / 小白守护」一脉相承）：
+//   - 不按超额或胜率排序，不产出「最优组 / 推荐组 / 该买哪一组」；
+//   - 每组复用记分卡的保守结论档位，样本不足恒为 insufficient；
+//   - pending / invalid 单列计数，不进统计、不美化；
+//   - 明确说明「分组后样本更薄 + 多重比较」会放大假差异。
+// ---------------------------------------------------------------------------
+
+/** 评分区间固定分箱（从低到高，绝不按表现重排） */
+const SCORE_BANDS: { key: string; label: string; min: number; max: number }[] = [
+  { key: 'lt60', label: '评分 < 60', min: -Infinity, max: 60 },
+  { key: '60to70', label: '60 ~ 70', min: 60, max: 70 },
+  { key: '70to80', label: '70 ~ 80', min: 70, max: 80 },
+  { key: '80to90', label: '80 ~ 90', min: 80, max: 90 },
+  { key: 'ge90', label: '评分 ≥ 90', min: 90, max: Infinity },
+];
+
+function scoreBandKeyOf(score: number): string {
+  const b = SCORE_BANDS.find((x) => score >= x.min && score < x.max);
+  return b ? b.key : SCORE_BANDS[SCORE_BANDS.length - 1]!.key;
+}
+
+/** 把一组 rows 汇总成一个归因分组（只统计 reviewed 且超额有效者） */
+function summarizeGroup(
+  key: string,
+  label: string,
+  rows: ReviewRow[],
+  minSample: number,
+): AttributionGroup {
+  const excess: number[] = [];
+  let pending = 0;
+  let invalid = 0;
+  for (const r of rows) {
+    if (r.status === 'pending') {
+      pending += 1;
+    } else if (r.status === 'invalid') {
+      invalid += 1;
+    } else if (r.excess !== null && Number.isFinite(r.excess)) {
+      excess.push(r.excess);
+    }
+  }
+  const n = excess.length;
+  const avgExcess = mean(excess);
+  const medianExcess = median(excess);
+  const winRate = n > 0 ? excess.filter((x) => x > 0).length / n : null;
+  const tStat = tStatOf(excess);
+  const verdict = verdictOf(n, minSample, avgExcess, tStat);
+  return {
+    key,
+    label,
+    sample: n,
+    pending,
+    invalid,
+    avgExcess,
+    medianExcess,
+    winRate,
+    tStat,
+    verdict,
+    verdictLabel: VERDICT_LABEL[verdict],
+  };
+}
+
+/**
+ * 按 key 把 rows 分桶，再按传入的「固定自然序」keyOrder 输出分组。
+ * keyOrder 为空的桶（没有任何冻结记录）不展示，避免一堆空行干扰阅读。
+ */
+function groupBy(
+  rows: ReviewRow[],
+  keyOf: (r: ReviewRow) => string,
+  labelOf: (key: string) => string,
+  keyOrder: string[],
+  minSample: number,
+): AttributionGroup[] {
+  const buckets = new Map<string, ReviewRow[]>();
+  for (const r of rows) {
+    const k = keyOf(r);
+    const arr = buckets.get(k);
+    if (arr) arr.push(r);
+    else buckets.set(k, [r]);
+  }
+  // 固定自然序优先；出现计划外的 key（如新策略 ID）追加在其后，按字典序兜底
+  const planned = keyOrder.filter((k) => buckets.has(k));
+  const extra = [...buckets.keys()].filter((k) => !keyOrder.includes(k)).sort();
+  return [...planned, ...extra].map((k) =>
+    summarizeGroup(k, labelOf(k), buckets.get(k)!, minSample),
+  );
+}
+
+/**
+ * 构建三维度归因。纯函数：只吃记分卡已经算好的 ReviewRow[]，不碰任何 IO。
+ * 全部结论都是「对已发生样本的事后切片」，不含任何预测或选股指令。
+ */
+export function buildAttribution(rows: ReviewRow[], minSample: number): JournalAttribution {
+  const reviewedTotal = rows.filter(
+    (r) => r.status === 'reviewed' && r.excess !== null && Number.isFinite(r.excess),
+  ).length;
+
+  // 维度一：策略（按 strategyId 字典序 —— 固定自然序，不按超额排序）
+  const strategyKeys = [...new Set(rows.map((r) => r.strategyId))].sort();
+  const byStrategy: AttributionResult = {
+    dimension: 'strategy',
+    label: '按策略',
+    groups: groupBy(
+      rows,
+      (r) => r.strategyId,
+      (k) => k,
+      strategyKeys,
+      minSample,
+    ),
+    caveat: '各策略的启用状态、参数与行情阶段在冻结时并不相同，横向比较只能看「当时那批信号后来走成什么样」，不能据此判定某个策略更好。',
+  };
+
+  // 维度二：评分区间（从低到高固定顺序）
+  const byScoreBand: AttributionResult = {
+    dimension: 'scoreBand',
+    label: '按评分区间',
+    groups: groupBy(
+      rows,
+      (r) => scoreBandKeyOf(r.score),
+      (k) => SCORE_BANDS.find((b) => b.key === k)?.label ?? k,
+      SCORE_BANDS.map((b) => b.key),
+      minSample,
+    ),
+    caveat: '评分只是冻结那一刻的横截面快照，不参与事后收益计算；把它拿来分档，只能观察「不同评分档的信号当时表现」，绝不等于「高分档未来更赚钱」。',
+  };
+
+  // 维度三：来源（live → replay 固定顺序）
+  const bySource: AttributionResult = {
+    dimension: 'source',
+    label: '按来源',
+    groups: groupBy(
+      rows,
+      (r) => r.source,
+      (k) => (k === 'live' ? 'live · 真实记录' : 'replay · 历史重放'),
+      ['live', 'replay'],
+      minSample,
+    ),
+    caveat: 'replay 是事后重建、含幸存者与固定参数偏差，不能与 live 直接比高低；只有 live 才是软件当时真实给出的结果。',
+  };
+
+  const disclaimer =
+    '分组归因只是把「已经复盘过的样本」按策略 / 评分 / 来源切成几片分别描述，属于事后切片，不是排行榜，更不是选股建议。'
+    + '分组后每组样本更薄、随机波动更大，多个维度反复比较还会放大「看起来有差异」的假象（多重比较问题）。'
+    + '样本不足 30 条的组一律标「证据不足」；任何一组出现正超额，都不代表该组未来更好，也不能据此挑选策略、评分档或来源来下单。'
+    + '历史有正超额 ≠ 未来能复制 ≠ 买入依据。本页不构成投资建议、不预测未来走势。';
+
+  const method =
+    '对已到期且数据齐全（reviewed）的信号，按三个维度分别分组：策略 strategyId、冻结时的评分区间、来源 live/replay。'
+    + '每组计算到期样本数、平均 / 中位超额、跑赢全市场等权的比例、超额均值 t 统计，并复用记分卡的保守结论档位（样本 < 30 恒为「证据不足」）。'
+    + '分组按固定自然序排列（策略字典序 / 评分档从低到高 / live→replay），刻意不按超额或胜率排序，也不产出「最优组」。'
+    + 'pending（未到期）与 invalid（数据缺失）单列计数、不进统计。收益口径与记分卡完全一致：库内前复权收盘、相对全市场等权、不含交易成本。';
+
+  return {
+    minSample,
+    reviewedTotal,
+    dimensions: [byStrategy, byScoreBand, bySource],
+    disclaimer,
+    method,
+  };
+}
 
 /**
  * 汇总一页「可证伪的记分卡」。
@@ -353,5 +519,6 @@ export function buildSignalJournalReview(input: BuildReviewInput): SignalJournal
     notes,
     method,
     disclaimer,
+    attribution: buildAttribution(rows, minSample),
   };
 }

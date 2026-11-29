@@ -163,6 +163,8 @@ export interface SignalJournalReview {
   notes: string[];
   method: string;
   disclaimer: string;
+  /** v0.9.29 分组归因（按策略 / 评分区间 / 来源切片；非排行榜、非推荐） */
+  attribution: JournalAttribution;
 }
 
 /** 冻结 / 批量重放返回 */
@@ -190,4 +192,89 @@ export interface JournalClearResult {
   ok: boolean;
   deleted: number;
   error: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.29 · 分组归因（事后切片，非排行榜、非推荐）
+// ---------------------------------------------------------------------------
+
+/** 归因维度：策略 / 评分区间 / 来源 */
+export type AttributionDimension = 'strategy' | 'scoreBand' | 'source';
+
+/**
+ * 单组归因统计。刻意复用记分卡的保守结论档位：
+ * 任何一组样本不足 minSample 一律 insufficient，绝不给「这组更好」的暗示。
+ */
+export interface AttributionGroup {
+  /** 分组键（策略 ID / 评分档标签 / 来源字面量） */
+  key: string;
+  /** 展示名 */
+  label: string;
+  /** 该组到期且数据齐全、真正参与统计的条数 */
+  sample: number;
+  /** 该组未到期 / 数据缺失条数（单列，不进统计） */
+  pending: number;
+  invalid: number;
+  avgExcess: number | null;
+  medianExcess: number | null;
+  winRate: number | null;
+  tStat: number | null;
+  /** 复用 TrackVerdict：样本不足恒为 insufficient */
+  verdict: TrackVerdict;
+  verdictLabel: string;
+}
+
+export interface AttributionResult {
+  dimension: AttributionDimension;
+  label: string;
+  /**
+   * 分组刻意按**固定自然序**排列（策略名字典序 / 评分档从低到高 / live→replay），
+   * 绝不按超额或胜率排序 —— 一排序就变成「最优组排行榜」，会诱导用户按组下单。
+   */
+  groups: AttributionGroup[];
+  /** 该维度的一句话诚实提醒（UI 原样展示） */
+  caveat: string;
+}
+
+export interface JournalAttribution {
+  /** 与记分卡一致的最小样本门槛 */
+  minSample: number;
+  /** 参与归因的到期样本总数（等于记分卡 summary.reviewed） */
+  reviewedTotal: number;
+  dimensions: AttributionResult[];
+  /** 全局免责（UI 醒目展示） */
+  disclaimer: string;
+  /** 口径说明（UI 原样展示） */
+  method: string;
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.29 · 收盘定时自动冻结（默认关闭，显式知情开启）
+// ---------------------------------------------------------------------------
+
+/** 定时自动冻结的运行状态（主进程内存态，重启即清零，如实标注） */
+export interface AutoFreezeStatus {
+  /** 定时任务总开关是否启用（autoFreeze 生效的前提） */
+  schedulerEnabled: boolean;
+  /** 收盘后自动把当日真实信号冻结为 live 记录的开关 */
+  autoFreeze: boolean;
+  /** 触发时刻 HH:MM */
+  schedule: string;
+  /** 本次进程内最近一次自动冻结结果；null = 本次启动尚未触发过 */
+  last: {
+    /** 触发时刻 ISO */
+    at: string;
+    /** 采用的信号基准交易日 */
+    asOf: string | null;
+    written: number;
+    skipped: number;
+    ok: boolean;
+    error: string | null;
+  } | null;
+  /** 本次进程内自动冻结累计触发次数 */
+  totalRuns: number;
+  /** 本次进程内自动冻结累计写入条数 */
+  totalWritten: number;
+  /** 诚实说明（UI 原样展示） */
+  note: string;
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { RouterLink } from 'vue-router';
 import * as echarts from 'echarts';
 import type { EChartsOption } from 'echarts';
 import { quantApi } from '../api/quantApi';
@@ -10,6 +11,9 @@ import type {
   SignalJournalReview,
   SnapshotResult,
   TrackVerdict,
+  AutoFreezeStatus,
+  AttributionDimension,
+  AttributionResult,
 } from '@shared/types/signalJournal';
 
 const result = ref<SignalJournalReview | null>(null);
@@ -19,6 +23,30 @@ const actionMsg = ref('');
 const actionOk = ref(true);
 const busy = ref<'live' | 'replay' | 'clear' | ''>('');
 const clearArmed = ref(false);
+
+// v0.9.29 收盘自动冻结状态（只读内存态 + 定时任务配置）
+const autoFreeze = ref<AutoFreezeStatus | null>(null);
+const autoFreezeError = ref('');
+async function loadAutoFreeze(): Promise<void> {
+  try {
+    autoFreeze.value = await quantApi().invoke('journal:autoFreezeStatus');
+  } catch (e) {
+    // 状态读取失败不阻断记分卡主流程，仅在状态条上如实提示
+    autoFreeze.value = null;
+    autoFreezeError.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+// v0.9.29 分组归因：三维度切换，默认按策略
+const attributionTab = ref<AttributionDimension>('strategy');
+const ATTRIBUTION_TABS: { key: AttributionDimension; label: string }[] = [
+  { key: 'strategy', label: '按策略' },
+  { key: 'scoreBand', label: '按评分区间' },
+  { key: 'source', label: '按来源' },
+];
+const currentAttribution = computed<AttributionResult | null>(
+  () => result.value?.attribution.dimensions.find((d) => d.dimension === attributionTab.value) ?? null,
+);
 
 const horizon = ref(20);
 const sourceFilter = ref<JournalSourceFilter>('all');
@@ -43,6 +71,8 @@ async function refresh(): Promise<void> {
     });
     await nextTick();
     renderChart();
+    // 自动冻结状态与记分卡一起刷新（冻结/重放/清空后状态可能变化）
+    void loadAutoFreeze();
   } catch (e) {
     errorMsg.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -202,6 +232,14 @@ const verdictMeta = computed(() =>
   result.value ? VERDICT_META[result.value.verdict] : VERDICT_META.insufficient,
 );
 
+/** 归因分组结论用同一套保守配色；样本不足恒为灰（insufficient） */
+function groupVerdictBadge(v: TrackVerdict): string {
+  return VERDICT_META[v].badge;
+}
+function groupExcessClass(v: number | null | undefined): string {
+  return excessClass(v);
+}
+
 const shownRows = computed<ReviewRow[]>(() => (result.value ? result.value.rows.slice(0, 200) : []));
 const statCards = computed(() => {
   const s = result.value?.summary;
@@ -221,6 +259,12 @@ const generatedLabel = computed(() => {
   if (!result.value) return '';
   const d = new Date(result.value.generatedAt);
   return Number.isNaN(d.getTime()) ? result.value.generatedAt : d.toLocaleString('zh-CN');
+});
+const lastFreezeLabel = computed(() => {
+  const at = autoFreeze.value?.last?.at;
+  if (!at) return '本次启动尚未触发';
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? at : d.toLocaleString('zh-CN');
 });
 </script>
 
@@ -247,6 +291,53 @@ const generatedLabel = computed(() => {
     <div v-if="errorMsg" class="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-300">
       读取失败：{{ errorMsg }}
     </div>
+
+    <!-- v0.9.29 收盘自动冻结状态条：只读内存态 + 定时任务配置，绝不粉饰 -->
+    <section class="bg-panel2 border border-edge rounded-xl p-3">
+      <div class="flex items-center gap-3 flex-wrap">
+        <h2 class="text-sm font-semibold text-gray-200">收盘自动冻结</h2>
+        <span
+          v-if="autoFreeze"
+          class="text-[11px] px-2 py-0.5 rounded border"
+          :class="autoFreeze.schedulerEnabled && autoFreeze.autoFreeze
+            ? 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10'
+            : 'border-gray-500/35 text-gray-400 bg-gray-500/10'"
+        >{{ autoFreeze.schedulerEnabled && autoFreeze.autoFreeze ? '已开启' : '未开启' }}</span>
+        <span v-if="autoFreeze" class="text-[11px] text-gray-500">
+          触发时刻 {{ autoFreeze.schedule }} · 定时任务{{ autoFreeze.schedulerEnabled ? '已启用' : '未启用' }} ·
+          自动冻结开关{{ autoFreeze.autoFreeze ? '已开' : '已关' }}
+        </span>
+        <RouterLink
+          to="/settings"
+          class="ml-auto text-[11px] px-2.5 py-1 rounded border border-panel2 text-gray-400 hover:bg-panel2 hover:text-gray-200"
+        >去「设置 → 定时任务」开启</RouterLink>
+      </div>
+      <div v-if="autoFreeze" class="mt-2 grid grid-cols-2 md:grid-cols-4 gap-2">
+        <div class="bg-panel border border-edge rounded-lg px-3 py-2">
+          <div class="text-[10px] text-gray-500">最近一次触发</div>
+          <div class="text-xs text-gray-300 mt-0.5 truncate" :title="lastFreezeLabel">{{ lastFreezeLabel }}</div>
+        </div>
+        <div class="bg-panel border border-edge rounded-lg px-3 py-2">
+          <div class="text-[10px] text-gray-500">最近一次结果</div>
+          <div class="text-xs mt-0.5" :class="autoFreeze.last && !autoFreeze.last.ok ? 'text-amber-300' : 'text-gray-300'">
+            <template v-if="autoFreeze.last">
+              {{ autoFreeze.last.ok ? `写入 ${autoFreeze.last.written} / 忽略 ${autoFreeze.last.skipped}` : `失败：${autoFreeze.last.error ?? '未知'}` }}
+            </template>
+            <template v-else>—</template>
+          </div>
+        </div>
+        <div class="bg-panel border border-edge rounded-lg px-3 py-2">
+          <div class="text-[10px] text-gray-500">本次启动累计触发</div>
+          <div class="text-xs text-gray-300 mt-0.5">{{ autoFreeze.totalRuns }} 次</div>
+        </div>
+        <div class="bg-panel border border-edge rounded-lg px-3 py-2">
+          <div class="text-[10px] text-gray-500">本次启动累计写入</div>
+          <div class="text-xs text-gray-300 mt-0.5">{{ autoFreeze.totalWritten }} 条</div>
+        </div>
+      </div>
+      <p v-if="autoFreeze" class="text-[11px] text-gray-500 mt-2 leading-relaxed">{{ autoFreeze.note }}</p>
+      <p v-else-if="autoFreezeError" class="text-[11px] text-amber-300/90 mt-2">状态读取失败：{{ autoFreezeError }}（不影响记分卡）</p>
+    </section>
 
     <!-- 操作区：冻结 / 重放 / 复盘参数 / 清空 -->
     <section class="bg-panel2 border border-edge rounded-xl p-3 space-y-3">
@@ -383,6 +474,69 @@ const generatedLabel = computed(() => {
           <span class="text-red-400">红 = 跑赢等权</span> · <span class="text-green-400">绿 = 跑输等权</span>（A 股涨红跌绿习惯）。
           只统计已到期且数据齐全的 {{ result.summary.reviewed }} 条；未到期与数据缺失不进图。
         </p>
+      </section>
+
+      <!-- v0.9.29 分组归因：事后切片，非排行榜、非推荐 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <div class="flex items-center gap-3 flex-wrap mb-2">
+          <h2 class="text-sm font-semibold text-gray-200">分组归因 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.29</span></h2>
+          <div class="flex gap-1">
+            <button
+              v-for="t in ATTRIBUTION_TABS"
+              :key="t.key"
+              class="text-xs px-2.5 py-1 rounded-lg border transition-colors"
+              :class="attributionTab === t.key
+                ? 'border-accent/40 bg-panel2 text-accent'
+                : 'border-transparent text-gray-400 hover:text-gray-200 hover:bg-panel2'"
+              @click="attributionTab = t.key"
+            >{{ t.label }}</button>
+          </div>
+          <span class="ml-auto text-[11px] text-gray-500">
+            到期样本 {{ result.attribution.reviewedTotal }} 条 · 每组门槛 {{ result.attribution.minSample }} 条
+          </span>
+        </div>
+
+        <!-- 醒目免责：一排序就变「最优组排行榜」，这里刻意不排序、不说哪组好 -->
+        <div class="rounded-lg border border-amber-500/35 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300/90 leading-relaxed mb-3">
+          <b>这不是排行榜，也不是选股建议。</b>分组按固定自然序排列（策略名 / 评分档 / 来源），
+          <b class="text-amber-200">刻意不按超额或胜率排序</b>；分组后每组样本更薄、随机波动更大，反复比较多维度还会放大假差异。
+          样本不足 {{ result.attribution.minSample }} 条一律标「证据不足」；任何一组出现正超额都不代表它未来更好，更不能据此挑组下单。
+          {{ result.attribution.disclaimer }}
+        </div>
+
+        <div v-if="currentAttribution" class="overflow-auto">
+          <table class="w-full text-xs whitespace-nowrap">
+            <thead class="text-gray-400">
+              <tr class="border-b border-edge">
+                <th class="py-1.5 text-left">{{ currentAttribution.label }}</th>
+                <th class="text-center">到期样本</th>
+                <th class="text-center">未到期 / 缺失</th>
+                <th class="text-center">平均超额</th>
+                <th class="text-center">中位超额</th>
+                <th class="text-center">跑赢比例</th>
+                <th class="text-center">t 统计</th>
+                <th class="text-left">结论</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="g in currentAttribution.groups" :key="g.key" class="border-b border-edge/50">
+                <td class="py-1.5 text-gray-200">{{ g.label }}</td>
+                <td class="text-center text-gray-300">{{ g.sample }}</td>
+                <td class="text-center text-gray-500">{{ g.pending }} / {{ g.invalid }}</td>
+                <td class="text-center font-medium" :class="groupExcessClass(g.avgExcess)">{{ pct(g.avgExcess) }}</td>
+                <td class="text-center" :class="groupExcessClass(g.medianExcess)">{{ pct(g.medianExcess) }}</td>
+                <td class="text-center" :class="g.winRate !== null && g.winRate > 0.5 ? 'text-red-400' : 'text-gray-400'">{{ pct(g.winRate, 1) }}</td>
+                <td class="text-center text-gray-400">{{ num(g.tStat) }}</td>
+                <td class="text-left">
+                  <span class="text-[10px] px-1.5 py-0.5 rounded border" :class="groupVerdictBadge(g.verdict)">{{ g.verdictLabel }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-if="!currentAttribution.groups.length" class="text-xs text-gray-500 py-4 text-center">该维度暂无冻结记录。</p>
+          <p class="text-[11px] text-gray-500 mt-2 leading-relaxed">· {{ currentAttribution.caveat }}</p>
+        </div>
+        <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ result.attribution.method }}</p>
       </section>
 
       <!-- 样本构成 -->
