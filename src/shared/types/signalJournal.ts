@@ -64,6 +64,8 @@ export type ReviewStatus = 'reviewed' | 'pending' | 'invalid';
 /** 单条信号的事后复盘明细 */
 export interface ReviewRow {
   id: number;
+  /** 冻结写入时刻（ISO）；v0.9.34 用于按「数据快照批次」做口径体检 */
+  capturedAt: string;
   asOf: string;
   source: JournalSource;
   code: string;
@@ -169,6 +171,8 @@ export interface SignalJournalReview {
   rolling: RollingTrend;
   /** v0.9.30 live / replay 口径差异对比（防 replay 稀释真实记录，带真实占比的稀释警告） */
   sourceComparison: SourceComparison;
+  /** v0.9.34 按冻结批次（数据快照时间）分段的口径体检，只作数据质量提示、绝不改收益口径 */
+  vintage: VintageCheck;
 }
 
 /** 冻结 / 批量重放返回 */
@@ -508,3 +512,157 @@ export interface WindowProgress {
 
 /** 共享编排的进度回调：只产出「完成到第几个窗口」，不带任何结果字段 */
 export type WindowProgressCallback = (p: Pick<WindowProgress, 'done' | 'total' | 'horizon'>) => void;
+
+// ---------------------------------------------------------------------------
+// v0.9.34 · 冻结批次口径体检（按「数据快照时间」分段）
+//
+// ⚠️ 定位（断言锁死，不是口号）：这是**数据质量提示**，不是收益对比、不是排行榜。
+//   - 只回答「这些记录是在怎样的数据快照下冻的、库更新后有没有口径漂移风险」：
+//     每段给冻结条数 / 到期 / pending / invalid / 冻结价偏差 / live·replay 构成 / asOf 覆盖；
+//   - **绝不产出 avgExcess / winRate / verdict / best / rank / recommended** ——
+//     一旦按批次比收益高低，就会诱导「挑某批数据下单」，且把数据更新误读成策略变好/变差；
+//   - **绝不改任何收益口径**：收益始终以库内收盘为准、口径与记分卡完全一致，
+//     本视图只多一层「按 capturedAt 分段」的观察，纯只读、零 IO、零查库；
+//   - 按 capturedAt **时间升序固定输出**，不按任何指标重排；
+//   - flags 只给「建议重新拉取数据 / 该批多为 pending / 混合来源注意稀释」这类数据质量提示。
+// 全部非预测、非投资建议。
+// ---------------------------------------------------------------------------
+
+/** 一个冻结批次（同一 capturedAt = 同一次冻结动作、同一份数据快照） */
+export interface VintageCohort {
+  /** 批次键：冻结写入时刻 capturedAt（同一次动作的每条记录共享） */
+  batchKey: string;
+  /** ISO 冻结时刻（展示用） */
+  capturedAt: string;
+  /** 该批冻结总条数 */
+  total: number;
+  reviewed: number;
+  pending: number;
+  invalid: number;
+  /** 冻结价与库内收盘偏差 >1% 的条数 */
+  priceMismatch: number;
+  /** live / replay 构成 */
+  live: number;
+  replay: number;
+  /** 该批覆盖的信号基准日范围 [最早, 最晚]；空批为 null */
+  asOfFrom: string | null;
+  asOfTo: string | null;
+  /** 纯数据质量提示（描述，不评好坏、不给收益方向） */
+  flags: string[];
+}
+
+export interface VintageCheck {
+  /** 当前来源筛选（切「仅 live / 仅 replay」时如实标注统计范围） */
+  sourceFilter: JournalSourceFilter;
+  /** 按 capturedAt 时间升序固定输出，绝不按条数 / 偏差重排 */
+  cohorts: VintageCohort[];
+  /** 批次数 */
+  batchCount: number;
+  /** 参与体检的记录总数 */
+  totalRecords: number;
+  /** 与记分卡一致的最小样本门槛（仅展示，体检**不**据此下任何收益结论） */
+  minSample: number;
+  /** 带真实数字的口径观察 */
+  observation: string;
+  /** 醒目提醒（UI 原样展示） */
+  caveat: string;
+  method: string;
+  disclaimer: string;
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.34 · 配置快照对比（同一批历史日 × 多组策略配置，replay 诊断）
+//
+// ⚠️ 定位（断言锁死，不是口号）：这是**「换配置结论会不会变」的敏感性观察**，
+//   绝不是「调参就能变好」、更不是配置排行榜。
+//   - 只回答「用几组预设配置对同一批历史日回放，事后记分卡结论是否一致」；
+//   - **绝不产出 bestConfig / optimal / rank / recommended / winner** ——
+//     在同一批已发生行情上挑最高超额的配置，本质是数据窥探(p-hacking / 参数过拟合)，
+//     样本外几乎必然失效；固定按**输入序**输出，不按超额重排；
+//   - 全部是 replay 事后重建，**恒标 replay**、含幸存者/固定参数偏差，不是软件当时真推荐过；
+//   - **纯内存不落库**：绝不写 signal_journal、绝不稀释真实 live 记录占比；
+//   - 保守一致性：任一组样本不足 minSample → 整体 insufficient（一票否决）；
+//     verdict 不一致 → drifting；一致 → consistent（标签仍叫「不等于未来」）。
+//   - 三组配置是**预设固定**（当前 / 全默认 / 单策略基线），用户**不能自由调参**——
+//     从产品形态上就不给「调参旋钮」，避免被读成优化工具。
+// 全部事后统计，非预测、非投资建议。
+// ---------------------------------------------------------------------------
+
+/** 预设配置变体（固定，不可自由调参） */
+export type ConfigVariantKey = 'current' | 'allDefaults' | 'singleBaseline';
+
+export interface ConfigVariantMeta {
+  key: ConfigVariantKey;
+  label: string;
+  /** 该配置的口径说明（UI 展示，让人知道差异是什么、不是「更好」） */
+  description: string;
+}
+
+/** 某一组配置在「同一批历史日」上的事后记分卡轻量行 */
+export interface ConfigComparisonRow {
+  key: ConfigVariantKey;
+  label: string;
+  description: string;
+  /** 该组在这批历史日上回放出的信号条数（纯内存，未落库） */
+  signalCount: number;
+  /** 到期且数据齐全、真正参与统计的条数 */
+  reviewed: number;
+  pending: number;
+  invalid: number;
+  avgExcess: number | null;
+  winRate: number | null;
+  tStat: number | null;
+  /** 复用记分卡的保守结论档位（样本不足恒 insufficient） */
+  verdict: TrackVerdict;
+  verdictLabel: string;
+  sufficient: boolean;
+}
+
+/** 配置一致性判定：保守三态，刻意不设「已验证有效」这类绿灯 */
+export type ConfigConsistency = 'insufficient' | 'drifting' | 'consistent';
+
+export interface ConfigComparison {
+  generatedAt: string;
+  /** 固定标记：一次「同一批历史日 × 多组预设配置」的 replay 诊断动作 */
+  mode: 'config-replay-diagnostic';
+  /** 恒为 replay —— 绝无 live，从类型上杜绝冒充真实记录 */
+  source: JournalSource;
+  /** 复盘窗口（交易日），所有组共用同一窗口 */
+  horizon: number;
+  /** 同一批历史基准日（升序），所有组共用 */
+  asOfList: string[];
+  /** 实际跑过的配置组（固定输入序） */
+  variants: ConfigVariantMeta[];
+  /** 按固定输入序输出，绝不按超额 / 胜率重排 */
+  rows: ConfigComparisonRow[];
+  minSample: number;
+  consistency: ConfigConsistency;
+  consistencyLabel: string;
+  /** 出现过的结论档位（如实展示漂移，不合并成一句好听的话） */
+  verdictSpread: string[];
+  /** 带真实数字的一致性观察 */
+  observation: string;
+  /** 醒目提醒（UI 原样展示） */
+  caveat: string;
+  method: string;
+  disclaimer: string;
+  /** 醒目：本次纯内存诊断，未写入任何 signal_journal 记录 */
+  persistenceNote: string;
+  /** 计算通道（服务层附加，纯函数不产出）：恒为 worker —— 本功能整段在后台线程完成，无主进程退化 */
+  computeVia?: 'worker' | 'main-fallback';
+  /** 该次计算耗时（毫秒，服务层附加）；仅供 UI 说明，非性能指标承诺 */
+  elapsedMs?: number;
+}
+
+/**
+ * 服务层返回包装：配置对比整段在 Worker 内完成（读全市场池 25s + 逐组复盘），
+ * 没有主进程退化路径 —— Worker 不可用 / 失败 / 超时一律 **如实失败、绝不伪造样本**，
+ * 与 snapshotReplay / backfillRecent 一脉相承。
+ */
+export interface ConfigComparisonResult {
+  ok: boolean;
+  /** 失败原因；成功为 null */
+  error: string | null;
+  /** 成功时的完整对比结果；失败为 null */
+  comparison: ConfigComparison | null;
+}

@@ -28,6 +28,8 @@ import type {
   WindowSensitivityRow,
   WindowSensitivity,
   WindowConsistency,
+  VintageCohort,
+  VintageCheck,
 } from '../src/shared/types/signalJournal';
 
 /** 服务层查库后填好的「一条信号的事后事实」；纯函数不再读盘 */
@@ -640,6 +642,138 @@ export function buildWindowSensitivity(
  * 汇总一页「可证伪的记分卡」。
  * 所有结论只用已到期、数据齐全的 reviewed 样本；pending/invalid 一律单列不进统计。
  */
+// ---------------------------------------------------------------------------
+// v0.9.34 · 冻结批次口径体检（按「数据快照时间 / capturedAt」分段）
+//
+// ⚠️ 这是**纯数据质量提示**，刻意与前面所有「收益视角」彻底切割：
+//   - 只按 capturedAt 把记录分成「同一次冻结动作」的批次，统计
+//     条数 / 到期 / pending / invalid / 冻结价偏差 / live·replay 构成 / asOf 覆盖；
+//   - **绝不产出** avgExcess / winRate / verdict / best / rank / recommended ——
+//     不 import verdictOf、不算任何超额，从代码结构上保证「不改收益口径」；
+//   - 按 capturedAt 时间升序固定输出，不按条数 / 偏差重排；
+//   - flags 只给「建议重新拉数据 / pending 正常 / 混合来源注意稀释 / 数据缺失」等口径提示，
+//     不评价某批次「更好 / 更差」——那是把数据更新误读成策略评价。
+// 零 IO、零查库，只读已算好的 ReviewRow[]。
+// ---------------------------------------------------------------------------
+export function buildVintageCheck(
+  rows: ReviewRow[],
+  minSample: number,
+  sourceFilter: JournalSourceFilter,
+): VintageCheck {
+  const buckets = new Map<string, ReviewRow[]>();
+  for (const r of rows) {
+    // 兼容极老记录：capturedAt 缺失时归入一个显式的「未知快照」桶，绝不丢记录
+    const key = r.capturedAt && r.capturedAt.length ? r.capturedAt : '未知冻结时刻';
+    const arr = buckets.get(key);
+    if (arr) arr.push(r);
+    else buckets.set(key, [r]);
+  }
+
+  const cohorts: VintageCohort[] = [...buckets.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) // 时间升序固定
+    .map(([batchKey, list]) => {
+      let reviewed = 0;
+      let pending = 0;
+      let invalid = 0;
+      let priceMismatch = 0;
+      let live = 0;
+      let replay = 0;
+      let asOfFrom: string | null = null;
+      let asOfTo: string | null = null;
+      for (const r of list) {
+        if (r.status === 'reviewed') reviewed += 1;
+        else if (r.status === 'pending') pending += 1;
+        else invalid += 1;
+        // priceGap 只在 reviewed 行有值；>1% 记为冻结价与库内收盘口径偏差
+        if (r.priceGap !== null && r.priceGap > PRICE_GAP_THRESHOLD) priceMismatch += 1;
+        if (r.source === 'live') live += 1;
+        else replay += 1;
+        if (asOfFrom === null || r.asOf < asOfFrom) asOfFrom = r.asOf;
+        if (asOfTo === null || r.asOf > asOfTo) asOfTo = r.asOf;
+      }
+
+      const flags: string[] = [];
+      if (priceMismatch > 0) {
+        flags.push(
+          `该批有 ${priceMismatch} 条「冻结价 vs 当前库内收盘」偏差 >1%：多为行情快照更新 / 前复权(qfq)变化所致，`
+            + '属数据口径现象，收益一律以库内收盘为准，本体检不改动任何收益数字。若想复核，重新拉取历史数据即可。',
+        );
+      }
+      if (pending > 0) {
+        flags.push(
+          `该批 ${pending} 条尚未到期(pending)，属正常现象：等行情真正走完才会进入事后统计，绝不提前计入。`,
+        );
+      }
+      if (invalid > 0) {
+        flags.push(
+          `该批 ${invalid} 条数据缺失(invalid，停牌 / 退市 / 基准不可算)，已单列、不计入统计。`,
+        );
+      }
+      if (live > 0 && replay > 0) {
+        flags.push(
+          `该批同时含 live(${live}) 与 replay(${replay})：replay 是事后重建、会稀释真实记录占比，`
+            + '想看软件真实给过什么请把「来源」切到「仅 live」。',
+        );
+      }
+      if (priceMismatch === 0 && pending === 0 && invalid === 0 && reviewed > 0) {
+        flags.push('该批数据齐全、冻结价与库内收盘一致、无未到期或缺失样本（仅陈述数据完整性，不代表表现）。');
+      }
+
+      return {
+        batchKey,
+        capturedAt: batchKey,
+        total: list.length,
+        reviewed,
+        pending,
+        invalid,
+        priceMismatch,
+        live,
+        replay,
+        asOfFrom,
+        asOfTo,
+        flags,
+      };
+    });
+
+  const totalRecords = rows.length;
+  const allMismatch = cohorts.reduce((s, c) => s + c.priceMismatch, 0);
+  const allPending = cohorts.reduce((s, c) => s + c.pending, 0);
+  const allInvalid = cohorts.reduce((s, c) => s + c.invalid, 0);
+  const observation = totalRecords === 0
+    ? '当前筛选下没有任何冻结记录，无从体检。冻结或重放之后，这里会按「冻结写入时刻」把记录分成批次。'
+    : `共 ${cohorts.length} 个冻结批次 / ${totalRecords} 条记录：冻结价偏差>1% ${allMismatch} 条、`
+      + `未到期 ${allPending} 条、数据缺失 ${allInvalid} 条。这些是**数据快照口径**的观察，`
+      + '不改变记分卡里任何一个收益数字。（样本门槛 ' + minSample + ' 条仅作展示，体检不据此下收益结论。）';
+
+  const caveat =
+    '⚠ 这是**数据质量体检**，不是收益对比、更不是批次排行榜：不产出超额 / 胜率 / 结论档位，'
+    + '不按表现排序，绝不改动记分卡任何收益口径，也不能据此说某批「更准 / 更好」。'
+    + '批次按冻结写入时刻(capturedAt)升序固定排列；库内行情更新、前复权快照变化可能让旧批次的冻结价'
+    + '与当前库内收盘对不上，这是口径现象，不是策略变好或变差。';
+
+  const method =
+    '把已算好的复盘明细 ReviewRow[] 按 capturedAt(同一次冻结动作共享一个写入时刻)分桶，'
+    + '每桶只统计条数 / 到期 / pending / invalid / 冻结价偏差 / live·replay 构成 / asOf 覆盖，'
+    + '并生成纯数据质量提示。全程只读内存、零查库、零收益计算，不触碰前向收益或超额。'
+    + (sourceFilter !== 'all' ? `当前来源筛选：仅 ${sourceFilter}。` : '当前来源筛选：全部。');
+
+  const disclaimer =
+    '本视图仅描述数据快照的口径与完整性，不构成任何投资建议，也不预测未来走势。'
+    + 'QuantPilot 所有分析均非投资建议。';
+
+  return {
+    sourceFilter,
+    cohorts,
+    batchCount: cohorts.length,
+    totalRecords,
+    minSample,
+    observation,
+    caveat,
+    method,
+    disclaimer,
+  };
+}
+
 export function buildSignalJournalReview(input: BuildReviewInput): SignalJournalReview {
   const { facts, horizon, latestDate, sourceFilter } = input;
   const minSample = input.minSample ?? DEFAULT_MIN_SAMPLE;
@@ -664,6 +798,7 @@ export function buildSignalJournalReview(input: BuildReviewInput): SignalJournal
 
     const baseRow: ReviewRow = {
       id: e.id,
+      capturedAt: e.capturedAt,
       asOf: e.asOf,
       source: e.source,
       code: e.code,
@@ -854,5 +989,6 @@ export function buildSignalJournalReview(input: BuildReviewInput): SignalJournal
     attribution: buildAttribution(rows, minSample),
     rolling: buildRollingTrend(rows, minSample, sourceFilter),
     sourceComparison: buildSourceComparison(rows, minSample, sourceFilter),
+    vintage: buildVintageCheck(rows, minSample, sourceFilter),
   };
 }

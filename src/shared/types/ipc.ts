@@ -17,6 +17,7 @@ import type {
   JournalExportResult,
   BackfillResult,
   WindowProgress,
+  ConfigComparisonResult,
 } from './signalJournal';
 
 /** 策略组合预设概览（只读，持久化由 strategy:applyPreset 触发） */
@@ -537,6 +538,19 @@ export interface IpcRequestMap {
     /** 每个基准日冻结的 TOP N（10~100，缺省 30） */
     topN?: number;
   };
+  /**
+   * v0.9.34 配置快照对比：同一批历史日 × 三组**系统预设**配置（当前/全默认/单策略基线）。
+   * ⚠️ 请求里**不接受 configs** —— 用户不能自由调参，从 IPC 契约上杜绝参数优化器。
+   * 整段在 Worker 内完成，纯内存不落库、恒标 replay、非预测、非投资建议。
+   */
+  'journal:compareConfigs': {
+    from?: string;
+    to?: string;
+    stepDays?: number;
+    maxPoints?: number;
+    topN?: number;
+    horizon?: number;
+  };
   /** M5 参数敏感度扫描：某数值参数网格取值各跑一次回测（不写回用户配置） */
   'backtest:sensitivity': {
     strategyId: string;
@@ -812,6 +826,7 @@ export interface IpcResponseMap {
   'journal:exportCsv': JournalExportResult;
   'journal:exportWindowCsv': JournalExportResult;
   'journal:backfillRecent': BackfillResult;
+  'journal:compareConfigs': ConfigComparisonResult;
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;

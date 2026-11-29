@@ -14,7 +14,21 @@ import { computeSentiment } from '../../../strategy/sentiment';
 import { computeResonanceRank } from '../../../strategy/resonance';
 import { runWalkForward } from '../../../strategy/walkForward';
 import { runParamRobustness } from '../../../strategy/paramRobustness';
-import { computeWindowSensitivity, asJournalQuery } from '../../../strategy/journalFacts';
+import {
+  computeWindowSensitivity,
+  computeFacts,
+  loadTradingDays,
+  newFactCaches,
+  asJournalQuery,
+} from '../../../strategy/journalFacts';
+import { buildSignalJournalReview } from '../../../strategy/journalReview';
+import {
+  buildConfigComparison,
+  buildMemoryEntries,
+  type ConfigVariantOutcome,
+  type ReplaySnapshot,
+} from '../../../strategy/journalConfigCompare';
+import type { ConfigComparison } from '../../../src/shared/types/signalJournal';
 import {
   openPoolDb,
   streamSeries,
@@ -304,6 +318,112 @@ function handleWindowSensitivity(
   return computeWindowSensitivity(q, req.source ?? 'all', req.horizons ?? [], undefined, onProgress);
 }
 
+/**
+ * 配置快照对比（v0.9.34）：**一次读池**，对 (配置组 × asOf) 每个切片分别生成信号，
+ * 再用与主记分卡完全相同的共享编排（journalFacts.computeFacts + buildSignalJournalReview）
+ * 逐组复盘，最后交给 buildConfigComparison 组装。全程纯内存、绝不写 signal_journal 表。
+ *
+ * ⚠️ 关键口径保证（与 v0.9.32 一脉相承）：
+ *   - 三组配置各自用**独立的策略实例**（setConfig 会改实例状态，绝不共享实例导致串味）；
+ *   - 所有组共用同一个只读 db 句柄、同一份交易日历 days、同一组 FactCaches ——
+ *     base/end 按 (code,asOf) 缓存、bench 按 (asOf,endDate) 缓存，与配置组无关，可安全共享，
+ *     省掉重复的等权基准 CTE 重查询；
+ *   - 历史回看一律**禁用板块真值注入**（与 handleJournalReplay 一致，防未来函数）。
+ */
+function handleConfigComparison(
+  req: Extract<WorkerRequest, { kind: 'configComparison' }>,
+): ConfigComparison {
+  if (!req.dbPath) throw new Error('[worker] 配置对比请求缺少 dbPath');
+  const db = openPoolDb(req.dbPath);
+  const q = asJournalQuery(db);
+  const days = loadTradingDays(q);
+  const dayIdx = new Map(days.map((d, i) => [d, i]));
+  const latestDate = days.length ? days[days.length - 1]! : null;
+  const cap = clampPool(req.limit ?? 0, POOL_HARD_CAP);
+  const maxAsOf = req.asOfList.reduce((a, b) => (a > b ? a : b), '');
+  const scan = screeningSql(maxAsOf);
+  const recent = req.recentBars ?? SCREEN_BARS;
+  const topN = req.topN ?? 30;
+
+  // 每组配置：独立策略实例 + 每个 asOf 一个信号桶
+  const groups = req.variants.map((v) => {
+    const strategies = allStrategies();
+    for (const s of strategies) {
+      const cfg = v.configs.find((c) => c.id === s.id);
+      if (cfg) s.setConfig(cfg);
+    }
+    return {
+      variant: v,
+      strategies: strategies.filter((s) => s.getConfig().enabled),
+      buckets: req.asOfList.map((asOf) => ({ asOf, signals: [] as Signal[] })),
+    };
+  });
+
+  streamSeries(
+    db,
+    scan.sql,
+    scan.params(cap),
+    (meta, revBars) => {
+      const bars = revBars.slice().reverse(); // SQL 逆序取最近 N → 反转为升序
+      for (const g of groups) {
+        for (const bucket of g.buckets) {
+          const slice = bars.filter((b) => b.date <= bucket.asOf);
+          if (slice.length === 0) continue;
+          for (const strat of g.strategies) {
+            // 刻意不注入 withSector：历史回看禁用板块真值，防未来函数
+            const sig = strat.generateSignal(slice, meta);
+            if (sig) bucket.signals.push(sig);
+          }
+        }
+      }
+    },
+    recent,
+  );
+
+  // 所有组共用同一组 FactCaches（与配置无关），省掉重复的等权基准 CTE
+  const caches = newFactCaches();
+  const capturedAt = new Date().toISOString();
+  let minSample = 30;
+  const outcomes: ConfigVariantOutcome[] = groups.map((g) => {
+    const snapshots: ReplaySnapshot[] = g.buckets.map((b) => ({
+      asOf: b.asOf,
+      signals: aggregateSignals(b.signals).slice(0, topN),
+    }));
+    // 纯内存 JournalEntry[]（恒 replay、不落库）→ 共享查库编排 → 同一个 buildSignalJournalReview
+    const entries = buildMemoryEntries(snapshots, capturedAt);
+    const facts = computeFacts(q, entries, req.horizon, days, dayIdx, caches);
+    const review = buildSignalJournalReview({
+      facts,
+      horizon: req.horizon,
+      latestDate,
+      sourceFilter: 'replay',
+      generatedAt: capturedAt,
+    });
+    minSample = review.summary.minSample; // 各组一致，取纯函数返回，绝不另写常量
+    return {
+      key: g.variant.key,
+      signalCount: entries.length,
+      reviewed: review.summary.reviewed,
+      pending: review.summary.pending,
+      invalid: review.summary.invalid,
+      avgExcess: review.summary.avgExcess,
+      winRate: review.summary.winRate,
+      tStat: review.summary.tStat,
+      verdict: review.verdict,
+      verdictLabel: review.verdictLabel,
+    };
+  });
+
+  return buildConfigComparison({
+    variants: req.variants.map((v) => ({ key: v.key, label: v.label, description: v.description })),
+    outcomes,
+    horizon: req.horizon,
+    asOfList: req.asOfList,
+    minSample,
+    generatedAt: capturedAt,
+  });
+}
+
 function handle(req: WorkerRequest): WorkerResponse {
   try {
     if (req.kind === 'windowSensitivity') {
@@ -312,6 +432,14 @@ function handle(req: WorkerRequest): WorkerResponse {
         id: req.id,
         ok: true,
         result: handleWindowSensitivity(req),
+      };
+    }
+    if (req.kind === 'configComparison') {
+      return {
+        kind: 'configComparison',
+        id: req.id,
+        ok: true,
+        result: handleConfigComparison(req),
       };
     }
     if (req.kind === 'walkForward') {

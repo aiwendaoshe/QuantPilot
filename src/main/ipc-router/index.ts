@@ -158,6 +158,8 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
     }),
   // v0.9.33 一键回补最近 N 个交易日（显式诊断入口；产物恒为 replay，绝不冒充真实推荐）
   [IPC.JOURNAL_BACKFILL_RECENT]: (_e, req) => signalJournalService.backfillRecent(req),
+  // v0.9.34 配置快照对比（同一批历史日 × 三组预设配置；Worker-only、纯内存不落库、非配置推荐）
+  [IPC.JOURNAL_COMPARE_CONFIGS]: (_e, req) => signalJournalService.compareConfigs(req),
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];

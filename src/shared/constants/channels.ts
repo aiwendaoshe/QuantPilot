@@ -45,6 +45,8 @@ export const IPC = {
   JOURNAL_EXPORT_WINDOW_CSV: 'journal:exportWindowCsv',
   /** v0.9.33 一键回补最近 N 个交易日（诊断样本，恒标 replay、绝不冒充真实推荐） */
   JOURNAL_BACKFILL_RECENT: 'journal:backfillRecent',
+  /** v0.9.34 配置快照对比（同一批历史日 × 三组预设配置，replay 诊断、纯内存不落库、非配置推荐） */
+  JOURNAL_COMPARE_CONFIGS: 'journal:compareConfigs',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

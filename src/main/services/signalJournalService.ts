@@ -24,8 +24,10 @@ import {
   normalizeHorizons,
 } from '../../../strategy/journalFacts';
 import { buildJournalCsv, buildWindowSensitivityCsv } from '../../../strategy/journalCsv';
+import { allStrategies } from '../../../strategy/registry';
 import { SCREEN_BARS } from '../../../strategy/dbPool';
 import type { Signal } from '../../shared/types/signal';
+import type { StrategyConfig } from '../../shared/types/strategy';
 import type { SchedulerConfig } from '../../shared/types/scheduler';
 import type {
   JournalInsertRow,
@@ -39,6 +41,9 @@ import type {
   JournalExportResult,
   WindowProgress,
   BackfillResult,
+  ConfigComparisonResult,
+  ConfigComparison,
+  ConfigVariantKey,
 } from '../../shared/types/signalJournal';
 
 const DEFAULT_TOP_N = 30;
@@ -639,10 +644,185 @@ async function exportWindowCsv(
   }
 }
 
+// ---------------------------------------------------------------------------
+// v0.9.34 · 配置快照对比（同一批历史日 × 三组预设配置，replay 诊断）
+//
+// ⚠️ 三条诚实架构保证（断言锁死，不是口号）：
+//   ① **用户不能自由调参**：请求里只接受「历史日范围 / 采样 / 窗口 / topN」，
+//      三组配置全部由本函数**硬编码预设**生成，绝不接受外部 configs —— 从产品形态上
+//      就不给「参数旋钮」，避免被读成参数优化器 / 调参就能变好；
+//   ② **纯内存不落库**：整段在 Worker 内完成（回放信号 → 内存 JournalEntry[] → 复盘），
+//      绝不调用 dataService.journalInsert，不写 signal_journal、不稀释真实 live 记录；
+//   ③ **Worker-only 如实失败**：读全市场池约 25s 且多配置逐日切片，主进程无等价实现，
+//      故不做主进程退化；Worker 不可用 / 失败 / 超时一律如实报错，绝不伪造样本。
+// ---------------------------------------------------------------------------
+
+/** v0.9.34 配置对比默认采样：三组配置共用同一批历史日，样本点刻意少（多配置×多日计算量大） */
+const DEFAULT_COMPARE_STEP_DAYS = 20;
+const DEFAULT_COMPARE_MAX_POINTS = 3;
+const MAX_COMPARE_MAX_POINTS = 8;
+
+/**
+ * 三组固定预设配置（顺序 = 展示顺序，绝不按表现重排）：
+ *   current        用户在「策略配置」页保存的启用组合与参数（真实在用配置）；
+ *   allDefaults    7 个策略全部启用 + 参数取出厂默认；
+ *   singleBaseline 仅启用第 1 个策略(maBullish) + 参数出厂默认（最少信号的最简基线）。
+ * 三者差异只在「启用组合 / 是否掺入用户调参」，都是系统预设，用户无法自由编辑参数值。
+ */
+function buildConfigVariants(): {
+  key: ConfigVariantKey;
+  label: string;
+  description: string;
+  configs: StrategyConfig[];
+}[] {
+  const current = strategyService.getConfig();
+  const fresh = allStrategies().map((s) => {
+    const c = s.getConfig();
+    return { id: c.id, enabled: true, params: { ...c.params } } as StrategyConfig;
+  });
+  const firstId = fresh[0]?.id;
+  const singleBaseline = fresh.map((c) => ({
+    id: c.id,
+    enabled: c.id === firstId,
+    params: { ...c.params },
+  })) as StrategyConfig[];
+  return [
+    {
+      key: 'current',
+      label: '当前配置',
+      description: '你在「策略配置」页保存的启用组合与参数（软件真实在用的配置）',
+      configs: current,
+    },
+    {
+      key: 'allDefaults',
+      label: '全部默认',
+      description: '7 个内置策略全部启用、参数一律取出厂默认（不掺入任何用户调参）',
+      configs: fresh,
+    },
+    {
+      key: 'singleBaseline',
+      label: '单策略基线',
+      description: '仅启用第 1 个策略(maBullish)、参数出厂默认（信号最少的最简对照）',
+      configs: singleBaseline,
+    },
+  ];
+}
+
+function compareFail(error: string): ConfigComparisonResult {
+  return { ok: false, error, comparison: null };
+}
+
+/**
+ * 采样「同一批历史基准日」：与 snapshotReplay 同样的「之后必须留够 horizon 个交易日」纪律，
+ * 保证三组配置都能到期、有统计意义；采样点全部共用，唯一变量是配置组。
+ * 独立实现（不改动已验证的 snapshotReplay），复用 atOrBefore 与同一套交易日历口径。
+ */
+function sampleCompareDates(req: {
+  from?: string;
+  to?: string;
+  stepDays: number;
+  maxPoints: number;
+  horizon: number;
+}): { picks: string[]; recentBars: number; error: string | null } {
+  const days = dataService.tradingDays();
+  if (!days.length || days.length < 60) {
+    return { picks: [], recentBars: 0, error: '库内交易日不足 60 个，无法做有统计意义的配置对比（请先拉取历史数据）' };
+  }
+  const dayIdx = new Map(days.map((d, i) => [d, i]));
+  const upperIdx = days.length - 1 - req.horizon;
+  if (upperIdx < 1) {
+    return { picks: [], recentBars: 0, error: '库内数据太短，凑不出一个完整的复盘窗口' };
+  }
+  const fromDay = req.from ? atOrBefore(days, req.from) : days[Math.max(0, upperIdx - 240)]!;
+  const toDay = req.to ? atOrBefore(days, req.to) : days[upperIdx]!;
+  let fromIdx = fromDay ? (dayIdx.get(fromDay) ?? 0) : 0;
+  let toIdx = toDay ? (dayIdx.get(toDay) ?? upperIdx) : upperIdx;
+  toIdx = Math.min(toIdx, upperIdx);
+  fromIdx = Math.max(0, Math.min(fromIdx, toIdx));
+
+  const picks: string[] = [];
+  for (let i = toIdx; i >= fromIdx && picks.length < req.maxPoints; i -= req.stepDays) {
+    picks.push(days[i]!);
+  }
+  picks.reverse();
+  if (picks.length < 2) {
+    return { picks: [], recentBars: 0, error: '采样点不足 2 个，请把日期区间放宽或减小采样间隔' };
+  }
+  const firstIdx = dayIdx.get(picks[0]!) ?? 0;
+  const lastIdx = dayIdx.get(picks[picks.length - 1]!) ?? upperIdx;
+  const span = Math.max(0, lastIdx - firstIdx);
+  const recentBars = Math.min(1500, SCREEN_BARS + span + 20);
+  return { picks, recentBars, error: null };
+}
+
+/**
+ * 配置快照对比入口：同一批历史日 × 三组预设配置，Worker 一次读池逐组回放 + 复盘。
+ * 恒标 replay、纯内存不落库、非预测、非投资建议。
+ */
+async function compareConfigs(req: {
+  from?: string;
+  to?: string;
+  stepDays?: number;
+  maxPoints?: number;
+  topN?: number;
+  horizon?: number;
+}): Promise<ConfigComparisonResult> {
+  const horizon = clampInt(req.horizon, DEFAULT_HORIZON, 1, 60);
+  const stepDays = clampInt(req.stepDays, DEFAULT_COMPARE_STEP_DAYS, 5, 60);
+  const maxPoints = clampInt(req.maxPoints, DEFAULT_COMPARE_MAX_POINTS, 2, MAX_COMPARE_MAX_POINTS);
+  const topN = clampInt(req.topN, DEFAULT_TOP_N, 10, 100);
+
+  const sampled = sampleCompareDates({
+    from: req.from,
+    to: req.to,
+    stepDays,
+    maxPoints,
+    horizon,
+  });
+  if (sampled.error) return compareFail(sampled.error);
+
+  const variants = buildConfigVariants();
+  const t0 = Date.now();
+  let res;
+  try {
+    res = await computeService.call({
+      kind: 'configComparison',
+      dbPath: dataService.dbPath(),
+      limit: dataService.poolLimit(),
+      variants: variants.map((v) => ({
+        key: v.key,
+        label: v.label,
+        description: v.description,
+        configs: v.configs,
+      })),
+      asOfList: sampled.picks,
+      horizon,
+      recentBars: sampled.recentBars,
+      topN,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log.warn('[signalJournal] 配置对比 Worker 调用异常:', msg);
+    return compareFail(`后台计算失败：${msg}（未写入任何记录）`);
+  }
+  if (!res || !res.ok || res.kind !== 'configComparison' || !res.result) {
+    return compareFail('后台计算不可用或已超时，本次未生成任何诊断结果（绝不伪造样本、未写入任何记录）');
+  }
+
+  const elapsedMs = Date.now() - t0;
+  log.info(
+    `[signalJournal] 配置对比完成 · ${sampled.picks.length} 个基准日 × ${variants.length} 组配置 · `
+      + `${elapsedMs}ms · 一致性=${res.result.consistency} · via=worker（纯内存，未落库）`,
+  );
+  const comparison: ConfigComparison = { ...res.result, computeVia: 'worker', elapsedMs };
+  return { ok: true, error: null, comparison };
+}
+
 export const signalJournalService = {
   snapshotLive,
   snapshotReplay,
   backfillRecent,
+  compareConfigs,
   review,
   clear,
   autoFreezeTick,

@@ -15,6 +15,8 @@ import type {
   JournalSourceFilter,
   WindowSensitivity,
   WindowProgress,
+  ConfigVariantKey,
+  ConfigComparison,
 } from '../../shared/types/signalJournal';
 
 /**
@@ -154,6 +156,37 @@ export interface WindowSensitivityPayload {
   horizons?: number[];
 }
 
+/**
+ * 配置快照对比载荷（v0.9.34）。
+ * 同一批历史基准日 × 多组预设配置（当前 / 全默认 / 单策略基线），
+ * Worker **只读一次池**，对 (配置组 × asOf) 每个切片分别生成信号，
+ * 再在 Worker 内用同一份共享 SQL + buildSignalJournalReview 逐组复盘、
+ * 交给 buildConfigComparison 组装。全程纯内存、不写 signal_journal 表。
+ *
+ * 为什么整段放 Worker：既有「全市场读池约 25 秒」又有「逐组等权基准 CTE 重查询」，
+ * 放主进程会卡死 UI；且 Worker 直连同一份 quantpilot.db，与主记分卡口径一字不差。
+ */
+export interface ConfigComparisonPayload {
+  kind: 'configComparison';
+  dbPath: string;
+  limit?: number;
+  /** 固定序的配置组（用户不能自由调参，只有这三组预设） */
+  variants: {
+    key: ConfigVariantKey;
+    label: string;
+    description: string;
+    configs: StrategyConfig[];
+  }[];
+  /** 同一批历史基准交易日（升序），所有组共用 */
+  asOfList: string[];
+  /** 统一复盘窗口（交易日） */
+  horizon: number;
+  /** 每只取最近 N 根；必须覆盖「最早 asOf + 策略所需样本(约 250 根)」 */
+  recentBars?: number;
+  /** 每个 (配置组, asOf) 保留的 TOP N 信号 */
+  topN?: number;
+}
+
 export type WorkerPayload =
   | ScreenerPayload
   | BacktestPayload
@@ -163,7 +196,8 @@ export type WorkerPayload =
   | WalkForwardPayload
   | ParamRobustnessPayload
   | JournalReplayPayload
-  | WindowSensitivityPayload;
+  | WindowSensitivityPayload
+  | ConfigComparisonPayload;
 
 export type WorkerRequest = WorkerPayload & { id: number };
 
@@ -176,6 +210,7 @@ export type WorkerResponse =
   | { kind: 'walkForward'; id: number; ok: true; result: WalkForwardResult }
   | { kind: 'paramRobustness'; id: number; ok: true; result: ParamRobustnessResult }
   | { kind: 'windowSensitivity'; id: number; ok: true; result: WindowSensitivity }
+  | { kind: 'configComparison'; id: number; ok: true; result: ConfigComparison }
   | {
       kind: 'journalReplay';
       id: number;

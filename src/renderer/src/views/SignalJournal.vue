@@ -20,6 +20,10 @@ import type {
   JournalExportResult,
   BackfillResult,
   WindowProgress,
+  ConfigComparison,
+  ConfigComparisonResult,
+  ConfigConsistency,
+  VintageCohort,
 } from '@shared/types/signalJournal';
 
 const result = ref<SignalJournalReview | null>(null);
@@ -27,7 +31,7 @@ const loading = ref(false);
 const errorMsg = ref('');
 const actionMsg = ref('');
 const actionOk = ref(true);
-const busy = ref<'live' | 'replay' | 'backfill' | 'clear' | 'sensitivity' | 'csv' | 'wincsv' | ''>('');
+const busy = ref<'live' | 'replay' | 'backfill' | 'compare' | 'clear' | 'sensitivity' | 'csv' | 'wincsv' | ''>('');
 const clearArmed = ref(false);
 
 // v0.9.29 收盘自动冻结状态（只读内存态 + 定时任务配置）
@@ -156,6 +160,56 @@ async function doBackfill(): Promise<void> {
   } finally {
     busy.value = '';
   }
+}
+
+// ---- v0.9.34 配置快照对比（同一批历史日 × 三组预设配置，非配置推荐、纯内存不落库）----
+// 与「回补 / 重放」不同：这里**不写任何 signal_journal 记录**，只在后台线程里
+// 对同一批历史日各回放三组系统预设配置，观察「换配置结论会不会变」。
+// 用户没有参数旋钮 —— 三组配置由服务层硬编码，UI 只给「跑一次」。
+const compare = ref<ConfigComparison | null>(null);
+const compareMsg = ref('');
+const compareOk = ref(true);
+const CONFIG_CONSISTENCY_BADGE: Record<ConfigConsistency, string> = {
+  insufficient: 'border-gray-500/40 bg-gray-500/10 text-gray-300',
+  drifting: 'border-amber-500/45 bg-amber-500/10 text-amber-300',
+  consistent: 'border-sky-500/40 bg-sky-500/10 text-sky-300',
+};
+
+async function doCompare(): Promise<void> {
+  busy.value = 'compare';
+  compareMsg.value = '';
+  try {
+    const r: ConfigComparisonResult = await quantApi().invoke('journal:compareConfigs', {
+      ...(from.value ? { from: from.value } : {}),
+      ...(to.value ? { to: to.value } : {}),
+      stepDays: stepDays.value,
+      maxPoints: Math.min(maxPoints.value, 8),
+      topN: topN.value,
+      horizon: horizon.value,
+    });
+    compare.value = r.comparison;
+    if (!r.ok) {
+      compareMsg.value = `配置对比失败：${r.error ?? '未知原因'}（未写入任何记录）`;
+      compareOk.value = false;
+    } else {
+      compareOk.value = true;
+    }
+  } catch (e) {
+    compareMsg.value = `配置对比失败：${String(e)}`;
+    compareOk.value = false;
+  } finally {
+    busy.value = '';
+  }
+}
+
+// 冻结批次口径体检：把 ISO 冻结时刻压成可读文案（仅展示，不参与任何统计）
+function vintageLabel(iso: string): string {
+  if (!iso || iso === '未知冻结时刻') return '未知冻结时刻';
+  return iso.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+}
+function cohortAsOfRange(c: VintageCohort): string {
+  if (!c.asOfFrom || !c.asOfTo) return '—';
+  return c.asOfFrom === c.asOfTo ? c.asOfFrom : `${c.asOfFrom} ~ ${c.asOfTo}`;
 }
 
 async function doClear(): Promise<void> {
@@ -669,6 +723,31 @@ const lastFreezeLabel = computed(() => {
         >{{ backfillMsg }}</div>
       </div>
 
+      <!-- v0.9.34 配置快照对比：同一批历史日 × 三组系统预设配置（非配置推荐、纯内存不落库） -->
+      <div class="border-t border-edge pt-3">
+        <div class="flex items-center gap-3 flex-wrap">
+          <button
+            class="px-4 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-200 text-sm hover:bg-sky-500/20 disabled:opacity-50"
+            :disabled="busy !== ''"
+            @click="doCompare"
+          >{{ busy === 'compare' ? '正在后台对比（约 1 分钟）…' : '跑配置快照对比' }}</button>
+          <span class="text-[11px] text-gray-500 leading-relaxed">
+            对<b class="text-gray-300">同一批历史交易日</b>各回放 3 组系统预设配置（当前 / 全默认 / 单策略基线），
+            看「换配置结论会不会变」。<b class="text-amber-300/90">不是配置推荐、不能自由调参、不写入任何记录。</b>
+          </span>
+        </div>
+        <div class="rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-[11px] text-sky-300/90 leading-relaxed mt-2">
+          <b>为什么不给「调参旋钮」：</b>在同一批已发生行情上挑最高超额的配置，等于数据窥探(p-hacking)，样本外几乎必然失效。
+          本功能只给三组<b class="text-sky-200">固定预设</b>、按输入序展示、不排名、不产「最优配置」；
+          全部是 replay 事后重建、<b class="text-amber-300">纯内存不落库</b>，不会稀释真实 live 记录。全部非预测、非投资建议。
+        </div>
+        <div
+          v-if="compareMsg"
+          class="text-xs px-3 py-2 rounded-lg border mt-2"
+          :class="compareOk ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300' : 'border-amber-500/35 bg-amber-500/5 text-amber-300'"
+        >{{ compareMsg }}</div>
+      </div>
+
       <div class="border-t border-edge pt-3 flex items-center gap-3 flex-wrap text-sm">
         <label class="flex items-center gap-1.5">
           <span class="text-gray-400 text-xs">复盘窗口</span>
@@ -1064,6 +1143,151 @@ const lastFreezeLabel = computed(() => {
           <p class="text-[11px] text-gray-500 mt-2 leading-relaxed">· {{ currentAttribution.caveat }}</p>
         </div>
         <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ result.attribution.method }}</p>
+      </section>
+
+      <!-- v0.9.34 A · 配置快照对比（同一批历史日 × 三组预设配置，非排行榜、非调参工具） -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <div class="flex items-center gap-3 flex-wrap mb-2">
+          <h2 class="text-sm font-semibold text-gray-200">
+            配置快照对比 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.34</span>
+          </h2>
+          <span
+            v-if="compare"
+            class="text-[11px] px-2 py-0.5 rounded border"
+            :class="CONFIG_CONSISTENCY_BADGE[compare.consistency]"
+          >{{ compare.consistencyLabel }}</span>
+          <span class="ml-auto text-[11px] text-gray-500">
+            <template v-if="compare">{{ compare.asOfList.length }} 个历史日 · {{ compare.rows.length }} 组预设配置 · {{ compare.horizon }} 日窗口 · 恒标 replay</template>
+            <template v-else>还没跑过配置对比</template>
+          </span>
+          <button
+            class="px-3 py-1 rounded-lg border border-panel2 text-xs text-gray-300 hover:bg-panel2 disabled:opacity-50"
+            :disabled="busy !== ''"
+            @click="doCompare"
+          >{{ busy === 'compare' ? '后台计算中…' : compare ? '重跑' : '跑一次' }}</button>
+        </div>
+
+        <!-- 醒目：非排行榜、非调参、恒 replay、不落库 -->
+        <div class="rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300/90 leading-relaxed mb-3">
+          <b>这不是「调参就能变好」的工具，也不是配置排行榜。</b>三组配置是<b class="text-amber-200">系统预设、用户不能自由调参</b>，
+          按输入序展示、<b class="text-amber-200">刻意不按超额重排、不产「最优配置」</b>。全部在同一批已发生行情上做事后回放(replay)，
+          挑最高超额的那组本质是数据窥探 / 参数过拟合，样本外几乎必然失效；结论随配置漂移恰恰说明记分卡对参数敏感。
+          <template v-if="compare">{{ compare.caveat }}</template>
+        </div>
+
+        <template v-if="compare">
+          <p class="text-[11px] text-sky-300/90 px-1 mb-3 leading-relaxed">· 观察：{{ compare.observation }}</p>
+          <div class="rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-[11px] text-emerald-300/90 leading-relaxed mb-3">
+            <b>纯内存诊断：</b>{{ compare.persistenceNote }}
+          </div>
+
+          <div class="overflow-auto">
+            <table class="w-full text-xs whitespace-nowrap">
+              <thead class="text-gray-400">
+                <tr class="border-b border-edge">
+                  <th class="py-1.5 text-left">预设配置</th>
+                  <th class="text-center">回放信号</th>
+                  <th class="text-center">到期样本</th>
+                  <th class="text-center">未到期 / 缺失</th>
+                  <th class="text-center">平均超额</th>
+                  <th class="text-center">跑赢比例</th>
+                  <th class="text-center">t 统计</th>
+                  <th class="text-left">结论</th>
+                  <th class="text-left">样本达标</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="c in compare.rows" :key="c.key" class="border-b border-edge/50" :class="c.sufficient ? '' : 'opacity-60'">
+                  <td class="py-1.5 text-left">
+                    <div class="text-gray-200">{{ c.label }}</div>
+                    <div class="text-[10px] text-gray-500 max-w-[280px] truncate" :title="c.description">{{ c.description }}</div>
+                  </td>
+                  <td class="text-center text-gray-300">{{ c.signalCount }}</td>
+                  <td class="text-center text-gray-300">{{ c.reviewed }}</td>
+                  <td class="text-center text-gray-500">{{ c.pending }} / {{ c.invalid }}</td>
+                  <td class="text-center font-medium" :class="excessClass(c.avgExcess)">{{ pct(c.avgExcess) }}</td>
+                  <td class="text-center" :class="c.winRate !== null && c.winRate > 0.5 ? 'text-red-400' : 'text-gray-400'">{{ pct(c.winRate, 1) }}</td>
+                  <td class="text-center text-gray-400">{{ num(c.tStat) }}</td>
+                  <td class="text-left">
+                    <span class="text-[10px] px-1.5 py-0.5 rounded border" :class="groupVerdictBadge(c.verdict)">{{ c.verdictLabel }}</span>
+                  </td>
+                  <td class="text-left">
+                    <span
+                      class="text-[10px] px-1.5 py-0.5 rounded border"
+                      :class="c.sufficient ? 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10' : 'border-amber-500/35 text-amber-300/90 bg-amber-500/5'"
+                    >{{ c.sufficient ? '达标' : '样本不足' }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="text-[11px] text-gray-500 mt-2 leading-relaxed">
+            · 出现过的结论档位：{{ compare.verdictSpread.length ? compare.verdictSpread.join(' / ') : '—' }}
+            （保守一票否决：任一组样本不足即整体「证据不足」）。
+            <template v-if="compare.elapsedMs">计算耗时 {{ (compare.elapsedMs / 1000).toFixed(1) }} 秒 · 后台线程。</template>
+          </p>
+          <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ compare.method }}</p>
+          <p class="text-[11px] text-amber-300/85 mt-1 leading-relaxed">{{ compare.disclaimer }}</p>
+        </template>
+        <p v-else class="text-xs text-gray-500 py-5 text-center leading-relaxed">
+          还没跑过配置对比。点「跑一次」对同一批历史日各回放三组系统预设配置，看结论是否随配置漂移；
+          整段在后台线程完成、<b class="text-gray-400">纯内存不落库</b>，不改动任何冻结记录、不稀释真实 live 记录。
+        </p>
+      </section>
+
+      <!-- v0.9.34 B · 冻结批次口径体检（按数据快照时间分段，纯数据质量提示、绝不改收益口径） -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <div class="flex items-center gap-3 flex-wrap mb-2">
+          <h2 class="text-sm font-semibold text-gray-200">
+            冻结批次口径体检 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.34</span>
+          </h2>
+          <span class="ml-auto text-[11px] text-gray-500">
+            共 {{ result.vintage.batchCount }} 个冻结批次 · {{ result.vintage.totalRecords }} 条记录
+            <template v-if="result.vintage.sourceFilter !== 'all'"> · 当前筛选 {{ result.vintage.sourceFilter === 'live' ? '仅 live' : '仅 replay' }}</template>
+          </span>
+        </div>
+
+        <!-- 醒目：这是数据质量体检，不是收益对比 / 排行榜 -->
+        <div class="rounded-lg border border-sky-500/35 bg-sky-500/5 px-3 py-2 text-[11px] text-sky-300/90 leading-relaxed mb-3">
+          <b>这是数据质量体检，不是收益对比、更不是批次排行榜。</b>下表<b class="text-sky-200">不产出超额 / 胜率 / 结论</b>、
+          不按表现排序、<b class="text-sky-200">绝不改动记分卡任何一个收益数字</b>，只按「冻结写入时刻」把记录分批、
+          给数据完整性提示（如偏差 / 未到期 / 数据缺失 / 混合来源）。{{ result.vintage.caveat }}
+        </div>
+
+        <p class="text-[11px] text-sky-300/90 px-1 mb-3 leading-relaxed">· 观察：{{ result.vintage.observation }}</p>
+
+        <div v-if="result.vintage.cohorts.length" class="overflow-auto max-h-[320px]">
+          <table class="w-full text-xs whitespace-nowrap">
+            <thead class="text-gray-400 sticky top-0 bg-panel2">
+              <tr class="border-b border-edge">
+                <th class="py-1.5 text-left">冻结时刻（数据快照）</th>
+                <th class="text-center">条数</th>
+                <th class="text-center">到期 / 未到期 / 缺失</th>
+                <th class="text-center">冻结价偏差&gt;1%</th>
+                <th class="text-center">live / replay</th>
+                <th class="text-center">基准日范围</th>
+                <th class="text-left">数据质量提示</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="c in result.vintage.cohorts" :key="c.batchKey" class="border-b border-edge/50 align-top">
+                <td class="py-1.5 text-gray-300">{{ vintageLabel(c.capturedAt) }}</td>
+                <td class="text-center text-gray-300">{{ c.total }}</td>
+                <td class="text-center text-gray-400">{{ c.reviewed }} / {{ c.pending }} / {{ c.invalid }}</td>
+                <td class="text-center" :class="c.priceMismatch > 0 ? 'text-amber-300' : 'text-gray-500'">{{ c.priceMismatch }}</td>
+                <td class="text-center text-gray-400">{{ c.live }} / {{ c.replay }}</td>
+                <td class="text-center text-gray-500">{{ cohortAsOfRange(c) }}</td>
+                <td class="text-left max-w-[360px]">
+                  <p v-for="(f, i) in c.flags" :key="i" class="text-[10px] text-gray-400 leading-relaxed mb-0.5">· {{ f }}</p>
+                  <span v-if="!c.flags.length" class="text-[10px] text-gray-600">—</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="text-xs text-gray-500 py-4 text-center">当前筛选下还没有冻结记录，无从体检。冻结或重放之后，这里会按「冻结写入时刻」把记录分成批次。</p>
+        <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ result.vintage.method }}</p>
+        <p class="text-[11px] text-amber-300/85 mt-1 leading-relaxed">{{ result.vintage.disclaimer }}</p>
       </section>
 
       <!-- 样本构成 -->
