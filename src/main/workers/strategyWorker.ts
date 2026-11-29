@@ -14,6 +14,7 @@ import { computeSentiment } from '../../../strategy/sentiment';
 import { computeResonanceRank } from '../../../strategy/resonance';
 import { runWalkForward } from '../../../strategy/walkForward';
 import { runParamRobustness } from '../../../strategy/paramRobustness';
+import { computeWindowSensitivity, asJournalQuery } from '../../../strategy/journalFacts';
 import {
   openPoolDb,
   streamSeries,
@@ -285,8 +286,30 @@ function handleParamRobustness(
   return runParamRobustness(strat, pool, req.config);
 }
 
+/**
+ * 窗口长度敏感度（v0.9.32）：把「5 个窗口 × 重 CTE 基准」的查库 + 复盘从主进程搬到 Worker，
+ * 主界面不再被同步查库卡住。刻意复用 strategy/journalFacts.ts 的共享编排 ——
+ * 与主进程退化路径同一份 SQL（journalSql.ts）、同一个 buildSignalJournalReview 算法，
+ * 绝不为了「跑在 Worker 里」另写简化口径。Worker 直连只读 db，主进程零数据克隆。
+ */
+function handleWindowSensitivity(
+  req: Extract<WorkerRequest, { kind: 'windowSensitivity' }>,
+): ReturnType<typeof computeWindowSensitivity> {
+  if (!req.dbPath) throw new Error('[worker] 窗口敏感度请求缺少 dbPath');
+  const q = asJournalQuery(openPoolDb(req.dbPath));
+  return computeWindowSensitivity(q, req.source ?? 'all', req.horizons ?? []);
+}
+
 function handle(req: WorkerRequest): WorkerResponse {
   try {
+    if (req.kind === 'windowSensitivity') {
+      return {
+        kind: 'windowSensitivity',
+        id: req.id,
+        ok: true,
+        result: handleWindowSensitivity(req),
+      };
+    }
     if (req.kind === 'walkForward') {
       return { kind: 'walkForward', id: req.id, ok: true, result: handleWalkForward(req) };
     }

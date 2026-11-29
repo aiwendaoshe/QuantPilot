@@ -30,6 +30,15 @@ import {
   POOL_HARD_CAP,
   SCREEN_BARS,
 } from '../../../strategy/dbPool';
+// v0.9.32 复盘查库 SQL 单一真源：主进程与 Worker 共用同一份，杜绝口径漂移
+import {
+  SQL_TRADING_DAYS,
+  SQL_JOURNALS,
+  SQL_BASE_PRICE,
+  SQL_END_PRICE,
+  SQL_BENCHMARK,
+} from '../../../strategy/journalSql';
+import { asJournalQuery, type JournalQuery } from '../../../strategy/journalFacts';
 import { canSeedMock, seedRefusalMessage, realSourceLabel } from './mockGuard';
 import { runNodePull, amountCoverage } from './pullRunner';
 import {
@@ -796,13 +805,15 @@ export const dataService = {
 
   /** 全部冻结记录（as_of 降序 → 评分降序）。SQL 别名直接对齐 JournalEntry 字段名 */
   journals(): JournalEntry[] {
-    return getDb()
-      .prepare(
-        `SELECT id, captured_at AS capturedAt, as_of AS asOf, source, code, name,
-                strategy_id AS strategyId, signal_type AS signalType, score, price, reason
-           FROM signal_journal ORDER BY as_of DESC, score DESC, id ASC`,
-      )
-      .all() as JournalEntry[];
+    return getDb().prepare(SQL_JOURNALS).all() as JournalEntry[];
+  },
+
+  /**
+   * v0.9.32 把主进程 db 句柄暴露成 JournalQuery，供「窗口敏感度 Worker 不可用时的
+   * 主进程退化路径」复用 strategy/journalFacts.ts 的共享查库编排 —— 与 Worker 同一份 SQL、同一份算法。
+   */
+  journalQuery(): JournalQuery {
+    return asJournalQuery(getDb());
   },
 
   journalCount(): number {
@@ -817,9 +828,7 @@ export const dataService = {
 
   /** 全市场交易日历（升序、去重）。GROUP BY date 走 idx_daily_date，服务层缓存复用 */
   tradingDays(): string[] {
-    const rows = getDb()
-      .prepare('SELECT date FROM daily GROUP BY date ORDER BY date ASC')
-      .all() as { date: string }[];
+    const rows = getDb().prepare(SQL_TRADING_DAYS).all() as { date: string }[];
     return rows.map((r) => r.date);
   },
 
@@ -833,17 +842,15 @@ export const dataService = {
 
   /** 收益起点：库内 ≤asOf 的最后一根收盘（停牌/非交易日自动容错） */
   journalBasePrice(code: string, asOf: string): number | null {
-    const r = getDb()
-      .prepare('SELECT close FROM daily WHERE code=? AND date<=? ORDER BY date DESC LIMIT 1')
-      .get(code, asOf) as { close: number } | undefined;
+    const r = getDb().prepare(SQL_BASE_PRICE).get(code, asOf) as { close: number } | undefined;
     return r && Number.isFinite(r.close) && r.close > 0 ? r.close : null;
   },
 
   /** 收益终点：窗口 (asOf, endDate] 内该股最后一根收盘（停牌取窗口内最后一根） */
   journalEndPrice(code: string, asOf: string, endDate: string): number | null {
-    const r = getDb()
-      .prepare('SELECT close FROM daily WHERE code=? AND date>? AND date<=? ORDER BY date DESC LIMIT 1')
-      .get(code, asOf, endDate) as { close: number } | undefined;
+    const r = getDb().prepare(SQL_END_PRICE).get(code, asOf, endDate) as
+      | { close: number }
+      | undefined;
     return r && Number.isFinite(r.close) && r.close > 0 ? r.close : null;
   },
 
@@ -853,19 +860,9 @@ export const dataService = {
    * 避免「JOIN daily b ON code」把 388 万行全展开；与个股口径完全对齐（同一终点交易日）。
    */
   journalBenchmark(asOf: string, endDate: string): number | null {
-    const r = getDb()
-      .prepare(
-        `WITH ends AS (
-           SELECT code, MAX(date) AS end_date
-             FROM daily WHERE date > ? AND date <= ? GROUP BY code
-         )
-         SELECT AVG((b.close - a.close) / a.close) AS r
-           FROM daily a
-           JOIN ends e ON e.code = a.code
-           JOIN daily b ON b.code = a.code AND b.date = e.end_date
-          WHERE a.date = ? AND a.close > 0 AND b.close > 0`,
-      )
-      .get(asOf, endDate, asOf) as { r: number | null } | undefined;
+    const r = getDb().prepare(SQL_BENCHMARK).get(asOf, endDate, asOf) as
+      | { r: number | null }
+      | undefined;
     return r && r.r !== null && Number.isFinite(r.r) ? r.r : null;
   },
 };

@@ -412,6 +412,15 @@ export type WindowConsistency = 'insufficient' | 'drifting' | 'consistent';
 export interface WindowSensitivity {
   generatedAt: string;
   sourceFilter: JournalSourceFilter;
+  /**
+   * v0.9.32 计算通道（可选，由服务层附加，纯函数 buildWindowSensitivity 不产出）：
+   *  worker        = 下放 Worker 线程查库复盘（主进程不阻塞，默认路径）
+   *  main-fallback = Worker 不可用/超时/失败，退化主进程同步计算
+   * 两条路径复用同一份共享 SQL + 算法，结果口径一字不差；如实标注供 UI 说明，不构成任何结论。
+   */
+  computeVia?: 'worker' | 'main-fallback';
+  /** 该次计算耗时（毫秒，服务层附加，纯函数不产出）；仅供 UI 说明，非性能指标承诺 */
+  elapsedMs?: number;
   /** 实际跑过的窗口（升序，固定序） */
   horizons: number[];
   /** 按 horizon 升序固定输出，绝不按表现重排 */

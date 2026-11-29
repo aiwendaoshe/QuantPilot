@@ -11,6 +11,10 @@ import type {
 } from '../../shared/types/ipc';
 import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
 import type { ParamRobustnessConfig, ParamRobustnessResult } from '../../shared/types/paramRobustness';
+import type {
+  JournalSourceFilter,
+  WindowSensitivity,
+} from '../../shared/types/signalJournal';
 
 /**
  * 选股载荷：Worker 直连 SQLite 自己读池（见 dbPool.ts），主进程只传轻量参数，
@@ -133,6 +137,22 @@ export interface JournalReplayPayload {
   topN?: number;
 }
 
+/**
+ * 窗口长度敏感度载荷（v0.9.32）。
+ * 为什么下放 Worker：窗口敏感度要对同一批日志按 5 个窗口各查一次真实日 K，
+ * 等权基准是 CTE 重查询；日志攒到几十个基准日后，同步查库会阻塞主进程 / 卡住 UI。
+ * Worker 直连同一份 quantpilot.db，复用与主进程**完全相同**的共享查库编排
+ * （strategy/journalFacts.ts + strategy/journalSql.ts），口径零漂移。
+ * 主进程只传 { dbPath, source, horizons }，不克隆任何行情数据。
+ */
+export interface WindowSensitivityPayload {
+  kind: 'windowSensitivity';
+  dbPath: string;
+  source?: JournalSourceFilter;
+  /** 自定义窗口（交易日）；留空 = [5,10,20,30,60]，由共享 normalizeHorizons 归一化 */
+  horizons?: number[];
+}
+
 export type WorkerPayload =
   | ScreenerPayload
   | BacktestPayload
@@ -141,7 +161,8 @@ export type WorkerPayload =
   | ResonanceRankPayload
   | WalkForwardPayload
   | ParamRobustnessPayload
-  | JournalReplayPayload;
+  | JournalReplayPayload
+  | WindowSensitivityPayload;
 
 export type WorkerRequest = WorkerPayload & { id: number };
 
@@ -153,6 +174,7 @@ export type WorkerResponse =
   | { kind: 'resonanceRank'; id: number; ok: true; result: ResonanceRankResult }
   | { kind: 'walkForward'; id: number; ok: true; result: WalkForwardResult }
   | { kind: 'paramRobustness'; id: number; ok: true; result: ParamRobustnessResult }
+  | { kind: 'windowSensitivity'; id: number; ok: true; result: WindowSensitivity }
   | {
       kind: 'journalReplay';
       id: number;

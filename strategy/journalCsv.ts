@@ -15,7 +15,10 @@
  *
  * 导出内容仅本地写盘、不联网、不构成投资建议、不预测未来走势。
  */
-import type { SignalJournalReview } from '../src/shared/types/signalJournal';
+import type {
+  SignalJournalReview,
+  WindowSensitivity,
+} from '../src/shared/types/signalJournal';
 
 /**
  * CSV 单元格转义。
@@ -138,6 +141,82 @@ export function buildJournalCsv(review: SignalJournalReview): string {
       r.reason,
     );
   }
+
+  // CRLF 是 CSV / Excel 最稳的行尾；末尾补一个换行，方便追加核对
+  return `${out.join('\r\n')}\r\n`;
+}
+
+/**
+ * v0.9.32 把「全部窗口长度敏感度结果」渲染成 CSV 文本（零 IO，不含 BOM）。
+ *
+ * 与 buildJournalCsv 同样遵守三条铁律：
+ *   ① 自带完整口径与免责 —— 窗口表脱离 UI 后仍随文件带上 caveat / method / disclaimer /
+ *      一致性观察与「不构成投资建议」，绝不导出一张只有超额数字、没有免责的裸表；
+ *   ② 复用 csvCell 的公式注入防护（结论标签 / 观察文本等自由文本同样转义）；
+ *   ③ 收益 / 胜率 / t 统计一律原始小数，不预乘 100、不格式化；数字型负值保留裸值。
+ *
+ * 刻意不写「哪个窗口最好 / 推荐持有期」——结构里本就没有这类字段，
+ * 逐窗口行按 horizon 升序固定输出（数据本身即升序，这里再按序取，不重排）。
+ */
+export function buildWindowSensitivityCsv(ws: WindowSensitivity): string {
+  const out: string[] = [];
+  const cells = (...xs: unknown[]): void => {
+    out.push(csvLine(xs));
+  };
+
+  // ---- 文件头 ----
+  cells('# QuantPilot 信号日志 · 窗口长度敏感度 · 本地 CSV 导出');
+  cells('# 仅本地写盘、不联网；用于线下核对，不构成投资建议、不预测未来走势。');
+  cells('# 这是「同一批冻结信号」在不同持有期下的事后统计，不是独立验证，也不是找最优持有期的工具。');
+  cells('# 只挑一个跑赢的窗口宣称策略有效＝选择性呈现(p-hacking)；历史结论一致 ≠ 被验证有效 ≠ 未来能复制。');
+  cells('# 收益 / 胜率 / t 统计一律为原始小数（0.031 = +3.1%），未乘 100、未含交易成本。');
+  cells('生成时刻', ws.generatedAt);
+  cells('来源筛选', ws.sourceFilter);
+  cells('窗口列表(交易日)', ws.horizons.join(' / '));
+  cells('最小样本门槛', ws.minSample);
+  cells('一致性判定', ws.consistency);
+  cells('一致性标签', ws.consistencyLabel);
+  cells('出现过的结论档位', ws.verdictSpread.join(' / '));
+  cells('计算通道', ws.computeVia ?? '未标注');
+  cells('计算耗时(毫秒)', ws.elapsedMs ?? '');
+  out.push('');
+
+  // ---- 一致性观察 / 醒目提醒 / 口径 / 免责（原样带入，防断章取义）----
+  cells('[一致性观察]');
+  cells(ws.observation);
+  out.push('');
+  cells('[醒目提醒]');
+  cells(ws.caveat);
+  out.push('');
+  cells('[汇总口径]');
+  cells(ws.method);
+  out.push('');
+  cells('[免责声明]');
+  cells(ws.disclaimer);
+  out.push('');
+
+  // ---- 逐窗口指标表（升序固定序，绝不按表现重排）----
+  cells('[逐窗口事后结果]');
+  cells(
+    '复盘窗口(交易日)', '到期样本', '未到期', '数据缺失', '平均超额', '跑赢比例',
+    't 统计', '结论档位', '结论标签', '样本达标',
+  );
+  for (const r of ws.rows) {
+    cells(
+      r.horizon,
+      r.reviewed,
+      r.pending,
+      r.invalid,
+      r.avgExcess ?? '',
+      r.winRate ?? '',
+      r.tStat ?? '',
+      r.verdict,
+      r.verdictLabel,
+      r.sufficient ? 1 : 0,
+    );
+  }
+  out.push('');
+  cells('# 本文件由 QuantPilot 生成，仅本地保存。A 股有风险，任何决策请自行判断并自负盈亏。');
 
   // CRLF 是 CSV / Excel 最稳的行尾；末尾补一个换行，方便追加核对
   return `${out.join('\r\n')}\r\n`;

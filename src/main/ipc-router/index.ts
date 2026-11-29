@@ -167,6 +167,26 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
     }
     return signalJournalService.exportCsv(res.filePath, req);
   },
+  // v0.9.32 导出「全部窗口长度敏感度结果」CSV：同样弹保存框，
+  // 服务层复用 windowSensitivity（Worker 优先），文件自带完整口径与免责，仅本地写盘、不联网
+  [IPC.JOURNAL_EXPORT_WINDOW_CSV]: async (_e, req) => {
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const suggested = `QuantPilot-窗口敏感度-${new Date().toISOString().slice(0, 10)}.csv`;
+    const res = win
+      ? await dialog.showSaveDialog(win, {
+          title: '导出全部窗口长度敏感度（CSV）',
+          defaultPath: path.join(app.getPath('documents'), suggested),
+          filters: [{ name: 'CSV 文件', extensions: ['csv'] }],
+        })
+      : await dialog.showSaveDialog({
+          title: '导出全部窗口长度敏感度（CSV）',
+          defaultPath: suggested,
+        });
+    if (res.canceled || !res.filePath) {
+      return { ok: false, canceled: true, path: null, bytes: 0, rows: 0, error: null };
+    }
+    return signalJournalService.exportWindowCsv(res.filePath, req);
+  },
 };
 
 export function registerIpcHandlers(): void {

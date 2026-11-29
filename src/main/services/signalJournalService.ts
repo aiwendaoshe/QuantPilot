@@ -17,17 +17,17 @@ import { writeFileSync } from 'node:fs';
 import { computeService } from './computeService';
 import { dataService } from './dataService';
 import { strategyService } from './strategyService';
+// v0.9.32：查库 + 逐窗口复盘编排统一走共享模块（主进程 / Worker / 验证脚本同一份 SQL + 算法）
 import {
-  buildSignalJournalReview,
-  buildWindowSensitivity,
-  type JournalFact,
-} from '../../../strategy/journalReview';
-import { buildJournalCsv } from '../../../strategy/journalCsv';
+  computeReview,
+  computeWindowSensitivity,
+  normalizeHorizons,
+} from '../../../strategy/journalFacts';
+import { buildJournalCsv, buildWindowSensitivityCsv } from '../../../strategy/journalCsv';
 import { SCREEN_BARS } from '../../../strategy/dbPool';
 import type { Signal } from '../../shared/types/signal';
 import type { SchedulerConfig } from '../../shared/types/scheduler';
 import type {
-  JournalEntry,
   JournalInsertRow,
   JournalSource,
   JournalSourceFilter,
@@ -36,7 +36,6 @@ import type {
   JournalClearResult,
   AutoFreezeStatus,
   WindowSensitivity,
-  WindowSensitivityRow,
   JournalExportResult,
 } from '../../shared/types/signalJournal';
 
@@ -252,79 +251,14 @@ async function snapshotReplay(req: {
 }
 
 /**
- * 查库缓存：v0.9.31 起可跨多个 horizon 共享。
- * 窗口敏感度要对同一批日志按 5 个窗口各查一遍，若每次都新建缓存，
- * 同一根起点 K 线 / 同一个等权基准会被重复查 5 次（CTE 很重，会卡住 UI）。
- * base / end / bench 的 key 已含 (code, asOf, endDate)，跨窗口复用绝对安全；
- * 唯独 endByAsOf 依赖 horizon，故留在外层每个窗口独立计算。
+ * 事后复盘：读日志 → 查真实 K 线 → 纯函数汇总。全程只用已发生的数据。
+ * v0.9.32 起查库与汇总统一委托共享模块 computeReview（主进程 db 句柄喂进去），
+ * 与 Worker 的窗口敏感度走同一份 SQL + 同一个 buildSignalJournalReview，口径零漂移。
  */
-interface FactCaches {
-  bench: Map<string, number | null>;
-  base: Map<string, number | null>;
-  end: Map<string, number | null>;
-}
-
-function newFactCaches(): FactCaches {
-  return { bench: new Map(), base: new Map(), end: new Map() };
-}
-
-/** 事后复盘的事实查库：全部按 key 缓存，避免几百条记录打几百次 SQL */
-function computeFacts(
-  entries: JournalEntry[],
-  horizon: number,
-  days: string[],
-  dayIdx: Map<string, number>,
-  caches: FactCaches = newFactCaches(),
-): JournalFact[] {
-  const endByAsOf = new Map<string, string | null>();
-  return entries.map((e) => {
-    if (!endByAsOf.has(e.asOf)) {
-      const idx = dayIdx.get(e.asOf);
-      const end = idx !== undefined && idx + horizon < days.length ? days[idx + horizon]! : null;
-      endByAsOf.set(e.asOf, end);
-    }
-    const endDate = endByAsOf.get(e.asOf)!;
-    if (endDate === null) {
-      // 未到期：不查任何行情，纯函数会单列 pending
-      return { entry: e, endDate: null, basePrice: null, endPrice: null, benchmarkReturn: null };
-    }
-
-    const benchKey = `${e.asOf}|${endDate}`;
-    if (!caches.bench.has(benchKey)) {
-      caches.bench.set(benchKey, dataService.journalBenchmark(e.asOf, endDate));
-    }
-    const baseKey = `${e.code}|${e.asOf}`;
-    if (!caches.base.has(baseKey)) {
-      caches.base.set(baseKey, dataService.journalBasePrice(e.code, e.asOf));
-    }
-    const endKey = `${e.code}|${e.asOf}|${endDate}`;
-    if (!caches.end.has(endKey)) {
-      caches.end.set(endKey, dataService.journalEndPrice(e.code, e.asOf, endDate));
-    }
-
-    return {
-      entry: e,
-      endDate,
-      basePrice: caches.base.get(baseKey)!,
-      endPrice: caches.end.get(endKey)!,
-      benchmarkReturn: caches.bench.get(benchKey)!,
-      dataNote: '按全市场交易日历对齐的统一窗口，无未来数据',
-    };
-  });
-}
-
-/** 事后复盘：读日志 → 查真实 K 线 → 纯函数汇总。全程只用已发生的数据 */
 function review(req: { horizon?: number; source?: JournalSourceFilter }): SignalJournalReview {
   const horizon = clampInt(req.horizon, DEFAULT_HORIZON, 1, 60);
   const sourceFilter: JournalSourceFilter = req.source ?? 'all';
-  const days = dataService.tradingDays();
-  const dayIdx = new Map(days.map((d, i) => [d, i]));
-  const latestDate = days.length ? days[days.length - 1]! : null;
-
-  const all: JournalEntry[] = dataService.journals();
-  const entries = sourceFilter === 'all' ? all : all.filter((e) => e.source === sourceFilter);
-  const facts = computeFacts(entries, horizon, days, dayIdx);
-  return buildSignalJournalReview({ facts, horizon, latestDate, sourceFilter });
+  return computeReview(dataService.journalQuery(), horizon, sourceFilter);
 }
 
 /** 清空日志：必须显式二次确认，避免误点抹掉唯一的可证伪记录 */
@@ -411,61 +345,52 @@ function autoFreezeStatus(cfg: SchedulerConfig): AutoFreezeStatus {
 }
 
 // ---------------------------------------------------------------------------
-// v0.9.31 · 窗口长度敏感度（同一批信号 × 多个持有期）
+// v0.9.31 窗口长度敏感度（同一批信号 × 多个持有期）
+// v0.9.32 下放 Worker：日志攒多后 5 窗口 × CTE 重基准同步查库会卡死主界面，
+//   改为优先丢给 Worker 线程计算；Worker 不可用/失败/超时则退化主进程同步算。
 //
-// 刻意复用同一个 buildSignalJournalReview：收益 / 等权基准 / verdict / minSample
-// 与主记分卡一字不差，绝不为了「跑得快」另写一套简化算法（口径漂移比慢更危险）。
-// 跨窗口共享 FactCaches，把重复的 K 线与基准查询压到最少。
+// 两条路径都调用 strategy/journalFacts.ts 的同一个 computeWindowSensitivity：
+//   - 主路径 db 句柄 = Worker 内 openPoolDb(dbPath)（只读直连，主进程零数据克隆）
+//   - 退化路径 db 句柄 = 主进程 dataService.journalQuery()
+//   同一份共享 SQL（journalSql.ts）+ 同一个 buildSignalJournalReview，口径一字不差。
 // ---------------------------------------------------------------------------
-const DEFAULT_SENSITIVITY_HORIZONS = [5, 10, 20, 30, 60];
 
-function normalizeHorizons(raw: number[] | undefined): number[] {
-  const list = (raw ?? DEFAULT_SENSITIVITY_HORIZONS)
-    .map((h) => clampInt(h, DEFAULT_HORIZON, 1, 60))
-    .filter((h, i, arr) => arr.indexOf(h) === i)
-    .sort((a, b) => a - b)
-    .slice(0, 8);
-  return list.length ? list : [...DEFAULT_SENSITIVITY_HORIZONS];
-}
-
-function windowSensitivity(req: {
+async function windowSensitivity(req: {
   source?: JournalSourceFilter;
   horizons?: number[];
-}): WindowSensitivity {
+}): Promise<WindowSensitivity> {
   const sourceFilter: JournalSourceFilter = req.source ?? 'all';
   const horizons = normalizeHorizons(req.horizons);
-  const days = dataService.tradingDays();
-  const dayIdx = new Map(days.map((d, i) => [d, i]));
-  const latestDate = days.length ? days[days.length - 1]! : null;
+  const t0 = Date.now();
 
-  const all: JournalEntry[] = dataService.journals();
-  const entries = sourceFilter === 'all' ? all : all.filter((e) => e.source === sourceFilter);
-  // 同一批日志、同一份共享查库缓存，逐个窗口独立算终点日
-  const caches = newFactCaches();
+  // ① 主路径：Worker 线程查库 + 复盘，主进程 / UI 不被 CTE 重查询阻塞
+  try {
+    const res = await computeService.call({
+      kind: 'windowSensitivity',
+      dbPath: dataService.dbPath(),
+      source: sourceFilter,
+      horizons,
+    });
+    if (res && res.ok && res.kind === 'windowSensitivity' && res.result) {
+      const elapsedMs = Date.now() - t0;
+      log.info(
+        `[signalJournal] 窗口敏感度 Worker 完成 · ${horizons.join('/')} 日 · ${elapsedMs}ms · via=worker`,
+      );
+      return { ...res.result, computeVia: 'worker', elapsedMs };
+    }
+    log.warn('[signalJournal] 窗口敏感度 Worker 无结果，退化主进程同步计算（同一份共享编排）');
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log.warn('[signalJournal] 窗口敏感度 Worker 异常，退化主进程同步计算:', msg);
+  }
 
-  // minSample 直接取纯函数返回，避免服务层另写常量造成口径漂移
-  let minSample = 30;
-  const rows: WindowSensitivityRow[] = horizons.map((h) => {
-    const facts = computeFacts(entries, h, days, dayIdx, caches);
-    const r = buildSignalJournalReview({ facts, horizon: h, latestDate, sourceFilter });
-    minSample = r.summary.minSample;
-    return {
-      horizon: h,
-      reviewed: r.summary.reviewed,
-      pending: r.summary.pending,
-      invalid: r.summary.invalid,
-      avgExcess: r.summary.avgExcess,
-      winRate: r.summary.winRate,
-      tStat: r.summary.tStat,
-      verdict: r.verdict,
-      verdictLabel: r.verdictLabel,
-      sufficient: r.summary.reviewed >= r.summary.minSample,
-    };
-  });
+  // ② 退化路径：Worker 不可用/失败/超时 → 主进程同步算，如实标注，绝不静默改口径
+  const fallback = computeWindowSensitivity(dataService.journalQuery(), sourceFilter, horizons);
+  const elapsedMs = Date.now() - t0;
   log.info(
-    `[signalJournal] 窗口敏感度完成 · ${horizons.join('/')} 日 · ${entries.length} 条日志`,
+    `[signalJournal] 窗口敏感度主进程退化完成 · ${horizons.join('/')} 日 · ${elapsedMs}ms · via=main-fallback`,
   );
-  return buildWindowSensitivity(rows, minSample, sourceFilter, horizons);
+  return { ...fallback, computeVia: 'main-fallback', elapsedMs };
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +435,48 @@ function exportCsv(
   }
 }
 
+// ---------------------------------------------------------------------------
+// v0.9.32 · 导出「全部窗口长度敏感度结果」为本地 CSV
+//
+// 复用 windowSensitivity()（同样 Worker 优先 + 主进程退化）拿整页结果，
+// 再交给 buildWindowSensitivityCsv 纯函数生成文本 —— 文件自带完整口径与免责，
+// 绝不导出「只有超额数字、没有免责」的裸表。窗口结果为空也如实写文件（rows=0），不伪造。
+// 仅本地写盘、不联网、非投资建议。
+// ---------------------------------------------------------------------------
+async function exportWindowCsv(
+  filePath: string,
+  req: { source?: JournalSourceFilter; horizons?: number[] },
+): Promise<JournalExportResult> {
+  try {
+    const ws = await windowSensitivity(req);
+    const text = buildWindowSensitivityCsv(ws);
+    const buf = Buffer.from(`\uFEFF${text}`, 'utf8');
+    writeFileSync(filePath, buf);
+    log.info(
+      `[signalJournal] 窗口敏感度 CSV 已导出：${filePath}（${ws.rows.length} 行 / ${buf.length} 字节 / via=${ws.computeVia ?? '—'}）`,
+    );
+    return {
+      ok: true,
+      canceled: false,
+      path: filePath,
+      bytes: buf.length,
+      rows: ws.rows.length,
+      error: null,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log.warn('[signalJournal] 窗口敏感度 CSV 导出失败:', msg);
+    return {
+      ok: false,
+      canceled: false,
+      path: null,
+      bytes: 0,
+      rows: 0,
+      error: `导出失败：${msg}`,
+    };
+  }
+}
+
 export const signalJournalService = {
   snapshotLive,
   snapshotReplay,
@@ -519,4 +486,5 @@ export const signalJournalService = {
   autoFreezeStatus,
   windowSensitivity,
   exportCsv,
+  exportWindowCsv,
 };

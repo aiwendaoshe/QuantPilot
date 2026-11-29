@@ -10,7 +10,7 @@
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
 
-> 当前版本：**v0.9.31 · 窗口长度敏感度 + 本地 CSV 导出版**（在 v0.9.30 基础上再堵两个误读口：① **窗口长度敏感度**——把同一批冻结信号在 5 / 10 / 20 / 30 / 60 个交易日窗口下**分别查真实日 K 各复盘一次**，按窗口升序固定排列、绝不按表现重排、**绝不产出「最优窗口 / 推荐持有期」**，用保守一票否决（任一窗口样本不足即「证据不足」）与三态一致性判定点破「换个持有期就从跑赢变跑输」，明确「只挑一个好看的窗口说事＝选择性呈现(p-hacking)」；② **本地 CSV 导出**——弹系统保存框由用户选路径，把记分卡摘要 + 完整口径 + 全部免责 + 逐条明细一次性写进 **UTF-8 BOM** 的本地 CSV，纯函数零 IO 可单测、防 CSV 公式注入、仅本地写盘不联网，确保文件脱离 UI 也不会被断章取义。真实库 5224 标的 / 388 万根日 K 端到端验证 **85 项断言全过**（5 窗口 13.4s，跨窗口共享缓存把等权基准 CTE 压到 5 次；各窗口平均超额 `0.45% / 0.95% / 2.80% / 1.81% / 17.69%`，差异巨大恰好印证不可挑窗口）。详见 [docs/AUDIT_2026-11-29.md](docs/AUDIT_2026-11-29.md) 第十二章）。
+> 当前版本：**v0.9.32 · 窗口敏感度下放 Worker + 全窗口 CSV 导出版**（在 v0.9.31 基础上把上一章两条遗留建议一次做完：① **窗口长度敏感度下放 Worker**——把「5 窗口 × 等权基准 CTE 重查询」的查库与复盘从主进程搬到后台线程，**主界面不再被长时同步查库卡住**；为确保口径零漂移，把「事实查库 + 逐窗口复盘编排」抽成共享模块 `strategy/journalFacts.ts` + SQL 单一真源 `strategy/journalSql.ts`，让**主进程 / Worker(better-sqlite3) / 离线验证脚本(node:sqlite) 三方跑同一份 SQL + 同一个 `buildSignalJournalReview`**；Worker 不可用/失败/超时一律退化主进程同步算并**如实标注计算通道**（`computeVia: worker / main-fallback`）与耗时，绝不静默改口径；主记分卡 `review()` 也一并复用共享编排。② **导出全部窗口敏感度结果 CSV**——新增按钮，把整页窗口结果（元信息 + 一致性观察 + 醒目提醒 + 汇总口径 + 免责 + 逐窗口 10 列指标）一次性写入 UTF-8 BOM 的本地 CSV，文件脱离 UI 仍自带完整口径与免责、防公式注入、仅本地写盘不联网。真实库 5224 标的 / 388 万根日 K 端到端验证 **81 项断言全过**：两个独立 sqlite 句柄跑同一共享编排**逐字段 JSON 完全一致**、与 `computeReview(20)` 的 reviewed/超额/胜率/t/verdict 全部相等，等权基准 CTE 真实返回 `-1.68%`、5 窗口 0.3s 落地。详见 [docs/AUDIT_2026-11-29.md](docs/AUDIT_2026-11-29.md) 第十三章）。
 > 下方「阶段一~七」为历史交付日志，最新功能总览见下节。
 
 ## 快速开始
@@ -29,7 +29,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 
 > 数据说明：首次运行会从公开行情源（腾讯 / 新浪）拉取 A 股日 K 与名单，存于**本机 SQLite，不上传任何数据**。
 
-## 功能总览（v0.9.31）
+## 功能总览（v0.9.32）
 
 ### 行情数据层
 | 能力 | 说明 |
@@ -62,6 +62,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 | **自动冻结 + 分组归因**（v0.9.29） | ① **收盘定时自动冻结**：「设置 → 定时任务」新增开关（**默认关闭**），开启后定时任务选股完成会把**同一份真实结果**幂等冻结为 live 记录（复用结果、不重跑全市场扫描），长期攒出可信 track record；复盘页顶部状态条显示开关状态、触发时刻、最近一次结果、本次启动累计触发/写入（内存态，重启清零，如实标注）；仅「应用运行 + 定时任务启用 + 到点触发」三者同时满足才留痕，非交易日/未触发不伪造、不补记录。② **分组归因视图**：复盘页新增按策略 / 评分区间 / 来源三维度切片，各组展示到期样本、平均/中位超额、胜率、t 统计与保守结论档位（样本 <30 恒「证据不足」）；**刻意按固定自然序排列、不按超额或胜率排序、不产出「最优组」**，醒目横幅点明「这不是排行榜、多重比较会放大假差异、任何一组正超额都不代表未来更好」，绝不诱导挑组下单 |
 | **滚动记分卡 + 口径对比**（v0.9.30） | ① **按时间的批次表现**：把已复盘信号按 asOf 分桶成时间序列，ECharts 柱状图每批一根柱（红＝该批平均跑赢等权 / 绿＝平均跑输，样本不足门槛的柱淡色＋灰描边，零线＝与等权持平），下方逐批明细表 + 一句纯描述性观察 + 早 / 晚两段「批次等权」对比数字；**刻意不累加、不连成净值曲线、不按表现重排**，醒目横幅点明「这不是净值 / 累计收益曲线」「不存在可以外推的趋势」。② **live / replay 口径对比**：固定两行表格分列冻结总数 / 到期样本 / 平均超额 / 胜率 / t 统计与保守结论，顶部**稀释警告带真实占比**（如 live 66.7% / replay 33.3%），说明「上方总平均超额是两类混合算的、replay 占比越高越稀释真实记录」，caveat 明确两类口径不同、不能直接比高低、replay 不是当年真的推荐过。均为纯函数吃已算好的 `ReviewRow[]`，不改任何落库 / IPC 契约 |
 | **窗口长度敏感度 + 本地 CSV 导出**（v0.9.31） | ① **窗口长度敏感度**：同一批冻结信号按 5/10/20/30/60 日窗口**分别查真实日 K 各复盘一次**（跨窗口共享查库缓存，复用同一个 `buildSignalJournalReview` 保证口径一字不差），表格按窗口升序固定排列、绝不按超额重排、不产出最优窗口；一致性保守三态 `insufficient`（任一窗口样本不足，一票否决）/ `drifting`（结论档位漂移）/ `consistent`（仍标注不等于未来），观察文案带真实数字点破「换个持有期就从跑赢变跑输」。② **本地 CSV 导出**：弹系统保存框选路径，导出记分卡摘要 + 全部口径披露 + 三个区块免责 + 逐条明细（18 列），UTF-8 BOM 保证 Excel/WPS 中文不乱码，`csvCell` 对 `= + - @` 与控制字符开头文本前置单引号防公式注入，收益用原始小数便于线下复核；仅本地写盘、不联网、非投资建议 |
+| **窗口敏感度下放 Worker + 全窗口 CSV 导出**（v0.9.32） | ① **下放 Worker**：5 窗口 × 等权基准 CTE 的查库/复盘从主进程搬到后台线程，主界面不被长时同步查库卡住；抽 `strategy/journalFacts.ts`（共享查库编排）+ `strategy/journalSql.ts`（6 条 SQL 单一真源），**主进程 / Worker(better-sqlite3) / 验证脚本(node:sqlite) 三方同一份 SQL + 同一个 `buildSignalJournalReview`**，口径零漂移；Worker 不可用/失败/超时退化主进程同步算（同一份共享编排），UI 如实标注计算通道 `computeVia=worker / main-fallback` 与耗时，主记分卡 `review()` 也复用共享编排。② **导出全部窗口 CSV**：整页窗口结果（元信息 + 一致性观察 + 醒目提醒 + 汇总口径 + 免责 + 逐窗口 10 列指标）一次性写 UTF-8 BOM 本地 CSV，脱离 UI 仍自带完整口径与免责、防公式注入、仅本地写盘不联网。真实库 81 项断言全过（两独立句柄逐字段一致） |
 | **个股详情** | K 线 + 信号标记 + **多周期趋势评估**（v0.9.22，短/中/长周期技术状态 + 共振度 + 支撑压力/赔率 + 小白守护红旗 + 条件情景，**评估非预测**）+ **筹码分布**（v0.9.21，本地 K 线估算的成本峰/获利盘/90%成本区间，ECharts 横向筹码图）+ **龙虎榜**（v0.9.21，东方财富上榜记录与买卖席位 TOP5，可展开/刷新） |
 
 ### 诚实性铁律（贯穿全项目）
@@ -79,6 +80,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 - **分组归因≠排行榜 / 自动冻结≠自动下单**（v0.9.29）：三条铁律——① 分组**按固定自然序**排列（策略名字典序 / 评分档低→高 / live→replay），刻意不按超额或胜率排序，代码里没有任何 `best/rank/recommended` 字段，方法说明明写「不产出最优组」；② 分组后样本更薄、反复比较多维度会放大假差异（多重比较），每组样本 <30 一律「证据不足」，即便某组出现统计显著正超额也**不能据此挑策略/挑评分档/挑来源下单**，免责声明原样展示；③ 自动冻结**默认关闭**、需用户显式知情开启，只在「应用运行 + 定时任务启用 + 到点触发」三条件同时满足时用同一份真实结果幂等留痕（UNIQUE 保证同日重复不灌水），非交易日/未触发/应用没开都不伪造、不补记录，状态条「累计」是本次启动内存态、重启清零并如实标注。真实库端到端 70 项断言全过。
 - **滚动记分卡≠净值曲线 / 口径对比≠挑来源**（v0.9.30）：四条铁律——① 各批次彼此独立、按 asOf 时间升序，**刻意不累加成净值 / 累计收益曲线**（连成线最易被误读成「策略一直在赚钱」），结构里没有任何 `equityCurve / cumulative / nav` 字段；② 早 / 晚两段对比用「批次等权」均值、只作**事后描述**，不做显著性检验、不给「软件可信度变好 / 变差」的方向性外推或评级，样本不足门槛的批次标 `sufficient=false` 不下结论；③ 记分卡上方的总「平均超额」是 live 与 replay **混合**算的，本节用真实占比数字点破稀释风险，明确只有 live 是软件当时真实给出的可证伪记录、replay 是事后重建含幸存者 / 固定参数偏差，两类**绝不直接比高低**；④ 两个能力都是零 IO 纯函数挂在 `buildSignalJournalReview` 返回体上，**不改任何落库、不改 IPC 契约**，收益口径与记分卡完全一致。真实库端到端 91 项断言全过（4 基准日 / 20 条到期样本：early -5.49% → late +8.64%，delta +14.13pct，恰好印证批次波动大、不可外推）。
 - **窗口敏感度≠最优持有期 / CSV≠业绩凭证**（v0.9.31）：五条铁律——① 5 个窗口用的是**同一批冻结信号**、不是 5 次独立验证，按 horizon 升序固定输出、绝不按超额排序，返回体里没有任何 `bestHorizon / optimal / rank / recommended` 字段，文案明写「只挑一个跑赢的窗口宣称策略有效就是选择性呈现(p-hacking)」；② **保守一票否决**：任一窗口到期样本 <30 条，整体即「证据不足」，不下「一致 / 漂移」的方向性结论；即便 5 窗口结论一致，也只叫「各窗口结论一致 · 仍不等于未来」，绝不给绿灯；③ 窗口越长未到期(pending)通常越多，不同窗口样本数本就不同，横向只作稳定性描述、不能据此挑窗口下单；④ CSV 导出**自带完整口径与免责**（notes / method / disclaimer 与三个区块 caveat 原样写入），绝不产出一张「只有收益数字、没有免责」的裸表；防 CSV 公式注入，收益为原始小数、不预乘 100，仅本地写盘不联网；⑤ 两个能力都不改动任何冻结记录，CSV 由零 IO 纯函数生成、窗口敏感度复用同一复盘纯函数，收益口径与记分卡完全一致。真实库端到端 85 项断言全过（5 窗口平均超额 0.45% / 0.95% / 2.80% / 1.81% / 17.69%，差异巨大恰好坐实不可挑窗口）。
+- **下放 Worker≠另写一套口径 / 全窗口 CSV≠业绩汇总**（v0.9.32）：四条铁律——① 把窗口敏感度查库搬进后台线程只为**不阻塞界面**，绝不为了「跑在 Worker 里」另写简化 SQL 或简化算法：`strategy/journalSql.ts` 定义 6 条复盘 SQL 单一真源、`strategy/journalFacts.ts` 定义共享查库编排，主进程 / Worker(better-sqlite3) / 验证脚本(node:sqlite) **同一份 SQL + 同一个 `buildSignalJournalReview`**，两个独立 sqlite 句柄跑同一编排逐字段 JSON 完全一致（真实库 81 项断言全过，含与 `computeReview(20)` 的 reviewed/超额/胜率/t/verdict 逐项相等）；② Worker 不可用/失败/超时一律退化主进程同步算（同一份共享编排），`computeVia=worker / main-fallback` 与耗时**如实标注**，绝不静默改口径、绝不假装秒出，纯函数不产出这两个字段（仅服务层附加）；③ 导出全部窗口 CSV 自带元信息 + 一致性观察 + 醒目提醒 + 汇总口径 + 免责 + 逐窗口 10 列指标，文件脱离 UI 仍不会被断章取义，防公式注入、收益原始小数、仅本地写盘不联网，**绝不产出只有超额数字没有免责的裸表**；④ 下放 Worker 与导出都不改动任何冻结记录、不改口径、不构成投资建议、不预测未来走势；窗口结果为空也如实写文件（rows=0），不伪造。
 - **共振排行≠买入推荐**（v0.9.23）：批量榜的排序分对「下跌途中高赔率」「ST/*ST 涨跌停与退市结构」做了显式降权（验证时确实发现偏空票靠高赔率霸榜，已用方向权重 0.3 修正）；风险分只覆盖波动/追高/暴涨暴跌，**不含基本面**。榜单默认偏多优先，偏空结果可切换查看作规避名单；任何排名都不代表未来涨跌。
 
 ## 目录结构
@@ -89,12 +91,12 @@ quantpilot/
 │   ├── main/                # Electron 主进程（Node/TS）
 │   │   ├── ipc-router/      # 类型安全 IPC 统一注册（禁止裸 ipcMain.on）
 │   │   ├── workers/         # strategyWorker(worker_threads 计算线程) + protocol(通信协议)
-│   │   ├── services/        # dataService / strategyService / schedulerService(定时选股+收盘自动冻结) / computeService(Worker调度) / sectorService(板块) / billboardService(龙虎榜·东财) / resonanceService(共振排行·缓存) / walkForwardService(样本外检验·缓存) / paramRobustnessService(热力图·缓存) / strategyHealthService(健康度·只读缓存汇总) / signalJournalService(信号日志·冻结/重放/复盘/自动冻结/状态/窗口敏感度/CSV)
+│   │   ├── services/        # dataService(含 journalQuery 句柄暴露) / strategyService / schedulerService(定时选股+收盘自动冻结) / computeService(Worker调度) / sectorService(板块) / billboardService(龙虎榜·东财) / resonanceService(共振排行·缓存) / walkForwardService(样本外检验·缓存) / paramRobustnessService(热力图·缓存) / strategyHealthService(健康度·只读缓存汇总) / signalJournalService(信号日志·冻结/重放/复盘/自动冻结/状态/窗口敏感度[Worker优先+主进程退化]/CSV/全窗口CSV)
 │   │   └── main.ts
 │   ├── preload/             # contextBridge 暴露 quantApi
 │   ├── renderer/            # Vue3 渲染进程
 │   │   └── src/
-│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / ResonanceRank(共振排行) / Watchlist(我的自选) / StrategyConfig / Backtest / WalkForward(样本外检验) / ParamRobustness(参数稳健性) / StrategyHealth(健康度总览) / SignalJournal(信号日志与事后复盘·含滚动记分卡 / 口径对比 / 窗口敏感度 / CSV 导出) / StockDetail / Settings / About
+│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / ResonanceRank(共振排行) / Watchlist(我的自选) / StrategyConfig / Backtest / WalkForward(样本外检验) / ParamRobustness(参数稳健性) / StrategyHealth(健康度总览) / SignalJournal(信号日志与事后复盘·含滚动记分卡 / 口径对比 / 窗口敏感度[计算通道标注] / CSV 导出 / 全窗口 CSV 导出) / StockDetail / Settings / About
 │   │       ├── components/  # SignalTag / StockCard / KLineChart / ScoreRadar / EquityChart / ChipChart(筹码峰) / BillboardPanel(龙虎榜) / TrendPanel(多周期趋势)
 │   │       ├── utils/       # market.ts（行情表纯函数：涨跌配色/格式化/排序/统计，可离线单测）
 │   │       ├── stores/      # Pinia
@@ -117,8 +119,10 @@ quantpilot/
 │   ├── walkForward.ts       # 样本外检验（v0.9.25：滚动窗口 + 等权/随机双基准 + t 统计量，seeded 可复现）
 │   ├── paramRobustness.ts   # 参数稳健性热力图（v0.9.26：双参数网格 + 过拟合诊断，复用一次读池）
 │   ├── health.ts            # 策略健康度聚合（v0.9.27：纯函数，只读缓存汇总 + 一票否决，永不给「可以用」绿灯）
-│   ├── journalReview.ts     # 信号日志事后复盘纯统计（v0.9.28 记分卡；v0.9.29 buildAttribution 分组归因；v0.9.30 buildRollingTrend 批次表现 + buildSourceComparison 口径对比；v0.9.31 buildWindowSensitivity 窗口长度敏感度：固定升序/一票否决/无最优窗口。零 IO 可单测、非净值曲线、非外推）
-│   ├── journalCsv.ts        # 本地 CSV 导出纯函数（v0.9.31：csvCell 防公式注入 + buildJournalCsv 自带完整口径与免责、18 列逐条明细、CRLF、不写 BOM 由服务层加，零 IO 可单测）
+│   ├── journalSql.ts        # v0.9.32 复盘 SQL 单一真源（6 条常量，主进程/Worker/验证脚本共用，杜绝口径漂移）
+│   ├── journalFacts.ts      # v0.9.32 共享查库编排（最小 JournalQuery 接口 + computeFacts/computeReview/computeWindowSensitivity；零 electron 依赖，主进程退化与 Worker 主路径同一入口）
+│   ├── journalReview.ts     # 信号日志事后复盘纯统计（v0.9.28 记分卡；v0.9.29 buildAttribution 分组归因；v0.9.30 滚动/口径对比；v0.9.31 buildWindowSensitivity 窗口长度敏感度：固定升序/一票否决/无最优窗口。零 IO 可单测、非净值曲线、非外推）
+│   ├── journalCsv.ts        # 本地 CSV 导出纯函数（v0.9.31 csvCell 防注入 + buildJournalCsv 记分卡/明细；v0.9.32 buildWindowSensitivityCsv 全窗口结果自带口径与免责，零 IO 可单测）
 │   ├── sentiment.ts         # 市场情绪（情绪温度/涨跌家数/连板分布，纯本地算）
 │   ├── xlsx.ts              # 零依赖 xlsx 生成器（手写 ZIP+XML，供回测导出）
 │   ├── MaBullish.ts         # 均线多头 + 量能确认

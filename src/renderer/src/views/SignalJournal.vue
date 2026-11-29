@@ -25,7 +25,7 @@ const loading = ref(false);
 const errorMsg = ref('');
 const actionMsg = ref('');
 const actionOk = ref(true);
-const busy = ref<'live' | 'replay' | 'clear' | 'sensitivity' | 'csv' | ''>('');
+const busy = ref<'live' | 'replay' | 'clear' | 'sensitivity' | 'csv' | 'wincsv' | ''>('');
 const clearArmed = ref(false);
 
 // v0.9.29 收盘自动冻结状态（只读内存态 + 定时任务配置）
@@ -142,21 +142,29 @@ async function doClear(): Promise<void> {
   }
 }
 
-// ---- v0.9.31 窗口长度敏感度 ----
+// ---- v0.9.31 窗口长度敏感度（v0.9.32 下放 Worker）----
 // 独立触发：要按 5 个窗口分别查真实日 K（等权基准 CTE 较重），
-// 刻意不塞进每次主记分卡刷新；按钮如实提示可能耗时，避免用户以为卡死。
+// 刻意不塞进每次主记分卡刷新；v0.9.32 起查库放进 Worker 线程，主界面不再被卡住。
+// Worker 不可用/超时/失败会退化主进程同步算，computeVia 字段如实标注，绝不静默改口径。
 const sensitivity = ref<WindowSensitivity | null>(null);
 const sensError = ref('');
+const sensActionMsg = ref('');
+const sensActionOk = ref(true);
 const CONSISTENCY_BADGE: Record<WindowConsistency, string> = {
   insufficient: 'border-gray-500/40 bg-gray-500/10 text-gray-300',
   drifting: 'border-amber-500/45 bg-amber-500/10 text-amber-300',
   consistent: 'border-sky-500/40 bg-sky-500/10 text-sky-300',
 };
 
+function showSensAction(text: string, ok: boolean): void {
+  sensActionMsg.value = text;
+  sensActionOk.value = ok;
+}
+
 async function doSensitivity(): Promise<void> {
   busy.value = 'sensitivity';
   sensError.value = '';
-  actionMsg.value = '';
+  sensActionMsg.value = '';
   try {
     sensitivity.value = await quantApi().invoke('journal:windowSensitivity', {
       source: sourceFilter.value,
@@ -167,6 +175,47 @@ async function doSensitivity(): Promise<void> {
     busy.value = '';
   }
 }
+
+// v0.9.32 导出全部窗口敏感度结果：弹系统保存框，路径由用户选；仅本地写盘、不联网。
+// 服务层复用 windowSensitivity（Worker 优先）重新算一遍并自带完整口径与免责。
+async function doExportWindowCsv(): Promise<void> {
+  busy.value = 'wincsv';
+  sensActionMsg.value = '';
+  try {
+    const r: JournalExportResult = await quantApi().invoke('journal:exportWindowCsv', {
+      source: sourceFilter.value,
+    });
+    if (r.canceled) {
+      showSensAction('已取消导出，没有写入任何文件。', true);
+    } else if (r.ok) {
+      showSensAction(
+        `已导出 ${r.rows} 个窗口结果（${(r.bytes / 1024).toFixed(1)} KB）到 ${r.path}。`
+          + '文件自带完整口径与免责，仅保存在本机、不联网。',
+        true,
+      );
+    } else {
+      showSensAction(r.error ?? '导出失败', false);
+    }
+  } catch (e) {
+    showSensAction(`导出失败：${String(e)}`, false);
+  } finally {
+    busy.value = '';
+  }
+}
+
+/** 计算通道诚实标注：worker=后台线程（不阻塞界面）/ main-fallback=主进程退化 */
+const computeViaLabel = computed(() => {
+  const s = sensitivity.value;
+  if (!s) return '';
+  const via = s.computeVia === 'worker' ? '后台线程计算（主界面不阻塞）' : '主进程退化计算（Worker 不可用）';
+  const ms = typeof s.elapsedMs === 'number' ? ` · ${(s.elapsedMs / 1000).toFixed(1)} 秒` : '';
+  return `${via}${ms}`;
+});
+const computeViaCls = computed(() =>
+  sensitivity.value?.computeVia === 'worker'
+    ? 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10'
+    : 'border-amber-500/35 text-amber-300/90 bg-amber-500/5',
+);
 
 // v0.9.31 本地 CSV 导出：弹系统保存框，路径完全由用户选；仅本地写盘、不联网
 async function doExportCsv(): Promise<void> {
@@ -737,13 +786,18 @@ const lastFreezeLabel = computed(() => {
       <section class="bg-panel2 border border-edge rounded-xl p-3">
         <div class="flex items-center gap-3 flex-wrap mb-2">
           <h2 class="text-sm font-semibold text-gray-200">
-            窗口长度敏感度 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.31</span>
+            窗口长度敏感度 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.32</span>
           </h2>
           <span
             v-if="sensitivity"
             class="text-[11px] px-2 py-0.5 rounded border"
             :class="CONSISTENCY_BADGE[sensitivity.consistency]"
           >{{ sensitivity.consistencyLabel }}</span>
+          <span
+            v-if="sensitivity && computeViaLabel"
+            class="text-[10px] px-2 py-0.5 rounded border"
+            :class="computeViaCls"
+          >{{ computeViaLabel }}</span>
           <span class="ml-auto text-[11px] text-gray-500">
             同一批信号 · {{ sensitivity ? sensitivity.horizons.length : 5 }} 个窗口
             <template v-if="sensitivity && sensitivity.sourceFilter !== 'all'"> · 当前筛选 {{ sensitivity.sourceFilter === 'live' ? '仅 live' : '仅 replay' }}</template>
@@ -752,8 +806,19 @@ const lastFreezeLabel = computed(() => {
             class="px-3 py-1 rounded-lg border border-panel2 text-xs text-gray-300 hover:bg-panel2 disabled:opacity-50"
             :disabled="busy !== ''"
             @click="doSensitivity"
-          >{{ busy === 'sensitivity' ? '计算中…' : sensitivity ? '重跑' : '跑一次' }}</button>
+          >{{ busy === 'sensitivity' ? '后台计算中…' : sensitivity ? '重跑' : '跑一次' }}</button>
+          <button
+            class="px-3 py-1 rounded-lg border border-panel2 text-xs text-gray-300 hover:bg-panel2 disabled:opacity-50"
+            :disabled="busy !== ''"
+            @click="doExportWindowCsv"
+          >{{ busy === 'wincsv' ? '正在导出…' : '导出全部窗口 CSV' }}</button>
         </div>
+
+        <div
+          v-if="sensActionMsg"
+          class="text-[11px] px-3 py-2 rounded-lg border mb-3"
+          :class="sensActionOk ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-300' : 'border-amber-500/35 bg-amber-500/5 text-amber-300'"
+        >{{ sensActionMsg }}</div>
 
         <div class="rounded-lg border border-amber-500/35 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300/90 leading-relaxed mb-3">
           <b>这不是「找最优持有期」的工具。</b>下表是<b class="text-amber-200">同一批冻结信号</b>在 5 / 10 / 20 / 30 / 60 个交易日窗口下各自的事后结果，按窗口升序排列、刻意不按表现重排、不挑好看的窗口。
@@ -762,6 +827,9 @@ const lastFreezeLabel = computed(() => {
         </div>
 
         <p v-if="sensError" class="text-xs text-red-300 mb-2">窗口敏感度计算失败：{{ sensError }}</p>
+        <p v-if="busy === 'sensitivity'" class="text-[11px] text-sky-300/90 mb-2">
+          正在后台线程按 5 个窗口分别查真实日 K（等权基准较重，可能十几秒）——主界面保持可操作，不会被卡住。
+        </p>
 
         <template v-if="sensitivity">
           <p class="text-[11px] text-sky-300/90 px-1 mb-3 leading-relaxed">· 观察：{{ sensitivity.observation }}</p>
@@ -808,8 +876,9 @@ const lastFreezeLabel = computed(() => {
           <p class="text-[11px] text-amber-300/85 mt-1 leading-relaxed">{{ sensitivity.disclaimer }}</p>
         </template>
         <p v-else class="text-xs text-gray-500 py-5 text-center leading-relaxed">
-          还没跑过窗口敏感度。点上面「跑一次」按 5 个窗口分别查真实日 K（等权基准较重，可能需要十几秒到几十秒）；
-          它不会改动任何冻结记录，只是同一批信号的事后横切对比。
+          还没跑过窗口敏感度。点上面「跑一次」按 5 个窗口分别查真实日 K；v0.9.32 起查库放进后台线程（Worker），
+          主界面不会被卡住。它不会改动任何冻结记录，只是同一批信号的事后横切对比；
+          「导出全部窗口 CSV」会把整页结果连同口径与免责一起存到本地（不联网）。
         </p>
       </section>
 

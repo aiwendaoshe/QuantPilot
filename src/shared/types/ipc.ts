@@ -523,6 +523,8 @@ export interface IpcRequestMap {
   };
   /** v0.9.31 导出记分卡 + 逐条明细为本地 CSV（弹保存框选路径，仅本地写盘、不联网） */
   'journal:exportCsv': { horizon?: number; source?: JournalSourceFilter };
+  /** v0.9.32 导出全部窗口长度敏感度结果为本地 CSV（自带口径与免责，仅本地写盘、非投资建议） */
+  'journal:exportWindowCsv': { source?: JournalSourceFilter; horizons?: number[] };
   /** M5 参数敏感度扫描：某数值参数网格取值各跑一次回测（不写回用户配置） */
   'backtest:sensitivity': {
     strategyId: string;
@@ -796,6 +798,7 @@ export interface IpcResponseMap {
   'journal:autoFreezeStatus': AutoFreezeStatus;
   'journal:windowSensitivity': WindowSensitivity;
   'journal:exportCsv': JournalExportResult;
+  'journal:exportWindowCsv': JournalExportResult;
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;

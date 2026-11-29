@@ -41,6 +41,8 @@ export const IPC = {
   /** v0.9.31 窗口长度敏感度 / 本地 CSV 导出（非预测、非投资建议） */
   JOURNAL_WINDOW_SENSITIVITY: 'journal:windowSensitivity',
   JOURNAL_EXPORT_CSV: 'journal:exportCsv',
+  /** v0.9.32 导出全部窗口长度敏感度结果为本地 CSV（自带口径与免责、仅本地写盘、不联网） */
+  JOURNAL_EXPORT_WINDOW_CSV: 'journal:exportWindowCsv',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',
