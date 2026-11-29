@@ -25,6 +25,9 @@ import type {
   RollingTrend,
   SourceComparisonRow,
   SourceComparison,
+  WindowSensitivityRow,
+  WindowSensitivity,
+  WindowConsistency,
 } from '../src/shared/types/signalJournal';
 
 /** 服务层查库后填好的「一条信号的事后事实」；纯函数不再读盘 */
@@ -528,6 +531,109 @@ export function buildSourceComparison(
     + '生成带真实数字的稀释警告。收益口径与记分卡完全一致，不含交易成本。';
 
   return { sourceFilter, rows: resultRows, liveShare, replayShare, dilutionNote, caveat, method };
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.31 · 窗口长度敏感度（纯函数，零 IO）
+//
+// 只吃服务层为「每个 horizon」分别查库后产出的轻量行 WindowSensitivityRow[]。
+// 刻意不做的事：
+//   - 绝不产出「最优窗口 / 推荐持有期 / 排名字段」——窗口不是可调优的旋钮；
+//   - 固定按 horizon 升序输出，绝不按超额或胜率重排；
+//   - 保守一票否决：任一窗口样本不足 minSample，整体即 insufficient；
+//   - 5 个窗口用的是**同一批**冻结信号，不是 5 次独立验证，结论一致也不等于「被验证有效」；
+//   - 全部是已发生样本的事后统计，不预测未来、不构成投资建议。
+// ---------------------------------------------------------------------------
+
+const CONSISTENCY_LABEL: Record<WindowConsistency, string> = {
+  insufficient: '证据不足 · 有窗口样本不够',
+  drifting: '结论随窗口漂移 · 不稳定',
+  consistent: '各窗口结论一致 · 仍不等于未来',
+};
+
+export function buildWindowSensitivity(
+  inputRows: WindowSensitivityRow[],
+  minSample: number,
+  sourceFilter: JournalSourceFilter,
+  horizons: number[],
+  generatedAt?: string,
+): WindowSensitivity {
+  // 固定按 horizon 升序（服务层已升序，这里再兜底；绝不按表现重排）
+  const rows = [...inputRows].sort((a, b) => a.horizon - b.horizon);
+  const hs = [...horizons].sort((a, b) => a - b);
+
+  const insufficientRows = rows.filter((r) => !r.sufficient);
+  const verdictSpread: string[] = [...new Set(rows.map((r) => r.verdict))];
+
+  let consistency: WindowConsistency;
+  if (rows.length === 0 || insufficientRows.length > 0) {
+    // 保守一票否决：只要有窗口样本不足，就不下「一致 / 漂移」的方向性结论
+    consistency = 'insufficient';
+  } else if (verdictSpread.length > 1) {
+    consistency = 'drifting';
+  } else {
+    consistency = 'consistent';
+  }
+
+  const positives = rows.filter((r) => (r.avgExcess ?? 0) > 0).length;
+  const negatives = rows.filter((r) => (r.avgExcess ?? 0) < 0).length;
+  const described = rows
+    .map((r) => `${r.horizon}日 ${fmtPct(r.avgExcess)}（${r.verdictLabel}）`)
+    .join('、');
+
+  let observation: string;
+  if (rows.length === 0) {
+    observation = '没有可用的窗口结果，无法比较；请先冻结信号并等窗口到期。';
+  } else {
+    const lead = `同一批冻结信号在 ${rows.length} 个窗口下的事后结果：${described}。`;
+    const tail =
+      consistency === 'insufficient'
+        ? `其中 ${insufficientRows.length} 个窗口到期样本不足 ${minSample} 条，按保守一票否决，整体不下任何一致性结论。`
+          + '窗口越长未到期的样本通常越多，短长窗口的样本数本就不同，不能简单比高低。'
+        : consistency === 'drifting'
+          ? `平均超额为正的 ${positives} 个、为负的 ${negatives} 个，结论档位出现 ${verdictSpread.length} 种 —— `
+            + '换个持有期就从「跑赢」变「跑输」，说明这个结论并不稳，尤其不能只挑好看的那个窗口来说事。'
+          : `各窗口结论档位一致（${verdictSpread[0]}，平均超额为正 ${positives} 个 / 为负 ${negatives} 个），`
+            + '但这只是「同一批样本在不同持有期」的事后统计一致，并非独立验证，'
+            + '绝不等于策略被验证有效，更不能外推到未来。';
+    observation = lead + tail;
+  }
+
+  const caveat =
+    '这一栏是「同一批信号」在 5 / 10 / 20 / 30 / 60 个交易日窗口下各自的事后结果，'
+    + '按窗口长度升序排列，刻意不按超额排序、不挑最优窗口、不推荐持有期。'
+    + '窗口不是可以调出好结果的参数旋钮：只挑一个跑赢的窗口宣称策略有效，就是选择性呈现（p-hacking）。'
+    + '各窗口用的是同一批冻结记录而非独立样本，长窗口未到期（pending）通常更多，'
+    + '因此不同窗口的样本数与结论本就可能不同，横向看「是否稳定」即可，绝不能据此挑窗口下单。';
+
+  const method =
+    '服务层对同一批 JournalEntry，按每个 horizon 分别用全市场交易日历对齐统一终点日、查真实日 K，'
+    + '各自调用同一个 buildSignalJournalReview 纯函数（保证收益 / 基准 / verdict 口径一字不差），'
+    + '只取该窗口的到期样本数、平均超额、胜率、t 统计与保守结论档位组成一行。'
+    + '本纯函数按 horizon 升序固定输出，sufficient = 到期样本 ≥ minSample；'
+    + '一致性判定保守三态：任一窗口样本不足 → insufficient（一票否决）；'
+    + '否则结论档位出现多种 → drifting；全部相同 → consistent（仍不等于未来能复制）。'
+    + '收益口径与记分卡完全一致：库内前复权收盘、相对全市场等权、不含交易成本。';
+
+  const disclaimer =
+    '本栏只是对「软件过去说过的话」在不同持有期下的事后统计，用于自我证伪，'
+    + '不构成任何投资建议，也不预测未来走势。历史结论一致或有正超额，都不等于未来能复制，更不是买入依据。'
+    + 'A 股有风险，任何决策请自行判断并自负盈亏。（QuantPilot 所有分析均非投资建议。）';
+
+  return {
+    generatedAt: generatedAt ?? new Date().toISOString(),
+    sourceFilter,
+    horizons: hs,
+    rows,
+    minSample,
+    consistency,
+    consistencyLabel: CONSISTENCY_LABEL[consistency],
+    verdictSpread,
+    observation,
+    caveat,
+    method,
+    disclaimer,
+  };
 }
 
 /**

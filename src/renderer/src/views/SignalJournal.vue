@@ -15,6 +15,9 @@ import type {
   AttributionDimension,
   AttributionResult,
   RollingPoint,
+  WindowSensitivity,
+  WindowConsistency,
+  JournalExportResult,
 } from '@shared/types/signalJournal';
 
 const result = ref<SignalJournalReview | null>(null);
@@ -22,7 +25,7 @@ const loading = ref(false);
 const errorMsg = ref('');
 const actionMsg = ref('');
 const actionOk = ref(true);
-const busy = ref<'live' | 'replay' | 'clear' | ''>('');
+const busy = ref<'live' | 'replay' | 'clear' | 'sensitivity' | 'csv' | ''>('');
 const clearArmed = ref(false);
 
 // v0.9.29 收盘自动冻结状态（只读内存态 + 定时任务配置）
@@ -134,6 +137,59 @@ async function doClear(): Promise<void> {
     if (r.ok) await refresh();
   } catch (e) {
     showAction(`清空失败：${String(e)}`, false);
+  } finally {
+    busy.value = '';
+  }
+}
+
+// ---- v0.9.31 窗口长度敏感度 ----
+// 独立触发：要按 5 个窗口分别查真实日 K（等权基准 CTE 较重），
+// 刻意不塞进每次主记分卡刷新；按钮如实提示可能耗时，避免用户以为卡死。
+const sensitivity = ref<WindowSensitivity | null>(null);
+const sensError = ref('');
+const CONSISTENCY_BADGE: Record<WindowConsistency, string> = {
+  insufficient: 'border-gray-500/40 bg-gray-500/10 text-gray-300',
+  drifting: 'border-amber-500/45 bg-amber-500/10 text-amber-300',
+  consistent: 'border-sky-500/40 bg-sky-500/10 text-sky-300',
+};
+
+async function doSensitivity(): Promise<void> {
+  busy.value = 'sensitivity';
+  sensError.value = '';
+  actionMsg.value = '';
+  try {
+    sensitivity.value = await quantApi().invoke('journal:windowSensitivity', {
+      source: sourceFilter.value,
+    });
+  } catch (e) {
+    sensError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    busy.value = '';
+  }
+}
+
+// v0.9.31 本地 CSV 导出：弹系统保存框，路径完全由用户选；仅本地写盘、不联网
+async function doExportCsv(): Promise<void> {
+  busy.value = 'csv';
+  actionMsg.value = '';
+  try {
+    const r: JournalExportResult = await quantApi().invoke('journal:exportCsv', {
+      horizon: horizon.value,
+      source: sourceFilter.value,
+    });
+    if (r.canceled) {
+      showAction('已取消导出，没有写入任何文件。', true);
+    } else if (r.ok) {
+      showAction(
+        `已导出 ${r.rows} 条逐条明细（${(r.bytes / 1024).toFixed(1)} KB）到 ${r.path}。`
+          + '文件自带完整口径与免责，仅保存在本机、不联网。',
+        true,
+      );
+    } else {
+      showAction(r.error ?? '导出失败', false);
+    }
+  } catch (e) {
+    showAction(`导出失败：${String(e)}`, false);
   } finally {
     busy.value = '';
   }
@@ -481,6 +537,16 @@ const lastFreezeLabel = computed(() => {
         </label>
         <span class="ml-auto"></span>
         <button
+          class="px-3 py-1.5 rounded-lg border border-panel2 text-xs text-gray-300 hover:bg-panel2 disabled:opacity-50"
+          :disabled="busy !== ''"
+          @click="doSensitivity"
+        >{{ busy === 'sensitivity' ? '正在按 5 个窗口查库…' : '跑窗口长度敏感度' }}</button>
+        <button
+          class="px-3 py-1.5 rounded-lg border border-panel2 text-xs text-gray-300 hover:bg-panel2 disabled:opacity-50"
+          :disabled="busy !== ''"
+          @click="doExportCsv"
+        >{{ busy === 'csv' ? '正在导出…' : '导出 CSV（本地）' }}</button>
+        <button
           class="px-3 py-1.5 rounded-lg border text-xs disabled:opacity-50"
           :class="clearArmed ? 'border-red-500/50 bg-red-500/10 text-red-300' : 'border-panel2 text-gray-400 hover:bg-panel2'"
           :disabled="busy !== ''"
@@ -665,6 +731,86 @@ const lastFreezeLabel = computed(() => {
         </div>
         <p class="text-[11px] text-amber-300/85 mt-2 leading-relaxed">· {{ result.sourceComparison.caveat }}</p>
         <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ result.sourceComparison.method }}</p>
+      </section>
+
+      <!-- v0.9.31 窗口长度敏感度：同一批信号 × 多个持有期，防「挑好看的窗口」 -->
+      <section class="bg-panel2 border border-edge rounded-xl p-3">
+        <div class="flex items-center gap-3 flex-wrap mb-2">
+          <h2 class="text-sm font-semibold text-gray-200">
+            窗口长度敏感度 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">v0.9.31</span>
+          </h2>
+          <span
+            v-if="sensitivity"
+            class="text-[11px] px-2 py-0.5 rounded border"
+            :class="CONSISTENCY_BADGE[sensitivity.consistency]"
+          >{{ sensitivity.consistencyLabel }}</span>
+          <span class="ml-auto text-[11px] text-gray-500">
+            同一批信号 · {{ sensitivity ? sensitivity.horizons.length : 5 }} 个窗口
+            <template v-if="sensitivity && sensitivity.sourceFilter !== 'all'"> · 当前筛选 {{ sensitivity.sourceFilter === 'live' ? '仅 live' : '仅 replay' }}</template>
+          </span>
+          <button
+            class="px-3 py-1 rounded-lg border border-panel2 text-xs text-gray-300 hover:bg-panel2 disabled:opacity-50"
+            :disabled="busy !== ''"
+            @click="doSensitivity"
+          >{{ busy === 'sensitivity' ? '计算中…' : sensitivity ? '重跑' : '跑一次' }}</button>
+        </div>
+
+        <div class="rounded-lg border border-amber-500/35 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300/90 leading-relaxed mb-3">
+          <b>这不是「找最优持有期」的工具。</b>下表是<b class="text-amber-200">同一批冻结信号</b>在 5 / 10 / 20 / 30 / 60 个交易日窗口下各自的事后结果，按窗口升序排列、刻意不按表现重排、不挑好看的窗口。
+          只挑一个跑赢的窗口宣称策略有效，就是选择性呈现（p-hacking）；各窗口用的是同一批样本、不是独立验证，窗口越长未到期样本通常越多，不同窗口不能简单比高低。
+          <template v-if="sensitivity">{{ sensitivity.caveat }}</template>
+        </div>
+
+        <p v-if="sensError" class="text-xs text-red-300 mb-2">窗口敏感度计算失败：{{ sensError }}</p>
+
+        <template v-if="sensitivity">
+          <p class="text-[11px] text-sky-300/90 px-1 mb-3 leading-relaxed">· 观察：{{ sensitivity.observation }}</p>
+
+          <div class="overflow-auto">
+            <table class="w-full text-xs whitespace-nowrap">
+              <thead class="text-gray-400">
+                <tr class="border-b border-edge">
+                  <th class="py-1.5 text-left">复盘窗口</th>
+                  <th class="text-center">到期样本</th>
+                  <th class="text-center">未到期 / 缺失</th>
+                  <th class="text-center">平均超额</th>
+                  <th class="text-center">跑赢比例</th>
+                  <th class="text-center">t 统计</th>
+                  <th class="text-left">结论</th>
+                  <th class="text-left">样本达标</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="w in sensitivity.rows" :key="w.horizon" class="border-b border-edge/50" :class="w.sufficient ? '' : 'opacity-60'">
+                  <td class="py-1.5 text-gray-200">{{ w.horizon }} 个交易日</td>
+                  <td class="text-center text-gray-300">{{ w.reviewed }}</td>
+                  <td class="text-center text-gray-500">{{ w.pending }} / {{ w.invalid }}</td>
+                  <td class="text-center font-medium" :class="excessClass(w.avgExcess)">{{ pct(w.avgExcess) }}</td>
+                  <td class="text-center" :class="w.winRate !== null && w.winRate > 0.5 ? 'text-red-400' : 'text-gray-400'">{{ pct(w.winRate, 1) }}</td>
+                  <td class="text-center text-gray-400">{{ num(w.tStat) }}</td>
+                  <td class="text-left">
+                    <span class="text-[10px] px-1.5 py-0.5 rounded border" :class="groupVerdictBadge(w.verdict)">{{ w.verdictLabel }}</span>
+                  </td>
+                  <td class="text-left">
+                    <span
+                      class="text-[10px] px-1.5 py-0.5 rounded border"
+                      :class="w.sufficient ? 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10' : 'border-amber-500/35 text-amber-300/90 bg-amber-500/5'"
+                    >{{ w.sufficient ? '达标' : '样本不足' }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="text-[11px] text-gray-500 mt-2 leading-relaxed">
+            · 出现过的结论档位：{{ sensitivity.verdictSpread.length ? sensitivity.verdictSpread.join(' / ') : '—' }}（保守一票否决：任一窗口样本不足即整体「证据不足」）。
+          </p>
+          <p class="text-[11px] text-gray-600 mt-2 leading-relaxed border-t border-edge pt-2">{{ sensitivity.method }}</p>
+          <p class="text-[11px] text-amber-300/85 mt-1 leading-relaxed">{{ sensitivity.disclaimer }}</p>
+        </template>
+        <p v-else class="text-xs text-gray-500 py-5 text-center leading-relaxed">
+          还没跑过窗口敏感度。点上面「跑一次」按 5 个窗口分别查真实日 K（等权基准较重，可能需要十几秒到几十秒）；
+          它不会改动任何冻结记录，只是同一批信号的事后横切对比。
+        </p>
       </section>
 
       <!-- v0.9.29 分组归因：事后切片，非排行榜、非推荐 -->

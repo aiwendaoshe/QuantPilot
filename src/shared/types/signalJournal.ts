@@ -375,3 +375,73 @@ export interface SourceComparison {
   caveat: string;
   method: string;
 }
+
+// ---------------------------------------------------------------------------
+// v0.9.31 · 窗口长度敏感度（同一批信号 × 多个持有期，防「挑好看的窗口」）
+//
+// ⚠️ 刻意不做的事（延续「非预测 / 非投资建议 / 小白守护」）：
+//   - 绝不产出「最优窗口 / 推荐持有期 / 排名字段」——一给就变成参数调优旋钮，
+//     挑一个好看的窗口宣称策略有效，本质就是选择性呈现（p-hacking）；
+//   - 固定按 horizon 升序输出，绝不按超额或胜率重排；
+//   - 保守一票否决：任一窗口到期样本不足 minSample，整体即「证据不足」；
+//   - 结论随窗口漂移时如实点破，绝不含糊成「大体有效」；
+//   - 全部是已发生样本的事后统计，不预测未来、不构成投资建议。
+// ---------------------------------------------------------------------------
+
+/** 某一个复盘窗口下，同一批信号的事后结果（轻量行，供横向对比） */
+export interface WindowSensitivityRow {
+  /** 复盘窗口（交易日） */
+  horizon: number;
+  /** 该窗口到期且数据齐全、真正参与统计的条数 */
+  reviewed: number;
+  pending: number;
+  invalid: number;
+  avgExcess: number | null;
+  winRate: number | null;
+  tStat: number | null;
+  /** 复用记分卡的保守结论档位 */
+  verdict: TrackVerdict;
+  verdictLabel: string;
+  /** reviewed >= minSample 才为 true */
+  sufficient: boolean;
+}
+
+/** 窗口一致性判定：保守三态，刻意不设「已验证有效」这类绿灯 */
+export type WindowConsistency = 'insufficient' | 'drifting' | 'consistent';
+
+export interface WindowSensitivity {
+  generatedAt: string;
+  sourceFilter: JournalSourceFilter;
+  /** 实际跑过的窗口（升序，固定序） */
+  horizons: number[];
+  /** 按 horizon 升序固定输出，绝不按表现重排 */
+  rows: WindowSensitivityRow[];
+  minSample: number;
+  consistency: WindowConsistency;
+  consistencyLabel: string;
+  /** 出现过的结论档位（如实展示漂移，不合并成一句好听的话） */
+  verdictSpread: string[];
+  /** 带真实数字的一致性观察 */
+  observation: string;
+  /** 醒目提醒（UI 原样展示） */
+  caveat: string;
+  method: string;
+  disclaimer: string;
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.31 · 本地 CSV 导出结果（仅本地写盘、不联网、非投资建议）
+// ---------------------------------------------------------------------------
+
+export interface JournalExportResult {
+  ok: boolean;
+  /** 用户在保存框点了取消 */
+  canceled: boolean;
+  /** 实际写盘路径；失败/取消为 null */
+  path: string | null;
+  /** 写入字节数（含 UTF-8 BOM） */
+  bytes: number;
+  /** 导出的逐条明细行数 */
+  rows: number;
+  error: string | null;
+}

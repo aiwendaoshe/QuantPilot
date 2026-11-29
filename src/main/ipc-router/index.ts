@@ -149,6 +149,24 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // v0.9.29 收盘自动冻结状态（只读内存态 + 定时任务配置，非预测）
   [IPC.JOURNAL_AUTO_FREEZE_STATUS]: () =>
     signalJournalService.autoFreezeStatus(schedulerService.getConfig()),
+  // v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐）
+  [IPC.JOURNAL_WINDOW_SENSITIVITY]: (_e, req) => signalJournalService.windowSensitivity(req),
+  // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
+  [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const suggested = `QuantPilot-信号复盘-${new Date().toISOString().slice(0, 10)}.csv`;
+    const res = win
+      ? await dialog.showSaveDialog(win, {
+          title: '导出信号复盘（CSV）',
+          defaultPath: path.join(app.getPath('documents'), suggested),
+          filters: [{ name: 'CSV 文件', extensions: ['csv'] }],
+        })
+      : await dialog.showSaveDialog({ title: '导出信号复盘（CSV）', defaultPath: suggested });
+    if (res.canceled || !res.filePath) {
+      return { ok: false, canceled: true, path: null, bytes: 0, rows: 0, error: null };
+    }
+    return signalJournalService.exportCsv(res.filePath, req);
+  },
 };
 
 export function registerIpcHandlers(): void {

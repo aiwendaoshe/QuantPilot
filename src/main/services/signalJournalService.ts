@@ -13,10 +13,16 @@
  *      个股与等权基准都用同一个终点，绝不拿不同长度的窗口互相比。
  */
 import log from 'electron-log';
+import { writeFileSync } from 'node:fs';
 import { computeService } from './computeService';
 import { dataService } from './dataService';
 import { strategyService } from './strategyService';
-import { buildSignalJournalReview, type JournalFact } from '../../../strategy/journalReview';
+import {
+  buildSignalJournalReview,
+  buildWindowSensitivity,
+  type JournalFact,
+} from '../../../strategy/journalReview';
+import { buildJournalCsv } from '../../../strategy/journalCsv';
 import { SCREEN_BARS } from '../../../strategy/dbPool';
 import type { Signal } from '../../shared/types/signal';
 import type { SchedulerConfig } from '../../shared/types/scheduler';
@@ -29,6 +35,9 @@ import type {
   SnapshotResult,
   JournalClearResult,
   AutoFreezeStatus,
+  WindowSensitivity,
+  WindowSensitivityRow,
+  JournalExportResult,
 } from '../../shared/types/signalJournal';
 
 const DEFAULT_TOP_N = 30;
@@ -242,24 +251,33 @@ async function snapshotReplay(req: {
   };
 }
 
-/** 事后复盘：读日志 → 查真实 K 线 → 纯函数汇总。全程只用已发生的数据 */
-function review(req: { horizon?: number; source?: JournalSourceFilter }): SignalJournalReview {
-  const horizon = clampInt(req.horizon, DEFAULT_HORIZON, 1, 60);
-  const sourceFilter: JournalSourceFilter = req.source ?? 'all';
-  const days = dataService.tradingDays();
-  const dayIdx = new Map(days.map((d, i) => [d, i]));
-  const latestDate = days.length ? days[days.length - 1]! : null;
+/**
+ * 查库缓存：v0.9.31 起可跨多个 horizon 共享。
+ * 窗口敏感度要对同一批日志按 5 个窗口各查一遍，若每次都新建缓存，
+ * 同一根起点 K 线 / 同一个等权基准会被重复查 5 次（CTE 很重，会卡住 UI）。
+ * base / end / bench 的 key 已含 (code, asOf, endDate)，跨窗口复用绝对安全；
+ * 唯独 endByAsOf 依赖 horizon，故留在外层每个窗口独立计算。
+ */
+interface FactCaches {
+  bench: Map<string, number | null>;
+  base: Map<string, number | null>;
+  end: Map<string, number | null>;
+}
 
-  const all: JournalEntry[] = dataService.journals();
-  const entries = sourceFilter === 'all' ? all : all.filter((e) => e.source === sourceFilter);
+function newFactCaches(): FactCaches {
+  return { bench: new Map(), base: new Map(), end: new Map() };
+}
 
-  // 四类查库结果都按 key 缓存：同一 asOf / 同一 code 只查一次，避免几百条记录打几百次 SQL
+/** 事后复盘的事实查库：全部按 key 缓存，避免几百条记录打几百次 SQL */
+function computeFacts(
+  entries: JournalEntry[],
+  horizon: number,
+  days: string[],
+  dayIdx: Map<string, number>,
+  caches: FactCaches = newFactCaches(),
+): JournalFact[] {
   const endByAsOf = new Map<string, string | null>();
-  const benchCache = new Map<string, number | null>();
-  const baseCache = new Map<string, number | null>();
-  const endCache = new Map<string, number | null>();
-
-  const facts: JournalFact[] = entries.map((e) => {
+  return entries.map((e) => {
     if (!endByAsOf.has(e.asOf)) {
       const idx = dayIdx.get(e.asOf);
       const end = idx !== undefined && idx + horizon < days.length ? days[idx + horizon]! : null;
@@ -272,28 +290,40 @@ function review(req: { horizon?: number; source?: JournalSourceFilter }): Signal
     }
 
     const benchKey = `${e.asOf}|${endDate}`;
-    if (!benchCache.has(benchKey)) {
-      benchCache.set(benchKey, dataService.journalBenchmark(e.asOf, endDate));
+    if (!caches.bench.has(benchKey)) {
+      caches.bench.set(benchKey, dataService.journalBenchmark(e.asOf, endDate));
     }
     const baseKey = `${e.code}|${e.asOf}`;
-    if (!baseCache.has(baseKey)) {
-      baseCache.set(baseKey, dataService.journalBasePrice(e.code, e.asOf));
+    if (!caches.base.has(baseKey)) {
+      caches.base.set(baseKey, dataService.journalBasePrice(e.code, e.asOf));
     }
     const endKey = `${e.code}|${e.asOf}|${endDate}`;
-    if (!endCache.has(endKey)) {
-      endCache.set(endKey, dataService.journalEndPrice(e.code, e.asOf, endDate));
+    if (!caches.end.has(endKey)) {
+      caches.end.set(endKey, dataService.journalEndPrice(e.code, e.asOf, endDate));
     }
 
     return {
       entry: e,
       endDate,
-      basePrice: baseCache.get(baseKey)!,
-      endPrice: endCache.get(endKey)!,
-      benchmarkReturn: benchCache.get(benchKey)!,
+      basePrice: caches.base.get(baseKey)!,
+      endPrice: caches.end.get(endKey)!,
+      benchmarkReturn: caches.bench.get(benchKey)!,
       dataNote: '按全市场交易日历对齐的统一窗口，无未来数据',
     };
   });
+}
 
+/** 事后复盘：读日志 → 查真实 K 线 → 纯函数汇总。全程只用已发生的数据 */
+function review(req: { horizon?: number; source?: JournalSourceFilter }): SignalJournalReview {
+  const horizon = clampInt(req.horizon, DEFAULT_HORIZON, 1, 60);
+  const sourceFilter: JournalSourceFilter = req.source ?? 'all';
+  const days = dataService.tradingDays();
+  const dayIdx = new Map(days.map((d, i) => [d, i]));
+  const latestDate = days.length ? days[days.length - 1]! : null;
+
+  const all: JournalEntry[] = dataService.journals();
+  const entries = sourceFilter === 'all' ? all : all.filter((e) => e.source === sourceFilter);
+  const facts = computeFacts(entries, horizon, days, dayIdx);
   return buildSignalJournalReview({ facts, horizon, latestDate, sourceFilter });
 }
 
@@ -380,6 +410,106 @@ function autoFreezeStatus(cfg: SchedulerConfig): AutoFreezeStatus {
   };
 }
 
+// ---------------------------------------------------------------------------
+// v0.9.31 · 窗口长度敏感度（同一批信号 × 多个持有期）
+//
+// 刻意复用同一个 buildSignalJournalReview：收益 / 等权基准 / verdict / minSample
+// 与主记分卡一字不差，绝不为了「跑得快」另写一套简化算法（口径漂移比慢更危险）。
+// 跨窗口共享 FactCaches，把重复的 K 线与基准查询压到最少。
+// ---------------------------------------------------------------------------
+const DEFAULT_SENSITIVITY_HORIZONS = [5, 10, 20, 30, 60];
+
+function normalizeHorizons(raw: number[] | undefined): number[] {
+  const list = (raw ?? DEFAULT_SENSITIVITY_HORIZONS)
+    .map((h) => clampInt(h, DEFAULT_HORIZON, 1, 60))
+    .filter((h, i, arr) => arr.indexOf(h) === i)
+    .sort((a, b) => a - b)
+    .slice(0, 8);
+  return list.length ? list : [...DEFAULT_SENSITIVITY_HORIZONS];
+}
+
+function windowSensitivity(req: {
+  source?: JournalSourceFilter;
+  horizons?: number[];
+}): WindowSensitivity {
+  const sourceFilter: JournalSourceFilter = req.source ?? 'all';
+  const horizons = normalizeHorizons(req.horizons);
+  const days = dataService.tradingDays();
+  const dayIdx = new Map(days.map((d, i) => [d, i]));
+  const latestDate = days.length ? days[days.length - 1]! : null;
+
+  const all: JournalEntry[] = dataService.journals();
+  const entries = sourceFilter === 'all' ? all : all.filter((e) => e.source === sourceFilter);
+  // 同一批日志、同一份共享查库缓存，逐个窗口独立算终点日
+  const caches = newFactCaches();
+
+  // minSample 直接取纯函数返回，避免服务层另写常量造成口径漂移
+  let minSample = 30;
+  const rows: WindowSensitivityRow[] = horizons.map((h) => {
+    const facts = computeFacts(entries, h, days, dayIdx, caches);
+    const r = buildSignalJournalReview({ facts, horizon: h, latestDate, sourceFilter });
+    minSample = r.summary.minSample;
+    return {
+      horizon: h,
+      reviewed: r.summary.reviewed,
+      pending: r.summary.pending,
+      invalid: r.summary.invalid,
+      avgExcess: r.summary.avgExcess,
+      winRate: r.summary.winRate,
+      tStat: r.summary.tStat,
+      verdict: r.verdict,
+      verdictLabel: r.verdictLabel,
+      sufficient: r.summary.reviewed >= r.summary.minSample,
+    };
+  });
+  log.info(
+    `[signalJournal] 窗口敏感度完成 · ${horizons.join('/')} 日 · ${entries.length} 条日志`,
+  );
+  return buildWindowSensitivity(rows, minSample, sourceFilter, horizons);
+}
+
+// ---------------------------------------------------------------------------
+// v0.9.31 · 本地 CSV 导出（仅本地写盘、不联网、非投资建议）
+//
+// CSV 文本由 strategy/journalCsv.ts 纯函数生成（零 IO 可单测），
+// 本层只负责：复用 review() 拿一页记分卡 → 生成文本 → 加 UTF-8 BOM 写盘。
+// 保存框由 ipc-router 弹出，路径完全由用户选定，本层不猜路径、不联网、不上传。
+// ---------------------------------------------------------------------------
+function exportCsv(
+  filePath: string,
+  req: { horizon?: number; source?: JournalSourceFilter },
+): JournalExportResult {
+  try {
+    const r = review(req);
+    const text = buildJournalCsv(r);
+    // UTF-8 BOM：Excel / WPS 打开中文不乱码
+    const buf = Buffer.from(`\uFEFF${text}`, 'utf8');
+    writeFileSync(filePath, buf);
+    log.info(
+      `[signalJournal] CSV 已导出：${filePath}（${r.rows.length} 条明细 / ${buf.length} 字节）`,
+    );
+    return {
+      ok: true,
+      canceled: false,
+      path: filePath,
+      bytes: buf.length,
+      rows: r.rows.length,
+      error: null,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log.warn('[signalJournal] CSV 导出失败:', msg);
+    return {
+      ok: false,
+      canceled: false,
+      path: null,
+      bytes: 0,
+      rows: 0,
+      error: `导出失败：${msg}`,
+    };
+  }
+}
+
 export const signalJournalService = {
   snapshotLive,
   snapshotReplay,
@@ -387,4 +517,6 @@ export const signalJournalService = {
   clear,
   autoFreezeTick,
   autoFreezeStatus,
+  windowSensitivity,
+  exportCsv,
 };

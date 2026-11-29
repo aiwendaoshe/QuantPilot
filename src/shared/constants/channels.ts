@@ -38,6 +38,9 @@ export const IPC = {
   JOURNAL_CLEAR: 'journal:clear',
   /** v0.9.29 收盘自动冻结状态（只读内存态） */
   JOURNAL_AUTO_FREEZE_STATUS: 'journal:autoFreezeStatus',
+  /** v0.9.31 窗口长度敏感度 / 本地 CSV 导出（非预测、非投资建议） */
+  JOURNAL_WINDOW_SENSITIVITY: 'journal:windowSensitivity',
+  JOURNAL_EXPORT_CSV: 'journal:exportCsv',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

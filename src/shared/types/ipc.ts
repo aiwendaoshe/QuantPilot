@@ -13,6 +13,8 @@ import type {
   JournalClearResult,
   JournalSourceFilter,
   AutoFreezeStatus,
+  WindowSensitivity,
+  JournalExportResult,
 } from './signalJournal';
 
 /** 策略组合预设概览（只读，持久化由 strategy:applyPreset 触发） */
@@ -513,6 +515,14 @@ export interface IpcRequestMap {
   'journal:clear': { confirm: boolean };
   /** v0.9.29 收盘自动冻结状态（只读内存态，非预测） */
   'journal:autoFreezeStatus': void;
+  /** v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐） */
+  'journal:windowSensitivity': {
+    source?: JournalSourceFilter;
+    /** 自定义窗口（交易日）；留空 = [5,10,20,30,60]，最多 8 个、范围 1~60 */
+    horizons?: number[];
+  };
+  /** v0.9.31 导出记分卡 + 逐条明细为本地 CSV（弹保存框选路径，仅本地写盘、不联网） */
+  'journal:exportCsv': { horizon?: number; source?: JournalSourceFilter };
   /** M5 参数敏感度扫描：某数值参数网格取值各跑一次回测（不写回用户配置） */
   'backtest:sensitivity': {
     strategyId: string;
@@ -784,6 +794,8 @@ export interface IpcResponseMap {
   'journal:review': SignalJournalReview;
   'journal:clear': JournalClearResult;
   'journal:autoFreezeStatus': AutoFreezeStatus;
+  'journal:windowSensitivity': WindowSensitivity;
+  'journal:exportCsv': JournalExportResult;
   'stock:detail': StockDetail | null;
   'stock:chip': ChipDistributionResult | null;
   'billboard:get': BillboardResult;
