@@ -16,7 +16,11 @@ import log from 'electron-log';
 import { writeFileSync } from 'node:fs';
 import { computeService } from './computeService';
 import { dataService } from './dataService';
-import { strategyService } from './strategyService';
+import { strategyService, buildStrategies } from './strategyService';
+import { persistRunLog } from './runLog';
+import { getAppInfo } from '../appInfo';
+import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
+import type { ConfigSnapshot } from '../../shared/types/audit';
 // v0.9.32：查库 + 逐窗口复盘编排统一走共享模块（主进程 / Worker / 验证脚本同一份 SQL + 算法）
 import {
   computeReview,
@@ -72,6 +76,7 @@ function toInsertRows(
   asOf: string,
   source: JournalSource,
   capturedAt: string,
+  configHash: string,
 ): JournalInsertRow[] {
   return signals
     // 防御未来函数：触发日晚于基准日的信号一律不冻结（正常链路下不会出现）
@@ -88,7 +93,25 @@ function toInsertRows(
       price: s.price,
       reason: s.reason,
       extraJson: JSON.stringify(s.extra ?? {}),
+      // v0.9.39：把「冻结时用的是哪套参数、哪批数据」钉在每条记录上
+      configHash,
     }));
+}
+
+/**
+ * 冻结时的配置快照（v0.9.39）。
+ * 记的是「此刻生效的那套配置」，不是「用户上次保存的草稿」——
+ * 冻结结果必须能对应到真正跑出这批信号的输入。
+ */
+function snapshotNow(): ConfigSnapshot {
+  const st = dataService.getStatus();
+  return buildConfigSnapshot({
+    configs: buildStrategies().map((s) => s.getConfig()),
+    dataVersion: dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit }),
+    appVersion: getAppInfo().version,
+    strategyId: null,
+    selectionMode: null,
+  });
 }
 
 function fail(source: JournalSource, error: string): SnapshotResult {
@@ -179,13 +202,16 @@ async function replayAndFreeze(
   const perAsOf: { asOf: string; written: number; skipped: number }[] = [];
   let written = 0;
   let skipped = 0;
+  const snapCfg = snapshotNow();
   for (const snap of res.snapshots) {
-    const rows = toInsertRows(snap.signals, snap.asOf, source, capturedAt);
+    const rows = toInsertRows(snap.signals, snap.asOf, source, capturedAt, snapCfg.hash);
     const r = dataService.journalInsert(rows);
     written += r.written;
     skipped += r.skipped;
     perAsOf.push({ asOf: snap.asOf, written: r.written, skipped: r.skipped });
   }
+  // v0.9.39：一批冻结留一条计算痕（哪些参数、哪批数据、冻了多少条）
+  persistRunLog('journal', snapCfg, '', { source, written, skipped, perAsOf });
   return { ok: true, error: null, written, skipped, perAsOf };
 }
 
@@ -217,8 +243,10 @@ function freezeFromResult(
   capturedAt: string,
 ): SnapshotResult {
   if (!asOf) return fail(source, '库内没有交易日，无法冻结信号（请先拉取历史数据）');
-  const rows = toInsertRows(signals, asOf, source, capturedAt);
+  const snapCfg = snapshotNow();
+  const rows = toInsertRows(signals, asOf, source, capturedAt, snapCfg.hash);
   const { written, skipped } = dataService.journalInsert(rows);
+  persistRunLog('journal', snapCfg, '', { source, asOf, written, skipped, count: signals.length });
   const message =
     rows.length === 0
       ? `${asOf} 没有命中任何选股信号，本次没有可冻结的记录。`

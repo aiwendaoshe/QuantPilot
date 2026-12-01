@@ -1,4 +1,5 @@
 import type { Signal } from '../src/shared/types/signal';
+import { rankScoreOf } from './scoring';
 
 /**
  * 同一只票在同一天被多个策略命中时，聚合成一条。
@@ -38,7 +39,10 @@ export function aggregateSignals(input: Signal[]): Signal[] {
     cur.score = Math.max(cur.score, sig.score);
   }
   const out = Array.from(byKey.values());
-  out.sort((a, b) => b.score - a.score);
+  // v0.9.39：榜单排序改用「技术分」（剔除板块轴后归一），与回测的选股排序同口径。
+  // 总分仍照常展示（含板块轴），但**排序不看板块** —— 回测拿不到历史板块真值，
+  // 若榜单按含板块的总分排，就永远没法用回测验证「你看到的这个顺序」。
+  out.sort((a, b) => rankScoreOf(b) - rankScoreOf(a) || a.code.localeCompare(b.code));
   return out;
 }
 

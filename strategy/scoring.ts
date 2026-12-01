@@ -95,3 +95,41 @@ export function weightedScore(b: ScoreBreakdown): number {
     b.strength * w.strength;
   return Math.max(0, Math.min(100, Math.round(s)));
 }
+
+/**
+ * 技术分（剔除「板块」轴后重新归一，v0.9.39）。
+ *
+ * 为什么需要它：实盘能拿到当日板块真值，回测不能（用了就是未来函数）。
+ * 于是同一只票在两条链路上的 7 因子总分天然不同 —— 用总分排序，等于「回测排的不是实盘那一榜」。
+ * 这里把板块轴（权重 0.1）剥掉、其余 6 轴按 0.9 归一，得到**两条链路都能算**的排序键。
+ *
+ * ★ 板块轴仍然展示（雷达图、候选卡片），只是不参与排序 —— 展示口径与排序口径分开，
+ *   是「可复现」的前提。总分仍由 weightedScore 给出，两者会略有差异，属预期。
+ */
+export function technicalScore(b: ScoreBreakdown): number {
+  const w = {
+    trend: 0.25,
+    volume: 0.15,
+    fund: 0.1,
+    pattern: 0.15,
+    volatility: 0.1,
+    strength: 0.15,
+  };
+  const total = w.trend + w.volume + w.fund + w.pattern + w.volatility + w.strength; // 0.90
+  const s =
+    b.trend * w.trend +
+    b.volume * w.volume +
+    b.fund * w.fund +
+    b.pattern * w.pattern +
+    b.volatility * w.volatility +
+    b.strength * w.strength;
+  return Math.max(0, Math.min(100, Math.round(s / total)));
+}
+
+/**
+ * 排序键：有 breakdown 用技术分（与回测同口径），没有则退回总分。
+ * 全软件只允许这一处定义「榜单按什么排」，避免实盘与回测各排各的。
+ */
+export function rankScoreOf(sig: { score: number; breakdown?: ScoreBreakdown }): number {
+  return sig.breakdown ? technicalScore(sig.breakdown) : sig.score;
+}

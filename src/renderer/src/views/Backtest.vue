@@ -18,6 +18,11 @@ const opts = reactive<BacktestOptions>({
   takeProfitPct: 0,
   tPlusOne: true,
   holdDays: 5,
+  // v0.9.39：默认就是「对齐实盘」的口径 —— 按评分排序、单票 10%、最多 6 笔、容量 5%
+  selectionMode: 'topN',
+  positionPct: 0.1,
+  maxPositions: 6,
+  maxVolumePct: 0.05,
 });
 const startDate = ref('');
 const endDate = ref('');
@@ -234,6 +239,25 @@ const gainPct = computed(() =>
         止盈%(0关)
         <input v-model.number="opts.takeProfitPct" type="number" step="0.01" class="bg-panel border border-edge rounded px-2 py-1.5 text-sm text-gray-200" />
       </label>
+      <label class="flex flex-col gap-1 text-xs text-gray-500" title="topN＝与实盘一致（按评分排序、单票仓位受限）；firstCome＝历史口径（按池序先到先买、单票 95%），不可实盘复现">
+        选择模式
+        <select v-model="opts.selectionMode" class="bg-panel border border-edge rounded px-2 py-1.5 text-sm text-gray-200">
+          <option value="topN">topN（对齐实盘）</option>
+          <option value="firstCome">firstCome（历史口径）</option>
+        </select>
+      </label>
+      <label class="flex flex-col gap-1 text-xs text-gray-500" title="单票占当前权益比例；与入场体检默认 10% 一致">
+        单票仓位
+        <input v-model.number="opts.positionPct" type="number" step="0.01" min="0.01" max="1" class="bg-panel border border-edge rounded px-2 py-1.5 text-sm text-gray-200" />
+      </label>
+      <label class="flex flex-col gap-1 text-xs text-gray-500" title="同时持仓笔数上限（前置风控闸门）">
+        持仓上限
+        <input v-model.number="opts.maxPositions" type="number" step="1" min="1" max="50" class="bg-panel border border-edge rounded px-2 py-1.5 text-sm text-gray-200" />
+      </label>
+      <label class="flex flex-col gap-1 text-xs text-gray-500" title="单笔不超过当日成交量的该比例（0.05=5%）；成交量单位＝股">
+        容量上限
+        <input v-model.number="opts.maxVolumePct" type="number" step="0.01" min="0" max="1" class="bg-panel border border-edge rounded px-2 py-1.5 text-sm text-gray-200" />
+      </label>
       <button
         @click="run"
         :disabled="running"
@@ -264,6 +288,34 @@ const gainPct = computed(() =>
     <div v-if="!result" class="text-gray-500 py-20 text-center">选择策略与区间后点击「运行回测」。</div>
 
     <div v-else class="flex flex-col gap-4">
+      <!-- v0.9.39 可审计性：这次结果按什么参数、哪批数据、哪个池子算的 -->
+      <div class="rounded-lg border border-edge bg-panel px-3 py-2 text-[11px] leading-relaxed text-gray-400">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span>
+            配置指纹
+            <code class="font-num text-accent ml-1">{{ result.configSnapshot?.hash ?? '未留痕' }}</code>
+          </span>
+          <span>数据版本 <code class="font-num">{{ result.configSnapshot?.dataVersion ?? '-' }}</code></span>
+          <span>软件 <code class="font-num">{{ result.configSnapshot?.appVersion ?? '-' }}</code></span>
+          <span>
+            选择模式
+            <span :class="result.selectionMode === 'topN' ? 'text-positive' : 'text-warn'">
+              {{ result.selectionMode === 'topN' ? 'topN（对齐实盘）' : 'firstCome（历史口径）' }}
+            </span>
+          </span>
+          <span>风控拦截 <b class="font-num text-warn">{{ result.riskBlockedBuys }}</b> 笔</span>
+          <span>容量截断 <b class="font-num text-warn">{{ result.capacityCapped }}</b> 笔</span>
+        </div>
+        <div v-if="result.poolInfo" class="mt-1 text-gray-500">
+          池子口径：{{ result.poolInfo.note }}（样本 {{ result.poolInfo.poolSize }} 只
+          <span v-if="result.poolInfo.universeSize">/ 库内 {{ result.poolInfo.universeSize }} 只</span>，
+          {{ result.poolInfo.pointInTime ? '已按 asOf 时点过滤上市状态' : '未做时点存活过滤' }}）
+        </div>
+        <div class="mt-1 text-gray-500">
+          同一指纹＝同一组输入（参数＋数据版本＋选择模式）；改了任一参数或数据更新，指纹都会变。
+          留痕已写入本地 run_log，「模拟台账」页可查看最近记录。
+        </div>
+      </div>
       <div class="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3">
         <div class="bg-panel2 border border-edge rounded-lg p-3">
           <div class="text-[11px] text-gray-500">期末资金</div>

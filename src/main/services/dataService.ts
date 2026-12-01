@@ -7,6 +7,15 @@ import log from 'electron-log';
 import type { DailyBar, StockMeta, StockSeries } from '@shared/types/stock';
 import type { Signal } from '@shared/types/signal';
 import type { JournalEntry, JournalInsertRow } from '@shared/types/signalJournal';
+import type { RunLogInput, RunLogRow, RunKind } from '@shared/types/audit';
+import type {
+  OrderRecord,
+  OrderEvent,
+  OrderSide,
+  OrderStatus,
+  OrderSource,
+  OrderEventType,
+} from '@shared/types/order';
 import type {
   AdjustBiasEntry,
   Capability,
@@ -60,7 +69,12 @@ CREATE TABLE IF NOT EXISTS stocks (
   code TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   industry TEXT NOT NULL DEFAULT '',
-  market TEXT NOT NULL DEFAULT ''
+  market TEXT NOT NULL DEFAULT '',
+  -- v0.9.39 时点存活字段（静态审计维度 1 幸存者偏差的整改）：
+  -- ipo_date/out_date 为空串表示「数据源未提供」，判定时按保守放行，绝不凭猜测删样本
+  ipo_date TEXT NOT NULL DEFAULT '',
+  out_date TEXT NOT NULL DEFAULT '',
+  list_status INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS daily (
   code TEXT NOT NULL,
@@ -116,6 +130,8 @@ CREATE TABLE IF NOT EXISTS signal_journal (
   price REAL NOT NULL,
   reason TEXT NOT NULL,
   extra_json TEXT NOT NULL DEFAULT '{}',
+  -- v0.9.39：冻结时所用配置快照的指纹（→ run_log.config_hash），让每条信号都能追到当时的参数与数据版本
+  config_hash TEXT NOT NULL DEFAULT '',
   UNIQUE (as_of, source, code, strategy_id)
 );
 CREATE INDEX IF NOT EXISTS idx_journal_asof ON signal_journal(as_of);
@@ -149,7 +165,75 @@ CREATE TABLE IF NOT EXISTS stock_mktcap (
   float_cap REAL,
   snapped_at TEXT NOT NULL
 );
+-- v0.9.39 计算留痕（静态审计维度 5/6 的整改）：每次回测 / 样本外 / 敏感度 / 信号冻结都写一行。
+-- config_json 是完整策略参数快照，config_hash 是它的稳定指纹；
+-- 有了这张表，「这次结果按什么参数、哪批数据算的」不必靠回忆，也不必改代码重算。
+CREATE TABLE IF NOT EXISTS run_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  config_hash TEXT NOT NULL,
+  config_json TEXT NOT NULL,
+  data_version TEXT NOT NULL DEFAULT '',
+  app_version TEXT NOT NULL DEFAULT '',
+  strategy_id TEXT NOT NULL DEFAULT '',
+  summary_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_runlog_kind ON run_log(kind, created_at DESC);
+-- v0.9.39 模拟台账（paper，不连券商）：orders 是当前态投影，order_events 是 append-only 真源。
+-- 任何状态都能用事件流水重放得到（strategy/orderMachine.rebuildFromEvents），这就是断线恢复。
+CREATE TABLE IF NOT EXISTS orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  side TEXT NOT NULL,
+  status TEXT NOT NULL,
+  order_qty REAL NOT NULL,
+  filled_qty REAL NOT NULL DEFAULT 0,
+  avg_fill_price REAL,
+  limit_price REAL,
+  source TEXT NOT NULL DEFAULT 'manual',
+  note TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'paper',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(code, created_at DESC);
+CREATE TABLE IF NOT EXISTS order_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  at TEXT NOT NULL,
+  qty REAL NOT NULL DEFAULT 0,
+  price REAL,
+  reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_order_events_order ON order_events(order_id);
 `;
+
+/**
+ * 老库迁移（v0.9.39）：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+ * 而 `stocks` / `signal_journal` 是用户机器上早就存在的表 → 必须显式 ALTER。
+ * 幂等：先读 PRAGMA table_info，缺才加。
+ */
+function migrate(d: SqliteDatabase): void {
+  const addColumn = (table: string, column: string, ddl: string): void => {
+    try {
+      const cols = d.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      if (!cols.length) return; // 表不存在（理论上 SCHEMA 已建），交给下次
+      if (cols.some((c) => c.name === column)) return;
+      d.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+      log.info(`[dataService] 迁移：${table}.${column} 已补齐`);
+    } catch (e) {
+      // 迁移失败不能把整个应用打死：读取侧对缺列已做降级，这里只如实留痕
+      log.warn(`[dataService] 迁移 ${table}.${column} 失败：${String(e)}`);
+    }
+  };
+  addColumn('stocks', 'ipo_date', "ipo_date TEXT NOT NULL DEFAULT ''");
+  addColumn('stocks', 'out_date', "out_date TEXT NOT NULL DEFAULT ''");
+  addColumn('stocks', 'list_status', 'list_status INTEGER NOT NULL DEFAULT 1');
+  addColumn('signal_journal', 'config_hash', "config_hash TEXT NOT NULL DEFAULT ''");
+}
 
 // Python 脚本路径：dev 取项目根（app.getAppPath()）；
 // 打包版起 extraResources 不再发布 python/，所以 resources/python 下会**不存在**这个脚本——
@@ -201,6 +285,7 @@ function getDb(): SqliteDatabase {
   // 没有 busy_timeout 时，抓取进行中做任何写操作会直接抛 `database is locked` 崩掉 UI。
   db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
   db.exec(SCHEMA);
+  migrate(db);
   return db;
 }
 
@@ -805,8 +890,8 @@ export const dataService = {
     const d = getDb();
     const stmt = d.prepare(
       `INSERT OR IGNORE INTO signal_journal
-         (captured_at, as_of, source, code, name, strategy_id, signal_type, score, price, reason, extra_json)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+         (captured_at, as_of, source, code, name, strategy_id, signal_type, score, price, reason, extra_json, config_hash)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     );
     let written = 0;
     let skipped = 0;
@@ -824,6 +909,7 @@ export const dataService = {
           r.price,
           r.reason,
           r.extraJson,
+          r.configHash ?? '',
         );
         if (res.changes > 0) written += 1;
         else skipped += 1;
@@ -855,12 +941,206 @@ export const dataService = {
     return getDb().prepare('DELETE FROM signal_journal').run().changes;
   },
 
+  // ---- v0.9.39 计算留痕（run_log）-------------------------------------------
+
+  /**
+   * 写一条计算留痕。失败只记 warn 不抛：留痕是「可审计」的加分项，
+   * 不能因为写日志失败就把一次已经算完的回测整体打死。
+   */
+  runLogWrite(entry: RunLogInput): number {
+    try {
+      const r = getDb()
+        .prepare(
+          `INSERT INTO run_log(kind,created_at,config_hash,config_json,data_version,app_version,strategy_id,summary_json)
+           VALUES (?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          entry.kind,
+          entry.createdAt,
+          entry.configHash,
+          entry.configJson,
+          entry.dataVersion,
+          entry.appVersion,
+          entry.strategyId,
+          entry.summaryJson,
+        );
+      return Number(r.lastInsertRowid) || 0;
+    } catch (e) {
+      log.warn(`[dataService] run_log 写入失败（不影响本次计算）：${String(e)}`);
+      return 0;
+    }
+  },
+
+  /** 最近的留痕（kind 可选过滤），按时间倒序 */
+  runLogs(limit = 50, kind?: RunKind): RunLogRow[] {
+    const n = Math.max(1, Math.min(500, Math.floor(limit) || 50));
+    const sql = `SELECT id AS id, kind AS kind, created_at AS createdAt, config_hash AS configHash,
+                        config_json AS configJson, data_version AS dataVersion, app_version AS appVersion,
+                        strategy_id AS strategyId, summary_json AS summaryJson
+                   FROM run_log ${kind ? 'WHERE kind=?' : ''}
+                  ORDER BY id DESC LIMIT ?`;
+    const stmt = getDb().prepare(sql);
+    return (kind ? stmt.all(kind, n) : stmt.all(n)) as RunLogRow[];
+  },
+
+  /** 按指纹取一条快照原文（回放某次结果时用） */
+  runLogByHash(hash: string): RunLogRow | null {
+    const row = getDb()
+      .prepare(
+        `SELECT id AS id, kind AS kind, created_at AS createdAt, config_hash AS configHash,
+                config_json AS configJson, data_version AS dataVersion, app_version AS appVersion,
+                strategy_id AS strategyId, summary_json AS summaryJson
+           FROM run_log WHERE config_hash=? ORDER BY id DESC LIMIT 1`,
+      )
+      .get(hash) as RunLogRow | undefined;
+    return row ?? null;
+  },
+
+  // ---- v0.9.39 模拟台账（paper，不连券商）----------------------------------
+
+  /** 建单：订单行 + submit 事件同一事务写入（保证「有单必有流水」） */
+  orderCreate(input: {
+    code: string;
+    name: string;
+    side: OrderSide;
+    status: OrderStatus;
+    orderQty: number;
+    filledQty: number;
+    avgFillPrice: number | null;
+    limitPrice: number | null;
+    source: OrderSource;
+    note: string;
+    at: string;
+  }): number {
+    const d = getDb();
+    const tx = d.transaction((): number => {
+      const r = d
+        .prepare(
+          `INSERT INTO orders(code,name,side,status,order_qty,filled_qty,avg_fill_price,limit_price,source,note,mode,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,'paper',?,?)`,
+        )
+        .run(
+          input.code,
+          input.name,
+          input.side,
+          input.status,
+          input.orderQty,
+          input.filledQty,
+          input.avgFillPrice,
+          input.limitPrice,
+          input.source,
+          input.note,
+          input.at,
+          input.at,
+        );
+      const id = Number(r.lastInsertRowid) || 0;
+      d.prepare('INSERT INTO order_events(order_id,type,at,qty,price,reason) VALUES (?,?,?,?,?,?)').run(
+        id,
+        'submit',
+        input.at,
+        input.filledQty > 0 ? input.filledQty : 0,
+        input.filledQty > 0 ? input.avgFillPrice : null,
+        '建单',
+      );
+      if (input.filledQty > 0) {
+        d.prepare('INSERT INTO order_events(order_id,type,at,qty,price,reason) VALUES (?,?,?,?,?,?)').run(
+          id,
+          input.filledQty >= input.orderQty ? 'fill' : 'partialFill',
+          input.at,
+          input.filledQty,
+          input.avgFillPrice,
+          '建单即成交（事后补录）',
+        );
+      }
+      return id;
+    });
+    return tx();
+  },
+
+  /** 订单当前态（新→旧） */
+  orders(): OrderRecord[] {
+    const rows = getDb()
+      .prepare(
+        `SELECT id AS id, code AS code, name AS name, side AS side, status AS status,
+                order_qty AS orderQty, filled_qty AS filledQty, avg_fill_price AS avgFillPrice,
+                limit_price AS limitPrice, source AS source, note AS note, mode AS mode,
+                created_at AS createdAt, updated_at AS updatedAt
+           FROM orders ORDER BY id DESC`,
+      )
+      .all() as OrderRecord[];
+    return rows;
+  },
+
+  orderById(id: number): OrderRecord | null {
+    const row = getDb()
+      .prepare(
+        `SELECT id AS id, code AS code, name AS name, side AS side, status AS status,
+                order_qty AS orderQty, filled_qty AS filledQty, avg_fill_price AS avgFillPrice,
+                limit_price AS limitPrice, source AS source, note AS note, mode AS mode,
+                created_at AS createdAt, updated_at AS updatedAt
+           FROM orders WHERE id=?`,
+      )
+      .get(id) as OrderRecord | undefined;
+    return row ?? null;
+  },
+
+  /** 事件流水（可按订单过滤），按 id 升序 = 发生顺序 */
+  orderEvents(orderId?: number): OrderEvent[] {
+    const sql = `SELECT id AS id, order_id AS orderId, type AS type, at AS at,
+                        qty AS qty, price AS price, reason AS reason
+                   FROM order_events ${orderId === undefined ? '' : 'WHERE order_id=?'} ORDER BY id ASC`;
+    const stmt = getDb().prepare(sql);
+    return (orderId === undefined ? stmt.all() : stmt.all(orderId)) as OrderEvent[];
+  },
+
+  /**
+   * 推进订单：事件 + 状态投影同一事务。
+   * 状态机判定在服务层做（orderMachine.applyEvent），这里只负责原子落库。
+   */
+  orderAdvanceTx(input: {
+    orderId: number;
+    type: OrderEventType;
+    at: string;
+    qty: number;
+    price: number | null;
+    reason: string;
+    status: OrderStatus;
+    filledQty: number;
+    avgFillPrice: number | null;
+  }): void {
+    const d = getDb();
+    d.transaction((): void => {
+      d.prepare('INSERT INTO order_events(order_id,type,at,qty,price,reason) VALUES (?,?,?,?,?,?)').run(
+        input.orderId,
+        input.type,
+        input.at,
+        input.qty,
+        input.price,
+        input.reason,
+      );
+      d.prepare('UPDATE orders SET status=?, filled_qty=?, avg_fill_price=?, updated_at=? WHERE id=?').run(
+        input.status,
+        input.filledQty,
+        input.avgFillPrice,
+        input.at,
+        input.orderId,
+      );
+    })();
+  },
+
+  orderDelete(id: number): boolean {
+    const d = getDb();
+    return d.transaction((): boolean => {
+      d.prepare('DELETE FROM order_events WHERE order_id=?').run(id);
+      return d.prepare('DELETE FROM orders WHERE id=?').run(id).changes > 0;
+    })();
+  },
+
   /** 全市场交易日历（升序、去重）。GROUP BY date 走 idx_daily_date，服务层缓存复用 */
   tradingDays(): string[] {
     const rows = getDb().prepare(SQL_TRADING_DAYS).all() as { date: string }[];
     return rows.map((r) => r.date);
   },
-
   /** 把用户填的任意日期钉到「≤该日的最大真实交易日」；空库返回 null */
   tradingDayAtOrBefore(date: string): string | null {
     const r = getDb()

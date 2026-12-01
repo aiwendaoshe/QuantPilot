@@ -56,6 +56,11 @@ export interface JournalInsertRow {
   reason: string;
   /** 触发时的 extra 快照 JSON（只存档，不参与统计） */
   extraJson: string;
+  /**
+   * 冻结时所用配置快照的指纹（v0.9.39）；空串 = 该版本之前的记录，未留痕。
+   * 与 run_log.config_hash 对应，可反查当时完整的策略参数与数据版本。
+   */
+  configHash?: string;
 }
 
 /** 单条复盘的判定状态 */

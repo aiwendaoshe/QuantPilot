@@ -8,7 +8,7 @@
 import type { Database } from 'better-sqlite3';
 import type { DailyBar } from '../src/shared/types/stock';
 import type { LimitUpRow, LimitUpPoolResult } from '../src/shared/types/ipc';
-import { streamSeries, screeningSql, clampPool, POOL_HARD_CAP } from './dbPool';
+import { scanPool, clampPool, POOL_HARD_CAP } from './dbPool';
 import {
   isLimitUpStrict,
   isOneWordLimitUpStrict,
@@ -120,7 +120,7 @@ export function finalizeLimitUpPool(
 }
 
 /**
- * 全池扫描涨停池：复用 screeningSql(asOf) + streamSeries 流式管道，
+ * 全池扫描涨停池：复用 scanPool（时点存活 + 抽样）的流式管道，
  * 每只只驻留尾部 LIMITUP_WINDOW_BARS 根，内存有界。
  */
 export function computeLimitUpPool(
@@ -132,11 +132,9 @@ export function computeLimitUpPool(
   const rows: LimitUpRow[] = [];
   let latestDate = '';
 
-  const scan = screeningSql(asOf);
-  streamSeries(
+  scanPool(
     db,
-    scan.sql,
-    scan.params(cap),
+    { cap, asOf, order: 'desc', recentBars: LIMITUP_WINDOW_BARS },
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // 逆序最近 N 根 → 升序
       if (bars.length > 0) {
@@ -158,7 +156,6 @@ export function computeLimitUpPool(
         });
       }
     },
-    LIMITUP_WINDOW_BARS,
   );
 
   // 排序/分布收尾（与 Worker 兜底路径共用同一函数，保证口径一致）

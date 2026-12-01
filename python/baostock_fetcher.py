@@ -29,7 +29,12 @@ CREATE TABLE IF NOT EXISTS stocks (
   code TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   industry TEXT NOT NULL DEFAULT '',
-  market TEXT NOT NULL DEFAULT ''
+  market TEXT NOT NULL DEFAULT '',
+  -- v0.9.39 时点存活字段：只有记下上市/退市日，才能判断「某个历史日期该股是否在市」，
+  -- 否则库内天然只有活到今天的标的 → 幸存者偏差（静态审计维度 1）。
+  ipo_date TEXT NOT NULL DEFAULT '',
+  out_date TEXT NOT NULL DEFAULT '',
+  list_status INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS daily (
   code TEXT NOT NULL,
@@ -59,22 +64,41 @@ def init_db(db_path: str) -> sqlite3.Connection:
     # 不设的话，Node 正在读/写时会直接抛 "database is locked" 把 UI 打崩。
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     conn.executescript(SCHEMA)
+    migrate(conn)
     return conn
 
 
-def market_universe(bs):
-    """一次性拉取全市场标的：返回 (codes, name_map)。
+def migrate(conn):
+    """老库补列（v0.9.39）：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+    而用户机器上的 stocks 表是旧结构 → 必须显式 ALTER，否则写 ipo_date 会报错。
+    与 Node 侧 dataService.migrate 保持同一套列名，两边谁先跑都能补上。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(stocks)").fetchall()}
+    for name, ddl in (
+        ("ipo_date", "ALTER TABLE stocks ADD COLUMN ipo_date TEXT NOT NULL DEFAULT ''"),
+        ("out_date", "ALTER TABLE stocks ADD COLUMN out_date TEXT NOT NULL DEFAULT ''"),
+        ("list_status", "ALTER TABLE stocks ADD COLUMN list_status INTEGER NOT NULL DEFAULT 1"),
+    ):
+        if name not in cols:
+            conn.execute(ddl)
+    conn.commit()
+
+
+def market_universe(bs, include_delisted=False):
+    """一次性拉取全市场标的：返回 (codes, name_map, facts)。
 
     ⚠️ 不要用 bs.query_all_stock()：实测在当前数据服务端会**随机挂起或返回 0 行**
     （不带 day 参数返 0 行；带 day=最近交易日则长时间无响应）。
     改用 bs.query_stock_basic()，稳定返回约 9000 条，字段：
         code, code_name, ipoDate, outDate, type, status
     其中 type: 1=股票 2=指数 3=其它；status: 1=上市 0=退市。
-    这里只保留 type=1 且 status=1 的沪深 A 股。
-    同时缓存 code -> 中文名，避免再发一次同样的请求（服务端不稳定，请求越少越好）。
+
+    v0.9.39：**把 ipoDate / outDate / status 一并带出去**（以前直接丢弃，导致库内无法做时点存活判定）。
+    默认只拉在市标的（省时间）；--include-delisted 时把已退市标的也纳入，供回测构造历史全样本。
+    facts: code -> (ipo_date, out_date, list_status)
     """
     codes = []
     names = {}
+    facts = {}
     try:
         rs = bs.query_stock_basic()
         while rs.error_code == "0" and rs.next():
@@ -83,18 +107,23 @@ def market_universe(bs):
                 continue
             code = d[0]
             nm = (d[1] or "").strip()
-            if nm:
-                names[code] = nm
+            ipo = (d[2] or "").strip() if len(d) > 2 else ""
+            out = (d[3] or "").strip() if len(d) > 3 else ""
             typ = d[4] if len(d) > 4 else "1"
             status = d[5] if len(d) > 5 else "1"
-            if typ != "1" or status != "1":
+            if nm:
+                names[code] = nm
+            if typ != "1":
                 continue
             if not code.startswith(A_PREFIXES):
                 continue
+            if status != "1" and not include_delisted:
+                continue
             codes.append(code)
+            facts[code] = (ipo, out, 1 if status == "1" else 0)
     except Exception as e:
         sys.stderr.write(f"warn: query_stock_basic 异常 {e}\n")
-    return codes, names
+    return codes, names, facts
 
 
 def universe_ok(count: int, min_u: int, limit: int) -> bool:
@@ -188,20 +217,38 @@ def fetch_one_name(bs, code: str) -> str:
     return ""
 
 
-def upsert_name(conn, code: str, name: str) -> int:
-    """写入/补全股票中文名；已存在真实名称时不覆盖，避免被代码值污染。"""
+def upsert_stock(conn, code: str, name: str, ipo: str = "", out: str = "", status: int = 1) -> int:
+    """写入/补全股票元信息（名称 + 上市/退市事实）。
+
+    ★ v0.9.39：以前只写名称。现在把 ipoDate/outDate/status 一并落库 ——
+      没有这三列，回测就无法判断「历史上这天这只票在不在市」，样本必然幸存者偏差。
+      规则：已存在的不覆盖成空值（宁可保留旧事实，也不要用空串擦掉已有信息）。
+    """
     market = code.split(".")[0]
-    row = conn.execute("SELECT name FROM stocks WHERE code=?", (code,)).fetchone()
+    row = conn.execute(
+        "SELECT name, ipo_date, out_date, list_status FROM stocks WHERE code=?", (code,)
+    ).fetchone()
     if row is None:
         conn.execute(
-            "INSERT INTO stocks(code,name,industry,market) VALUES(?,?,?,?)",
-            (code, name, "", market),
+            "INSERT INTO stocks(code,name,industry,market,ipo_date,out_date,list_status) VALUES(?,?,?,?,?,?,?)",
+            (code, name, "", market, ipo, out, status),
         )
         return 1
+    changed = 0
     if (row[0] in ("", code)) and name and name != code:
         conn.execute("UPDATE stocks SET name=? WHERE code=?", (name, code))
-        return 1
-    return 0
+        changed = 1
+    if ipo and ipo != (row[1] or ""):
+        conn.execute("UPDATE stocks SET ipo_date=? WHERE code=?", (ipo, code))
+        changed = 1
+    if out and out != (row[2] or ""):
+        conn.execute("UPDATE stocks SET out_date=? WHERE code=?", (out, code))
+        changed = 1
+    # 状态只允许 1 → 0（已退市不会被「重新发现为在市」），避免抓到残缺名单时把退市股翻回在市
+    if status == 0 and (row[3] if row[3] is not None else 1) != 0:
+        conn.execute("UPDATE stocks SET list_status=0 WHERE code=?", (code,))
+        changed = 1
+    return changed
 
 
 def main():
@@ -221,6 +268,11 @@ def main():
         type=int,
         default=3,
         help="新股回看年数（0=不限，从 2000 年起）。默认 3 年，兼顾策略样本量与抓取速度",
+    )
+    ap.add_argument(
+        "--include-delisted",
+        action="store_true",
+        help="把已退市标的也纳入目标集合（回测构造历史全样本用；数据量更大、更慢）",
     )
     ap.add_argument(
         "--fill-missing",
@@ -249,13 +301,15 @@ def main():
 
     codes = [c.strip() for c in args.codes.split(",") if c.strip()]
     names = {}
+    facts = {}  # code -> (ipo_date, out_date, list_status)；来自 query_stock_basic
     uni_total = 0  # 本次拉到的全市场名单总数（写 meta.universeSize 供前端覆盖度提示）
     min_u = args.min_universe if args.min_universe > 0 else 4500
 
     if args.fill_missing:
         # 补拉缺失标的（v0.9.2）：只新增、不清理、不重拉已有
-        uni, uni_names = market_universe(bs)
+        uni, uni_names, uni_facts = market_universe(bs, args.include_delisted)
         names.update(uni_names)
+        facts.update(uni_facts)
         uni_total = len(uni)
         if not universe_ok(uni_total, min_u, args.limit):
             sys.stderr.write(
@@ -276,13 +330,13 @@ def main():
         targets = local_codes(conn)
         if not targets:
             sys.stderr.write("info: 本地库为空，退化为按 --limit 拉取新标的\n")
-            targets, names = market_universe(bs)
+            targets, names, facts = market_universe(bs, args.include_delisted)
             if args.limit > 0:
                 targets = targets[: args.limit]
     elif codes:
         targets = codes[: args.limit] if args.limit > 0 else codes
     else:
-        targets, names = market_universe(bs)
+        targets, names, facts = market_universe(bs, args.include_delisted)
         uni_total = len(targets)
         if not universe_ok(uni_total, min_u, args.limit):
             sys.stderr.write(
@@ -402,13 +456,17 @@ def main():
                 )
                 conn.commit()
 
-        # 中文名：库里已有真实名（≠代码）就不发网络请求
+        # 名称：库里已有真实名（≠代码）就不发网络请求；
+        # ★ 但上市/退市事实每次都要写 —— 原实现在「已有名字」时直接 continue，
+        #   导致 ipo_date/out_date/status 永远写不进去（v0.9.39 修）。
         row = conn.execute("SELECT name FROM stocks WHERE code=?", (code,)).fetchone()
         cur_name = row[0] if row else None
-        if cur_name is not None and cur_name not in ("", code):
-            continue
-        nm = names.get(code) or fetch_one_name(bs, code) or code
-        named += upsert_name(conn, code, nm)
+        if cur_name is None or cur_name in ("", code):
+            nm = names.get(code) or fetch_one_name(bs, code) or code
+        else:
+            nm = cur_name
+        ipo, out, st = facts.get(code, ("", "", 1))
+        named += upsert_stock(conn, code, nm, ipo, out, st)
 
     conn.commit()
     try:

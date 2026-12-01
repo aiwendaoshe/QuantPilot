@@ -22,6 +22,14 @@ import type {
   DecisionExportKind,
 } from './decision';
 import type { SchedulerConfig } from './scheduler';
+import type { RunKind, RunLogRow } from './audit';
+import type {
+  OrderBookView,
+  OrderCreateInput,
+  OrderAdvanceInput,
+  OrderRecord,
+  ReconcileReport,
+} from './order';
 import type {
   SignalJournalReview,
   SnapshotResult,
@@ -578,6 +586,15 @@ export interface IpcRequestMap {
   'ext:sync': { kind?: 'unlock' | 'index' | 'marketCap' | 'all' };
   /** v0.9.38 真实扩展数据状态（数据可得性与覆盖声明） */
   'ext:status': void;
+  /** v0.9.39 模拟台账（paper，不连券商） */
+  'order:list': void;
+  'order:create': OrderCreateInput;
+  'order:advance': OrderAdvanceInput;
+  'order:delete': { id: number };
+  /** 对账：remote 为用户从券商导出后粘贴的外部快照（可选） */
+  'order:reconcile': { remote?: { code: string; filledQty: number; status?: string }[] } | void;
+  /** v0.9.39 计算留痕查询（回测/样本外/稳健性/冻结各写一条） */
+  'audit:runLogs': { limit?: number; kind?: RunKind };
   /** v0.9.29 收盘自动冻结状态（只读内存态，非预测） */
   'journal:autoFreezeStatus': void;
   /** v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐） */
@@ -893,6 +910,12 @@ export interface IpcResponseMap {
   'decision:exportCsv': EntryExportResult;
   'ext:sync': ExtSyncResult[];
   'ext:status': ExtDataStatus;
+  'order:list': OrderBookView;
+  'order:create': { ok: boolean; id: number; error: string | null };
+  'order:advance': { ok: boolean; order: OrderRecord | null; error: string | null };
+  'order:delete': { ok: boolean; error: string | null };
+  'order:reconcile': ReconcileReport;
+  'audit:runLogs': RunLogRow[];
   'journal:autoFreezeStatus': AutoFreezeStatus;
   'journal:windowSensitivity': WindowSensitivity;
   'journal:exportCsv': JournalExportResult;

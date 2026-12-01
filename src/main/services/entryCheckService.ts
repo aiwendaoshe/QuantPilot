@@ -20,6 +20,8 @@ import { screenCandidates } from '../../../strategy/screening';
 import type { ScreeningInput } from '../../../strategy/screening';
 import { buildDrift } from '../../../strategy/drift';
 import { capTierByAmount, capTierByMarketCap } from '../../../strategy/extData';
+import { pickPoolCodes, DEFAULT_POOL_SEED } from '../../../strategy/dbPool';
+import { sanitizeRiskLimits } from '../../shared/riskGate';
 import {
   buildEntryCheckCsv, buildHistoryComparisonCsv,
   buildBatchEntryCsv, buildCandidateCsv, buildForecastCsv, buildDriftCsv,
@@ -169,6 +171,8 @@ function normalizeRules(r: Partial<ScreeningRules> | undefined): ScreeningRules 
     requireTrend: r?.requireTrend === true,
     pool,
     topN: clampInt(r?.topN, def.topN, 1, 100),
+    // v0.9.39：组合级风控上限随规则透传（缺省走默认闸门，绝不静默放大）
+    riskLimits: sanitizeRiskLimits(r?.riskLimits),
   };
 }
 
@@ -185,8 +189,12 @@ function poolCodes(pool: ScreeningRules['pool']): { codes: string[]; note: strin
       ).all() as { code: string }[]).map((r) => r.code);
       return { codes, note: '候选池＝最近一次冻结的信号日志' };
     }
-    const codes = (d.prepare('SELECT code FROM stocks ORDER BY code LIMIT 500').all() as { code: string }[]).map((r) => r.code);
-    return { codes, note: '候选池＝全市场前 500 只（按代码序，避免全表逐只扫描）' };
+    // v0.9.39：全市场候选池不再按代码序截断（那等于只扫沪市主板），改为确定性抽样
+    const pick = pickPoolCodes(d, { cap: 500, seed: DEFAULT_POOL_SEED });
+    return {
+      codes: pick.codes,
+      note: `候选池＝全市场抽样 ${pick.codes.length}/${pick.info.universeSize ?? '?'} 只（种子 ${pick.info.seed ?? '-'}，覆盖全市场而非按代码序截断）`,
+    };
   } catch (e) {
     return { codes: [], note: `候选池读取失败：${e instanceof Error ? e.message : String(e)}` };
   }

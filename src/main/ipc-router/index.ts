@@ -13,6 +13,7 @@ import { paramRobustnessService } from '../services/paramRobustnessService';
 import { strategyHealthService } from '../services/strategyHealthService';
 import { signalJournalService } from '../services/signalJournalService';
 import { entryCheckService } from '../services/entryCheckService';
+import { orderService } from '../services/orderService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -211,6 +212,14 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // v0.9.38 真实扩展数据同步 / 状态（东财真实数据；失败如实回传，绝不伪造）
   [IPC.EXT_SYNC]: (_e, req) => entryCheckService.extSync(req),
   [IPC.EXT_STATUS]: () => entryCheckService.extStatus(),
+  // v0.9.39 模拟台账（paper，不连券商）：只有这五个入口能改订单，且每次变更都写事件流水
+  [IPC.ORDER_LIST]: () => orderService.list(),
+  [IPC.ORDER_CREATE]: (_e, req) => orderService.create(req),
+  [IPC.ORDER_ADVANCE]: (_e, req) => orderService.advance(req),
+  [IPC.ORDER_DELETE]: (_e, req) => orderService.remove(req.id),
+  [IPC.ORDER_RECONCILE]: (_e, req) => orderService.reconcile(req?.remote),
+  // v0.9.39 计算留痕查询：只读，不改任何状态
+  [IPC.AUDIT_RUN_LOGS]: (_e, req) => dataService.runLogs(req?.limit ?? 50, req?.kind),
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];

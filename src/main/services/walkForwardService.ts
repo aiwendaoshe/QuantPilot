@@ -4,6 +4,9 @@ import { dataService } from './dataService';
 import { buildStrategies } from './strategyService';
 import { runWalkForward } from '../../../strategy/walkForward';
 import { loadBacktestPool, openPoolDb } from '../../../strategy/dbPool';
+import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
+import { persistRunLog } from './runLog';
+import { getAppInfo } from '../appInfo';
 import type { StrategyId } from '../../shared/types/signal';
 import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
 
@@ -60,7 +63,6 @@ async function compute(
   const pool = loadBacktestPool(openPoolDb(dbPath), limit);
   return runWalkForward(strat, pool, config);
 }
-
 async function run(req: {
   strategyId: StrategyId;
   config: WalkForwardConfig;
@@ -72,6 +74,27 @@ async function run(req: {
     if (cache?.key === key) return cache.result;
     const result = await compute(req.strategyId, req.config);
     cache = { key, result };
+    // v0.9.39：样本外检验同样留痕（配置 + 数据版本 + 窗口结论摘要）
+    const st = dataService.getStatus();
+    persistRunLog(
+      'walkforward',
+      buildConfigSnapshot({
+        configs: buildStrategies().map((s) => s.getConfig()),
+        strategyId: req.strategyId,
+        dataVersion: dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit }),
+        appVersion: getAppInfo().version,
+        selectionMode: null,
+      }),
+      req.strategyId,
+      {
+        windows: result.windows.length,
+        // 逐窗超额为正的窗口数（事后描述，不给「策略可信度」评级）
+        windowsBeatingEqual: result.windows.filter((w) => (w.excessVsEqual ?? -1) > 0).length,
+        windowsBeatingRandom: result.windows.filter((w) => (w.excessVsRandom ?? -1) > 0).length,
+        windowMonths: result.windowMonths,
+        benchmarkRuns: result.benchmarkRuns,
+      },
+    );
     return result;
   })().finally(() => {
     running = null;

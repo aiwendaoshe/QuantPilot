@@ -8,6 +8,7 @@
 import { parentPort } from 'node:worker_threads';
 import { allStrategies } from '../../../strategy/registry';
 import { runBacktest } from '../../../strategy/backtest';
+import { buildConfigSnapshot } from '../../../strategy/configSnapshot';
 import { aggregateSignals } from '../../../strategy/aggregate';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
@@ -31,9 +32,9 @@ import {
 import type { ConfigComparison } from '../../../src/shared/types/signalJournal';
 import {
   openPoolDb,
-  streamSeries,
+  scanPool,
   loadBacktestPool,
-  screeningSql,
+  loadBacktestPoolWithInfo,
   clampPool,
   POOL_HARD_CAP,
   SCREEN_BARS,
@@ -122,11 +123,9 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
   const recent = req.recentBars ?? SCREEN_BARS;
   const asOf = req.asOf;
   const signals: Signal[] = [];
-  const scan = screeningSql(asOf);
-  streamSeries(
+  scanPool(
     db,
-    scan.sql,
-    scan.params(cap),
+    { cap, asOf, order: 'desc', recentBars: recent },
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // 逆序取最近 N → 反转为升序
       const slice = asOf ? bars.filter((b) => b.date <= asOf) : bars;
@@ -140,7 +139,6 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
         }
       }
     },
-    recent,
   );
   return aggregateSignals(signals).slice(0, req.topN);
 }
@@ -170,15 +168,13 @@ function handleJournalReplay(
   const db = openPoolDb(req.dbPath);
   const cap = clampPool(req.limit ?? 0, POOL_HARD_CAP);
   const maxAsOf = req.asOfList.reduce((a, b) => (a > b ? a : b), '');
-  const scan = screeningSql(maxAsOf);
   const recent = req.recentBars ?? SCREEN_BARS;
   const topN = req.topN ?? 30;
   const buckets = req.asOfList.map((asOf) => ({ asOf, signals: [] as Signal[] }));
 
-  streamSeries(
+  scanPool(
     db,
-    scan.sql,
-    scan.params(cap),
+    { cap, asOf: maxAsOf, order: 'desc', recentBars: recent },
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // SQL 逆序取最近 N → 反转为升序
       for (const bucket of buckets) {
@@ -192,7 +188,6 @@ function handleJournalReplay(
         }
       }
     },
-    recent,
   );
 
   return buckets.map((b) => ({
@@ -341,7 +336,6 @@ function handleConfigComparison(
   const latestDate = days.length ? days[days.length - 1]! : null;
   const cap = clampPool(req.limit ?? 0, POOL_HARD_CAP);
   const maxAsOf = req.asOfList.reduce((a, b) => (a > b ? a : b), '');
-  const scan = screeningSql(maxAsOf);
   const recent = req.recentBars ?? SCREEN_BARS;
   const topN = req.topN ?? 30;
 
@@ -359,10 +353,9 @@ function handleConfigComparison(
     };
   });
 
-  streamSeries(
+  scanPool(
     db,
-    scan.sql,
-    scan.params(cap),
+    { cap, asOf: maxAsOf, order: 'desc', recentBars: recent },
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // SQL 逆序取最近 N → 反转为升序
       for (const g of groups) {
@@ -377,7 +370,6 @@ function handleConfigComparison(
         }
       }
     },
-    recent,
   );
 
   // 所有组共用同一组 FactCaches（与配置无关），省掉重复的等权基准 CTE
@@ -483,13 +475,32 @@ function handle(req: WorkerRequest): WorkerResponse {
     }
     // 兜底/测试：主进程已传 pool 则用之；否则 Worker 直连 SQLite 读全量历史
     let pool: StockSeries[];
+    let poolInfo;
     if (req.pool) {
       pool = req.pool;
+      poolInfo = {
+        mode: 'unknown' as const,
+        poolSize: pool.length,
+        universeSize: null,
+        seed: null,
+        pointInTime: false,
+        note: '主进程预取的池（测试/兜底路径），抽样口径未知',
+      };
     } else {
       if (!req.dbPath) throw new Error('[worker] 回测请求既未提供 pool 也未提供 dbPath');
-      pool = loadBacktestPool(openPoolDb(req.dbPath), req.limit ?? 0);
+      const loaded = loadBacktestPoolWithInfo(openPoolDb(req.dbPath), req.limit ?? 0);
+      pool = loaded.pool;
+      poolInfo = loaded.info;
     }
-    const result = runBacktest(strat, pool, req.options, req.range);
+    // v0.9.39：配置快照随结果返回（Worker 侧算，主进程兜底同口径），让「这次按什么参数、哪批数据算的」可追溯
+    const configSnapshot = buildConfigSnapshot({
+      configs: req.configs ?? [],
+      strategyId: req.strategyId,
+      dataVersion: req.dataVersion ?? 'unknown',
+      appVersion: req.appVersion ?? 'unknown',
+      selectionMode: req.options?.selectionMode === 'firstCome' ? 'firstCome' : 'topN',
+    });
+    const result = runBacktest(strat, pool, req.options, req.range, { configSnapshot, poolInfo });
     return { kind: 'backtest', id: req.id, ok: true, result };
   } catch (e) {
     return { id: req.id, ok: false, error: e instanceof Error ? e.message : String(e) };

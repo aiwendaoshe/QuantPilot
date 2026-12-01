@@ -67,6 +67,14 @@ export const IPC = {
   EXT_SYNC: 'ext:sync',
   /** v0.9.38 真实扩展数据状态（数据可得性与覆盖声明） */
   EXT_STATUS: 'ext:status',
+  /** v0.9.39 模拟台账（paper，不连券商）：订单列表 / 建单 / 状态推进 / 删除 / 对账 */
+  ORDER_LIST: 'order:list',
+  ORDER_CREATE: 'order:create',
+  ORDER_ADVANCE: 'order:advance',
+  ORDER_DELETE: 'order:delete',
+  ORDER_RECONCILE: 'order:reconcile',
+  /** v0.9.39 计算留痕（配置快照 + 数据版本 + 结果摘要）查询 */
+  AUDIT_RUN_LOGS: 'audit:runLogs',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

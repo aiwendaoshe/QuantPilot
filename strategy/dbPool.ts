@@ -1,11 +1,21 @@
 import { createRequire } from 'node:module';
 import type { Database, Statement } from 'better-sqlite3';
 import type { DailyBar, StockMeta, StockSeries } from '../src/shared/types/stock';
+import type { PoolInfo } from '../src/shared/types/audit';
+import { isAliveAt, hasPointInTimeFacts, seededShuffle, clampSeed, DEFAULT_POOL_SEED } from './universe';
 
 // 选股/回测取池的「数据库直读」层：Worker 线程直接连同一份 quantpilot.db，
 // 主进程只传 {dbPath, limit, recentBars}，彻底免去「主进程读全池 → 结构化克隆整池」
 // 传给 Worker 的 1.73M 对象序列化开销（审计 PID-02）。本文件是纯 TS、零 electron 依赖，
 // 主进程兜底路径与 Worker 计算路径共用同一套批量取池逻辑（PID-07）。
+//
+// ★ v0.9.39 整改（静态审计维度 1「池子系统性偏差」）：
+//   原实现用 `ORDER BY code LIMIT ?` 直接截断 —— 实测取到的是「沪市主板代码段前 N 只」，
+//   深市/创业板/科创板一只都没进样本。现在改成：
+//     ① 先读全量代码 + 上市/退市事实（stocks 表），按 asOf 做**时点存活**过滤；
+//     ② 用固定种子的确定性洗牌抽样，替代按代码序截断（同种子 → 同样本，可复现）；
+//     ③ 取数按 code 分块（IN 列表），避免 5400 只一次绑定过多参数。
+//   仍未解决的部分（如实声明）：退市前的连续跌停、流动性枯竭的成交建模 —— 本版本未做。
 
 /** 选股池上限硬顶：对齐沪深 A 股全市场（约 5400 只）。 */
 export const POOL_HARD_CAP = 5400;
@@ -13,6 +23,8 @@ export const POOL_HARD_CAP = 5400;
 export const BACKTEST_POOL_CAP = 500;
 /** 选股时每只股票取最近 N 根 K 线（策略最长需约 250 交易日样本） */
 export const SCREEN_BARS = 320;
+/** 单次 IN 查询的代码块大小（SQLite 绑定参数上限保守取值） */
+const CODE_CHUNK = 800;
 
 /** 把上限收敛成实际可用值：0 表示不限制，但仍受硬顶保护 */
 export function clampPool(limit: number, cap: number): number {
@@ -20,36 +32,9 @@ export function clampPool(limit: number, cap: number): number {
   return Math.min(limit, cap);
 }
 
-/** 批量取「选股池」的 SQL：按 (code,date) 主键索引逆序取，无需窗口函数/排序，
- *  内存由调用方按 perCodeLimit 截断到最近 N 根。 */
-const SCREENING_DESC_SQL = `
-SELECT s.code AS code, s.name AS name, s.industry AS industry, s.market AS market,
-       d.date AS date, d.open AS open, d.high AS high, d.low AS low, d.close AS close,
-       d.volume AS volume, d.amount AS amount, d.preClose AS preClose
-FROM daily d
-JOIN (SELECT code, name, industry, market
-        FROM stocks WHERE code IN (SELECT DISTINCT code FROM daily)
-        ORDER BY code LIMIT ?) s ON s.code = d.code
-ORDER BY d.code, d.date DESC`;
-
-/** 批量取「回测池」的 SQL：按 (code,date) 升序全量历史 */
-const BACKTEST_ASC_SQL = `
-SELECT s.code AS code, s.name AS name, s.industry AS industry, s.market AS market,
-       d.date AS date, d.open AS open, d.high AS high, d.low AS low, d.close AS close,
-       d.volume AS volume, d.amount AS amount, d.preClose AS preClose
-FROM daily d
-JOIN (SELECT code, name, industry, market
-        FROM stocks WHERE code IN (SELECT DISTINCT code FROM daily)
-        ORDER BY code LIMIT ?) s ON s.code = d.code
-ORDER BY d.code, d.date ASC`;
-
 type Row = StockMeta & DailyBar;
 
-/**
- * 流式取池：按 code 分组，逐组回调 onSeries，内存仅驻留「当前一只」的 K 线
- * （配合 Worker 逐组算信号，整体内存有界，不再一次性吃进 1.73M 行）。
- * @param perCodeLimit 每只最多保留的 K 线数（按 SQL 的排序方向取前 N）；省略=全量
- */
+/** 按 code 分组的流式读取（SQL 必须按 code,date 排序） */
 export function streamSeries(
   db: Pick<Database, 'prepare'>,
   sql: string,
@@ -86,32 +71,6 @@ export function streamSeries(
   if (cur) onSeries(cur.meta, cur.bars);
 }
 
-/** 主进程兜底用的「选股池」：批量取最近 recentBars 根（升序返回） */
-export function loadScreeningPool(
-  db: Pick<Database, 'prepare'>,
-  limit: number,
-  recentBars: number,
-): StockSeries[] {
-  const cap = clampPool(limit, POOL_HARD_CAP);
-  const out: StockSeries[] = [];
-  streamSeries(
-    db,
-    SCREENING_DESC_SQL,
-    [cap],
-    (meta, bars) => out.push({ meta, bars: bars.slice().reverse() }),
-    recentBars,
-  );
-  return out;
-}
-
-/** 主进程兜底用的「回测池」：批量取全量历史（升序返回） */
-export function loadBacktestPool(db: Pick<Database, 'prepare'>, limit: number): StockSeries[] {
-  const cap = clampPool(limit, BACKTEST_POOL_CAP);
-  const out: StockSeries[] = [];
-  streamSeries(db, BACKTEST_ASC_SQL, [cap], (meta, bars) => out.push({ meta, bars }));
-  return out;
-}
-
 const dbCache = new Map<string, Database>();
 
 /**
@@ -137,30 +96,152 @@ export function openPoolDb(dbPath: string): Database {
   return db;
 }
 
+interface CodeFacts {
+  code: string;
+  ipoDate: string;
+  outDate: string;
+  listStatus: number;
+}
+
 /**
- * 审计修复 2026-11-29：带 asOf 的选股窗口 SQL。
- * 原实现先取全库尾部 N 根再 filter(date<=asOf)，当 asOf 远早于最新日时窗口全落在未来 →
- * 过滤后样本为空/严重不足，历史回看功能实际失效。
- * 现在 SQL 层就把窗口右界钉在 asOf（空串 = 不限，走原 SQL 保持性能）。
- * 参数顺序：[cap, asOf, asOf]。
+ * 读全量代码 + 上市事实（仅 stocks 表，几千行，忽略不计）。
+ * 老库（迁移未跑 / 列缺失）→ 退回「只有 code」的最小事实集，绝不因此报错。
  */
-const SCREENING_ASOF_DESC_SQL = `
+function readCodeFacts(db: Pick<Database, 'prepare'>, onlyWithBars: boolean): CodeFacts[] {
+  const base = onlyWithBars
+    ? 'FROM stocks WHERE code IN (SELECT DISTINCT code FROM daily)'
+    : 'FROM stocks';
+  try {
+    return db
+      .prepare(`SELECT code AS code, ipo_date AS ipoDate, out_date AS outDate, list_status AS listStatus ${base}`)
+      .all() as CodeFacts[];
+  } catch {
+    const codes = (db.prepare(`SELECT code AS code ${base}`).all() as { code: string }[]).map((r) => r.code);
+    return codes.map((code) => ({ code, ipoDate: '', outDate: '', listStatus: 1 }));
+  }
+}
+
+export interface PickOptions {
+  /** 目标标的数上限（0 = 不限制，受调用方硬顶约束） */
+  cap: number;
+  /** 时点：按该日判定「是否在上市状态」；缺省 = 当前在市 */
+  asOf?: string;
+  /** 抽样种子：缺省用固定默认值（保证同配置重跑同样本） */
+  seed?: number;
+}
+
+/**
+ * 选池：时点存活过滤 → 确定性洗牌 → 截断。
+ * 返回 codes 与该池的口径说明（PoolInfo 直接进回测结果，让「样本从哪来」可被检查）。
+ */
+export function pickPoolCodes(
+  db: Pick<Database, 'prepare'>,
+  opts: PickOptions,
+): { codes: string[]; info: PoolInfo } {
+  const facts = readCodeFacts(db, true);
+  const universeSize = facts.length;
+  const pit = hasPointInTimeFacts(facts);
+  const alive = facts.filter((f) => isAliveAt(f, opts.asOf));
+  const cap = opts.cap > 0 ? opts.cap : alive.length;
+  const seed = clampSeed(opts.seed);
+
+  let codes: string[];
+  let sampled: boolean;
+  if (alive.length <= cap) {
+    codes = alive.map((f) => f.code).sort();
+    sampled = false;
+  } else {
+    codes = seededShuffle(alive.map((f) => f.code), seed).slice(0, cap).sort();
+    sampled = true;
+  }
+
+  const info: PoolInfo = {
+    mode: sampled ? 'sampled' : 'all',
+    poolSize: codes.length,
+    universeSize,
+    seed: sampled ? seed : null,
+    pointInTime: Boolean(opts.asOf) && pit,
+    note: sampled
+      ? `从 ${universeSize} 只中按种子 ${seed} 抽样 ${codes.length} 只（覆盖全市场，不是按代码序截断）；` +
+        (opts.asOf ? (pit ? `已按 ${opts.asOf} 时点过滤上市状态` : 'stocks 表暂无上市/退市日期，时点过滤未生效') : '')
+      : `全量 ${codes.length} 只（未截断）；` +
+        (opts.asOf ? (pit ? `已按 ${opts.asOf} 时点过滤上市状态` : 'stocks 表暂无上市/退市日期，时点过滤未生效') : ''),
+  };
+  return { codes, info };
+}
+
+/** 用代码集构建取数 SQL（可带 asOf 右界 = 防未来函数的第二道锁） */
+function codesSql(codes: string[], order: 'asc' | 'desc', asOf?: string): { sql: string; params: unknown[] } {
+  const placeholders = codes.map(() => '?').join(',');
+  const dir = order === 'asc' ? 'ASC' : 'DESC';
+  const where = `WHERE d.code IN (${placeholders})${asOf ? ' AND d.date <= ?' : ''}`;
+  const sql = `
 SELECT s.code AS code, s.name AS name, s.industry AS industry, s.market AS market,
        d.date AS date, d.open AS open, d.high AS high, d.low AS low, d.close AS close,
        d.volume AS volume, d.amount AS amount, d.preClose AS preClose
 FROM daily d
-JOIN (SELECT code, name, industry, market
-        FROM stocks WHERE code IN (SELECT DISTINCT code FROM daily)
-        ORDER BY code LIMIT ?) s ON s.code = d.code
-WHERE (? = '' OR d.date <= ?)
-ORDER BY d.code, d.date DESC`;
-
-/** 根据 asOf 选择取数 SQL 与参数（三方共用：选股/情绪/涨停池/共振） */
-export function screeningSql(asOf?: string): { sql: string; params: (cap: number) => unknown[] } {
-  return asOf
-    ? { sql: SCREENING_ASOF_DESC_SQL, params: (cap) => [cap, asOf, asOf] }
-    : { sql: SCREENING_DESC_SQL, params: (cap) => [cap] };
+JOIN stocks s ON s.code = d.code
+${where}
+ORDER BY d.code, d.date ${dir}`;
+  return { sql, params: asOf ? [...codes, asOf] : [...codes] };
 }
 
-/** 导出 SQL 常量，供 Worker 直接流式计算（避免二次依赖） */
-export const SQL = { SCREENING_DESC_SQL, BACKTEST_ASC_SQL, SCREENING_ASOF_DESC_SQL };
+/**
+ * 统一池扫描入口：选池 → 分块取数 → 逐只回调。
+ * 所有「扫全池」的路径（选股 / 涨停池 / 共振 / 证据回放 / 回测）都走这里，
+ * 避免各写一套 SQL 导致「同一个池子，两处口径」（审计维度 3 的老问题）。
+ */
+export function scanPool(
+  db: Pick<Database, 'prepare'>,
+  opts: PickOptions & { order: 'asc' | 'desc'; recentBars?: number },
+  onSeries: (meta: StockMeta, bars: DailyBar[]) => void,
+): PoolInfo {
+  const { codes, info } = pickPoolCodes(db, opts);
+  for (let i = 0; i < codes.length; i += CODE_CHUNK) {
+    const chunk = codes.slice(i, i + CODE_CHUNK);
+    const q = codesSql(chunk, opts.order, opts.asOf);
+    streamSeries(db, q.sql, q.params, onSeries, opts.recentBars);
+  }
+  return info;
+}
+
+/** 主进程兜底用的「选股池」：批量取最近 recentBars 根（升序返回） */
+export function loadScreeningPool(
+  db: Pick<Database, 'prepare'>,
+  limit: number,
+  recentBars: number,
+  opts?: { asOf?: string; seed?: number },
+): StockSeries[] {
+  const cap = clampPool(limit, POOL_HARD_CAP);
+  const out: StockSeries[] = [];
+  scanPool(db, { cap, asOf: opts?.asOf, seed: opts?.seed, order: 'desc', recentBars }, (meta, bars) => {
+    out.push({ meta, bars: bars.slice().reverse() });
+  });
+  return out;
+}
+
+/** 主进程兜底用的「回测池」：批量取全量历史（升序返回），同时带回池子口径 */
+export function loadBacktestPoolWithInfo(
+  db: Pick<Database, 'prepare'>,
+  limit: number,
+  opts?: { asOf?: string; seed?: number },
+): { pool: StockSeries[]; info: PoolInfo } {
+  const cap = clampPool(limit, BACKTEST_POOL_CAP);
+  const out: StockSeries[] = [];
+  const info = scanPool(db, { cap, asOf: opts?.asOf, seed: opts?.seed, order: 'asc' }, (meta, bars) => {
+    out.push({ meta, bars });
+  });
+  return { pool: out, info };
+}
+
+/** 兼容旧签名的回测池（walkForward / paramRobustness 仍在用） */
+export function loadBacktestPool(
+  db: Pick<Database, 'prepare'>,
+  limit: number,
+  opts?: { asOf?: string; seed?: number },
+): StockSeries[] {
+  return loadBacktestPoolWithInfo(db, limit, opts).pool;
+}
+
+/** 默认抽样种子（对外暴露，便于 UI 显示「本样本用哪个种子复现」） */
+export { DEFAULT_POOL_SEED };

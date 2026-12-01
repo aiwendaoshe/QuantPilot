@@ -15,7 +15,7 @@ import type {
   TrendState,
 } from '../src/shared/types/ipc';
 import { analyzeTrend } from './trend';
-import { streamSeries, screeningSql, clampPool, POOL_HARD_CAP } from './dbPool';
+import { scanPool, clampPool, POOL_HARD_CAP } from './dbPool';
 
 /** 默认每只票取最近 300 根日线（覆盖长周期 MA250） */
 export const RESONANCE_BARS = 300;
@@ -124,11 +124,9 @@ export function computeResonanceRank(
   let scanned = 0;
   let latestDate = '';
 
-  const scan = screeningSql(asOf);
-  streamSeries(
+  scanPool(
     db,
-    scan.sql,
-    scan.params(cap),
+    { cap, asOf, order: 'desc', recentBars: RESONANCE_BARS },
     (meta, revBars) => {
       scanned++;
       // SQL 按 date DESC 取尾部 300 根 → 反转为升序喂 analyzeTrend
@@ -140,7 +138,6 @@ export function computeResonanceRank(
       const row = toRow(meta, bars);
       if (row) rows.push(row);
     },
-    RESONANCE_BARS,
   );
 
   // 主排序：风险调整分优先（不让高风险票仅凭高共振霸榜），共振度次选，赔率再选，红旗少者优先

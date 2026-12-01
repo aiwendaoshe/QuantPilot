@@ -1,5 +1,6 @@
 import type { ScoreBreakdown } from './signal';
 import type { EntryPlan, CompletenessLevel } from './entryCheck';
+import type { RiskLimits } from '../riskGate';
 
 /**
  * 决策支持层共享类型（v0.9.38）——「概率化前瞻 + 规则化候选 + 真实扩展数据 + 分组漂移」。
@@ -178,6 +179,11 @@ export interface ScreeningRules {
   pool: 'watchlist' | 'recent-signals' | 'all';
   /** 最多输出条数 */
   topN: number;
+  /**
+   * v0.9.39 组合级风控上限（与回测的 RiskGate 同一份定义）。
+   * 缺省用 DEFAULT_RISK_LIMITS；此处只做「按规则一次建满 Top-N 会不会越过总仓位」的机械判定。
+   */
+  riskLimits?: RiskLimits;
 }
 
 export const DEFAULT_SCREENING_RULES: ScreeningRules = {
@@ -211,6 +217,14 @@ export interface CandidateItem {
   breakdown: ScoreBreakdown;
 }
 
+/** 组合级敞口判定结果（v0.9.39）：把「N 只 × 单票仓位」这个乘法摆到用户面前 */
+export interface ScreeningRiskGate {
+  limits: RiskLimits;
+  plannedExposure: number;
+  allowed: boolean;
+  reason: string;
+}
+
 export interface ScreeningResult {
   generatedAt: string;
   asOf: string;
@@ -223,6 +237,8 @@ export interface ScreeningResult {
   rejected: number;
   /** 数据源状态：候选池为空/网络失败如实说明，不伪造候选 */
   poolNote: string;
+  /** v0.9.39：按当前规则建满清单时的组合敞口判定（不拦截出清单，只如实提示） */
+  riskGate: ScreeningRiskGate;
   caveats: string[];
   disclaimer: string;
 }

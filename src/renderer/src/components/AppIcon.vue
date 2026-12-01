@@ -19,6 +19,7 @@ const ICONS: Record<IconName, string[]> = {
   sectors: ['M12 3l8 4.5v9L12 21l-8-4.5v-9z', 'M4 7.5l8 4.5 8-4.5', 'M12 12v9'],
   ranking: ['M4 20h16', 'M6.5 20v-6h3v6', 'M11 20V6h3v14', 'M15.5 20v-9h3v9'],
   watchlist: ['M12 3l2.9 6 6.6 1-4.8 4.6 1.2 6.5L12 18.2 5.9 21l1.2-6.5L2.3 10l6.6-1z'],
+  orders: ['M6 3h12v18l-3-2-3 2-3-2-3 2z', 'M9 8h6', 'M9 12h6', 'M9 16h4'],
   entry: ['M12 3v11', 'M7.5 10.5L12 15l4.5-4.5', 'M4 20h16', 'M9 3h6'],
   decision: ['M4 19h16', 'M6 15l4-4 3 2 5-7', 'M17 6h3v3', 'M4 4v15'],
   stock: ['M3 17l5-6 4 3 5-7 4 3', 'M3 21h18'],
@@ -37,7 +38,8 @@ const ICONS: Record<IconName, string[]> = {
   shield: ['M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z'],
 };
 
-const paths = computed(() => ICONS[props.name] ?? ICONS.about);
+  const paths = computed(() => ICONS[props.name] ?? ICONS.about);
+
 </script>
 
 <template>

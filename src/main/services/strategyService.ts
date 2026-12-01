@@ -8,7 +8,8 @@ import { buildXlsx } from '../../../strategy/xlsx';
 import { writeFileSync } from 'node:fs';
 import { aggregateSignals } from '../../../strategy/aggregate';
 import { presetById, DEFAULT_PRESET_ID, STRATEGY_PRESETS } from '../../../strategy/presets';
-import { SCREEN_BARS } from '../../../strategy/dbPool';
+import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
+import { SCREEN_BARS, loadBacktestPoolWithInfo } from '../../../strategy/dbPool';
 import type { StrategyBase } from '../../../strategy/StrategyBase';
 import { computeLimitUpPool } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
@@ -30,6 +31,8 @@ import type {
 import type { StockDetail, DailyBar } from '@shared/types/stock';
 import { dataService } from './dataService';
 import { computeService } from './computeService';
+import { persistRunLog } from './runLog';
+import { getAppInfo } from '../appInfo';
 
 interface StoreSchema {
   configs: StrategyConfig[];
@@ -342,6 +345,20 @@ export const strategyService = {
     // 缓存本次结果：导出 Excel 时用（M5）。结果可能上千笔，不让渲染层再传一遍。
     const meta = this.listStrategies().find((s) => s.id === req.strategyId);
     lastBacktest = { result: out, name: meta?.name ?? req.strategyId };
+    // v0.9.39：写一条计算留痕（配置快照 + 数据版本 + 结果摘要）——
+    // 让「上周那个 32% 是按什么算的」可以从库里查回来，而不是靠回忆
+    persistRunLog('backtest', out.configSnapshot, req.strategyId, {
+      startDate: out.startDate,
+      endDate: out.endDate,
+      totalTrades: out.totalTrades,
+      winRate: out.winRate,
+      maxDrawdown: out.maxDrawdown,
+      finalCapital: out.finalCapital,
+      selectionMode: out.selectionMode,
+      poolSize: out.poolInfo?.poolSize ?? null,
+      riskBlockedBuys: out.riskBlockedBuys,
+      capacityCapped: out.capacityCapped,
+    });
     return out;
   },
 
@@ -374,6 +391,10 @@ export const strategyService = {
     const range = { startDate, endDate };
     // 传 configs：让 Worker 应用用户参数（v0.9.20 修复，此前 Worker 用默认参数，与兜底路径不一致）
     const configs = strategies.map((s) => s.getConfig());
+    // v0.9.39：数据版本 + 软件版本一并下传，Worker 用它组装配置快照（快照随结果回传）
+    const st = dataService.getStatus();
+    const dataVersion = dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit });
+    const appVersion = getAppInfo().version;
     const res = await computeService.call({
       kind: 'backtest',
       dbPath: dataService.dbPath(),
@@ -382,6 +403,8 @@ export const strategyService = {
       configs,
       options,
       range,
+      appVersion,
+      dataVersion,
     });
     if (res && res.ok && res.kind === 'backtest') {
       return res.result;
@@ -389,8 +412,15 @@ export const strategyService = {
     if (res && !res.ok) log.warn('[strategyService] Worker 回测失败，回退主进程:', res.error);
     // 主进程兜底：自己批量读池再算（PID-07 批量 SQL）。注意 strat 已是 buildStrategies() 出来的，
     // 参数（含 override）已应用，与 Worker 口径一致。
-    const pool = dataService.getPool();
-    return runBacktest(strat, pool, options, range);
+    const loaded = loadBacktestPoolWithInfo(dataService.limitUpScanDb(), dataService.poolLimit());
+    const configSnapshot = buildConfigSnapshot({
+      configs,
+      strategyId,
+      dataVersion,
+      appVersion,
+      selectionMode: options.selectionMode === 'firstCome' ? 'firstCome' : 'topN',
+    });
+    return runBacktest(strat, loaded.pool, options, range, { configSnapshot, poolInfo: loaded.info });
   },
 
   /**

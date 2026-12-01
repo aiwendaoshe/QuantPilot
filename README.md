@@ -10,7 +10,9 @@
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
 
-> 当前版本：**v0.9.38 · 决策支持 + 真实扩展数据源版**（主子要求「有预测、有推荐、切实可用」并同时落地三任务：① **概率化前瞻**——基于历史样本外统计的条件期望超额 / 胜率 / P25–P75 区间 / 置信度分级 / 样本内→样本外衰减 / 可回溯校准，是统计估计不是价格预言；② **规则化候选清单**——按主子自定义规则（完备度门槛 / 风险红线 / 止损仓位 / 候选池 / TopN）筛出的候选池 Top-N，每项带入选依据、风险项与按计划最大亏损，不是买入指令；③ **真实扩展数据源**——东财直连接入解禁日历(RPT_LIFT_STAGE)/指数日K(push2his)/个股市值(push2 ulist)，新增 3 张表 + 抓取服务 + 未来函数审查（解禁为事前公开日历仅作提示、指数严格 asOf 截断、市值快照标注时点错配），失败如实回传绝不伪造；④ **按行业/规模分组漂移**——行业用 stocks 静态字段、规模用 asOf 当日成交额分位代理（零前视），恒标 replay；⑤ **多只批量体检 CSV** + 前瞻/候选/漂移/批量四类本地 CSV（服务层重算、自带免责、防公式注入、BOM）。新增「决策支持」导航组与独立视图。**预测＝样本外统计的条件期望估计，推荐＝按您规则筛出的候选池；不把不确定性包装成保证上涨、不构成投资建议。** 75 项断言全过（含真实在线抓取与真实库写入实证）。）
+> 当前版本：**v0.9.39 · 六维度静态审计 + 最小整改版**（主子要求「不跑回测、只读代码/配置/数据，按数据层 / 回测引擎 / 回测-实盘一致性 / 风控与订单 / 可审计性 / 策略资产化六维度逐项给结论」，得出结论**不具备进入动态测试条件**（三条阻断 B1 无订单与风控层 / B2 池子系统性偏差 / B3 回测≠实盘），随后按最小整改顺序一次做完六项：① **配置快照化**——稳定序列化（键排序）+ sha1 指纹，`run_log` 表把每次回测/样本外/稳健性/冻结的「策略参数 + 数据版本 + 软件版本 + 选择模式」绑死，`signal_journal` 增 `config_hash`，回测结果直接内嵌 `configSnapshot`，`diffSnapshots` 可定位差异；② **池子修偏差**——原 `ORDER BY code LIMIT 500` 实测只取到「沪市主板代码段前 500 只」，深市/创业板/科创板一只都进不了样本；改为 `stocks` 表三列（`ipo_date/out_date/list_status`）+ 时点存活过滤 `isAliveAt(asOf)` + 固定种子确定性洗牌 `seededShuffle`（同种子可复现），池子口径 `poolInfo` 随结果返回；③ **回测对齐实盘**——抽出 `technicalScore`（剔除板块轴后归一）+ `rankScoreOf` 作唯一排序键，实盘"按分排 Top-N"与回测"按池序先到先买、95% 满仓"两条链路从此同口径；新增 `selectionMode`（`topN` 默认 / `firstCome` 历史口径仅存档且标注不可实盘复现）；④ **容量约束**——按当日成交量比例上限截断成交股数，`Trade` 增 `qty`，`riskBlockedBuys/capacityCapped/capacityUnknown` 三个计数器如实回报；⑤ **RiskGate 前置**——`src/shared/riskGate.ts` 单票/总仓位/持仓数/单日熔断/容量五道闸门，买入前 `gateBuy` 拦、选股侧 `gatePortfolioExposure` 判组合敞口（超限只追加 caveat、不删候选）；⑥ **订单层**——`orders` + `order_events`（append-only 流水）+ 状态机（submitted→accepted→partiallyFilled→filled/cancelled/rejected，非法迁移拒绝）+ 事件重放重建 + 对账检出不一致，买入强制 100 股整数倍，新增「模拟台账」页（只渲染合法迁移按钮）。**仍不跑回测、不联网、不下真实单；`mode` 恒为 `paper`。** 79 项离线断言全过（含真实库只读列检查）。**本软件是技术形态诊断工具，非投资建议。**）
+>
+> 历史版本：**v0.9.38 · 决策支持 + 真实扩展数据源版**（主子要求「有预测、有推荐、切实可用」并同时落地三任务：① **概率化前瞻**——基于历史样本外统计的条件期望超额 / 胜率 / P25–P75 区间 / 置信度分级 / 样本内→样本外衰减 / 可回溯校准，是统计估计不是价格预言；② **规则化候选清单**——按主子自定义规则（完备度门槛 / 风险红线 / 止损仓位 / 候选池 / TopN）筛出的候选池 Top-N，每项带入选依据、风险项与按计划最大亏损，不是买入指令；③ **真实扩展数据源**——东财直连接入解禁日历(RPT_LIFT_STAGE)/指数日K(push2his)/个股市值(push2 ulist)，新增 3 张表 + 抓取服务 + 未来函数审查（解禁为事前公开日历仅作提示、指数严格 asOf 截断、市值快照标注时点错配），失败如实回传绝不伪造；④ **按行业/规模分组漂移**——行业用 stocks 静态字段、规模用 asOf 当日成交额分位代理（零前视），恒标 replay；⑤ **多只批量体检 CSV** + 前瞻/候选/漂移/批量四类本地 CSV（服务层重算、自带免责、防公式注入、BOM）。新增「决策支持」导航组与独立视图。**预测＝样本外统计的条件期望估计，推荐＝按您规则筛出的候选池；不把不确定性包装成保证上涨、不构成投资建议。** 75 项断言全过（含真实在线抓取与真实库写入实证）。）
 >
 > 历史版本：**v0.9.37 · UI 专业重构版**（主子反馈「界面设计不专业」，按专业量化软件标准重构信息架构与视觉：① **左侧分组侧栏**——原 16 项平铺顶栏按工作流归为 6 组（总览 / 行情观察 / 自选与交易 / 策略研究 / 验证与复盘 / 系统），每项带线性图标 + 中英双行标签 + 悬浮说明 + 当前项左侧强调条，侧栏可折叠并持久化；② **顶部状态栏**——面包屑（分组 > 页面）、数据源芯片（演示/空库/真实）、库内数据截止日、选股结果版本时刻、忙碌脉冲、非投资建议角标，全部接真实 store 字段不摆样子；③ **深色专业终端设计系统**——四级背景分层、三级文字、涨红跌绿铁律、等宽数字对齐、细滚动条、focus-visible 键盘可达、统一 `qp-panel/qp-btn/qp-table/qp-section-title` 组件类，`src/renderer/src/style.css` 从 17 行扩为完整 token 体系。仅重构导航壳与设计系统，**不动任何业务视图算法与数据口径**，历史结果保持可比。50 项静态断言全过 + Chrome headless 眼检两页确认。**本软件是技术形态诊断工具，非投资建议。**）
 >
@@ -39,7 +41,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 
 > 数据说明：首次运行会从公开行情源（腾讯 / 新浪）拉取 A 股日 K 与名单，存于**本机 SQLite，不上传任何数据**。
 
-## 功能总览（v0.9.38）
+## 功能总览（v0.9.39）
 
 ### 行情数据层
 | 能力 | 说明 |
@@ -58,6 +60,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 ### 四大工作台
 | 页面 | 能力 |
 |---|---|
+| **模拟台账 + 留痕查询**（v0.9.39） | 六维度静态审计的三条阻断项里，「无订单与风控层」是最硬的一条：没有订单状态机，就没有可对账的持仓，动态测试会变成「看净值曲线猜发生了什么」。本版补齐：① **订单状态机** `submitted → accepted → partiallyFilled → filled / cancelled / rejected`，`ORDER_TRANSITIONS` 是唯一合法迁移表，非法迁移**投递即拒**、不留脏状态；② **append-only 事件流水** `order_events`，`rebuildFromEvents` 从零重放可还原任意时刻的订单状态，状态不靠"update 覆盖"而是靠事件推导；③ **对账** `reconcileBook` 交叉核对「订单剩余量 / 持仓量 / 成交流水」，检出超额成交、`filled` 但量为 0、孤儿成交等不一致并逐条列明；④ 买入**强制 100 股整数倍**（A 股整手），`mode` 恒为 `paper`（模拟），**不下真实单、不连券商**；⑤ 页面按 `ALLOWED[status]` **只渲染合法迁移按钮**，不可能点出非法状态；同时把 `run_log`（每次回测/样本外/稳健性/冻结的配置指纹 + 数据版本 + 软件版本）放在同页可查，任一结论都能回溯到「哪套参数、哪份数据」。 |
 | **仪表盘** | 选股结果（TOP20）+ 雷达图 + 引擎感知进度 + 陈旧结果提示 |
 | **市场情绪** | 情绪温度计 0–100（涨停占比/涨跌比/连板高度/打板溢价固定权重）+ 30日曲线 + 连板梯队（**交易所严格涨跌停口径**） |
 | **板块 / 行业** | 49 行业涨幅榜（按涨幅/成交额排序）+ 成分股详情（叠加库内行情） |
@@ -100,6 +103,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 - **一键回补≠真实记录 / 进度≠中间结果**（v0.9.33）：五条铁律——① 回补是**按当前策略配置对已发生行情的事后回放**，落库 `source` 在服务层 `replayAndFreeze` 里**写死为 `replay`**，代码层面没有任何把它写成 `live` 的入口（live 只由 `freezeFromResult` 从「屏幕上那批真实结果」产生）；返回体与 UI 明说「不是软件当时真的推荐过，不是真实 track record，不能冒充业绩，更不能当买入依据」，用源码级断言锁死；② 回补取**连续最近 N 个交易日**，越靠近今天越可能未到期，如实给出 `expiryNote`（20 日窗口下末尾 20 日的基准日全部 pending、单列不计入统计），**绝不为让数字好看而剔除**；③ 回补会抬高 replay 占比、稀释真实 live 记录，`dilutionWarning` 直接指引「想看软件真实给过什么，请切仅 live」，呼应 v0.9.30 口径对比；④ 逐窗口进度**只带 `done/total/horizon`**，绝不中途泄露某窗口的超额 / 胜率 / verdict —— 那会诱导看到某个好看窗口就急着下单（p-hacking），完整结果只在全部窗口算完后一次性给出，且断言锁死进度对象只有三个 key；⑤ 两条计算通道（Worker / 主进程退化）透传同一个共享编排回调、`via` 如实标注，导出 CSV 不传回调、不误触发进度；全部功能不预测未来、不构成投资建议、不改动任何冻结记录的收益口径。真实库 69 项断言全过（真起 Worker 3 条 progress + 1 条 ok、回补幂等 15/0 → 0/15、最近 5 日全部 pending）。
 - **配置对比≠调参优化器 / 批次体检≠收益对比**（v0.9.34）：六条铁律——① 配置对比对**同一批历史交易日**回放，IPC 契约**不接受 `configs`，用户不能自由调参**（三组配置由服务层硬编码：当前 / 全默认 / 单策略基线），产品形态上就不给「参数旋钮」；按输入序输出、绝不按超额重排，返回体无任何 `bestConfig / optimal / rank / recommended / winner` 字段，caveat 点破「在同一批已发生行情上挑最高超额配置 = 数据窥探(p-hacking) / 参数过拟合、样本外几乎必然失效；结论随配置漂移恰恰说明记分卡对参数敏感、不能当稳定证据」；② 恒标 `replay`（`source` 类型 + 文案双重锁死）、**纯内存不落库**：信号只在内存里参与复盘，`signal_journal` 计数前后不变（真实库 `26 = 26` 断言），绝不稀释真实 live 记录；③ 保守一致性三态 `insufficient`（任一组样本 <30 条一票否决）/ `drifting` / `consistent`（标签仍写「不等于未来能复制」、绝不给绿灯）；④ 整段在 Worker 内一次读池、多配置×多 asOf 切片，三组各自独立策略实例（防 `setConfig` 串味）、共用同一份 `computeFacts`（含跨组共享 FactCaches）+ 同一个 `buildSignalJournalReview`，口径与主记分卡零漂移；Worker-only、失败/超时如实报错、绝不伪造样本；⑤ 冻结批次口径体检按 `capturedAt` 分段，**只给数据质量提示**（条数 / 到期 / pending / invalid / 冻结价偏差 / live·replay 构成 / asOf 覆盖 + 建议重拉数据等 flags），**绝不产出超额 / 胜率 / 结论 / 排名、绝不改动记分卡任何一个收益数字**，零 IO 挂在返回体上、服务层 / IPC / Worker 全部零改动；⑥ 两个能力全部事后统计、不预测未来、不构成投资建议。真实库 66 项断言全过（真起 Worker 跑通 `configComparison`、固定序 + 一票否决、批次体检无任何收益字段）。
 - **预测≠预言 / 推荐≠买入指令 / 候选≠收益排名**（v0.9.38）：主子明确要求「有预测、有推荐」，本版正面落地，但用专业量化经得起实盘检验的形态：预测是**基于样本外历史统计的条件期望估计**（给点估计、P25–P75 区间、胜率、置信度分级、样本内外衰减、可回溯校准），绝不写成「明天涨到几块 / 保证盈利」；推荐是**按主子自定义规则筛出的候选池**，排序只是规则命中程度，不是收益排名、不是买入优先级。**唯一不做的，是把不确定性包装成保证上涨的假承诺**——这对真金白银没好处。扩展数据（解禁/指数/市值）失败如实回传、绝不伪造；「未核验 ≠ 无风险」；市值快照存在时点错配，绝不用于历史分组收益。
+- **审计通过≠可以实盘 / 补齐订单层≠能下单**（v0.9.39）：六维度静态审计的结论是**不具备进入动态测试条件**，本版只做最小整改、不宣称「问题已解决」。五条铁律——① **样本仍不完美**：`stocks` 的 `ipo_date/out_date` 依赖抓取器 `--include-delisted` 回填，未回填时 `isAliveAt` 保守放行（宁可留着也不凭猜测删样本），幸存者偏差只是**减弱**不是消除；② **确定性洗牌只解决「只取沪市代码段前 N 只」，不解决抽样代表性**：500 只样本跑出来的结论不能外推成全市场，`poolInfo.note` 把种子与口径随结果一起返回，就是为了让人能质疑它；③ **`firstCome` 模式保留但明确标注「不可实盘复现」**——它按池序先到先买、95% 满仓，实盘是按分排 Top-N，两者不可比，历史结果不要拿来跟新结果比高低；④ **RiskGate 是硬约束不是投资建议**：单票 10% / 总仓位 60% / 持仓 6 只 / 单日熔断 3% 都是可改的默认值，闸门只保证「不会超限下单」，不保证「限内就安全」；⑤ **订单层恒为 `paper`**：`orders` / `order_events` 只落本机 SQLite、不连券商、不发真实委托，`reconcileBook` 对的是「自己记的账」和「自己记的成交」，不是券商对账单——真正的实盘对账（成交回报、废单、部分成交、T+1 可用量）**未实现**。**本版仍不跑回测、不联网拉行情、不产生任何买卖建议。**
 - **界面专业≠结论可靠**（v0.9.37）：UI 重构只改善「信息架构与视觉表达」，**不改变任何策略算法、评分口径、数据范围或诚实边界**。侧栏分组只是功能入口归类，不代表「按此顺序操作就能赚钱」；顶栏数据源/数据日期/结果版本芯片接真实字段，**演示数据会显性标红提示**，绝不把 mock 数据伪装成真实行情；「非投资建议」角标常驻顶栏。无论界面多专业，本软件仍是技术形态诊断工具，不预测未来、不输出买卖建议、不构成投资建议。
 - **数据覆盖声明≠风险已排除 / 月度漂移≠择时信号 / CSV 导出≠推荐清单**（v0.9.36）：三条新铁律——① 体检里「本地无解禁日历 / 无指数序列」只作 `coverage:true` 的 **info 级声明**，明确「未核验 ≠ 无风险，请自行到交易所 / 行情软件核对」，绝不编造解禁日或指数点位冒充已算出的风险；新增的跳空 / 高点 / 涨停频率均只用本地日 K 可验证字段，只陈述事实不推断涨跌。② 历史对照自然月分组是**事后看分布漂移**，月度差异混合市场风格与行情阶段，不能归因于策略、更不是「按某月买」的择时信号，恒为 replay 事后重建。③ 导出的 CSV 文件会脱离 UI 被转发，因此**服务层重算后写盘**（前端传来的结果对象不被信任，防篡改免责）、自带完整免责与口径、复用 `csvCell` 防公式注入（文本以 `=+-@tab CR` 开头前置单引号）、数字用原始小数便于复核；导出的不是「买入清单」。真实库 55 项断言全过；仍不预测、不构成投资建议。
 - **参数合理≠能选出会涨的股票 / 入场体检≠买入建议**（v0.9.35）：五条铁律——① 参数治理只保证「**定义自洽、口径统一、没有无效旋钮**」，默认值来自常见经验值而**非最优解**；历史已证同一批行情上调参看着更准＝数据窥探/过拟合，样本外几乎必然失效，v0.9.34 的配置对比正是用来观察「结论会不会随配置漂移」而非挑最优。② 评分量纲统一为 7 因子形态完备度（0-100），是**技术形态打分**不是收益率/胜率/买入信号；移除了海龟「涨幅×200」与均线策略手写加分两种异质量纲。③ 入场体检输出的字段被类型层禁止出现 `signal/recommend/shouldBuy/suitable/verdict/rank/targetPrice`；风险红线只列 ST、流动性、波动、乖离、一字板不可成交、数据不足等**本地可验证事实**，不做未来推断；止损/仓位/持有天数由用户自设，软件只算「若触发最大亏损占资金多少」，不保证止损能成交。④ 历史同类样本对照复用主记分卡 `computeReview` 口径，样本内/外按 asOf 时间顺序切分并**明说不是真独立样本外**，附幸存者偏差、不含费用、T+1 不可成交、replay≠真实推荐的 caveats；样本少于 30 不暗示「够用了」。⑤ 全链路不预测未来、不构成投资建议；**没有任何功能能选出「真正适合入场」的股票**——入场是否合适取决于买入之后的价格，属于未来，任何声称能做到的都是误导。真实库 129 项断言全过（含体检不含买卖字段、asOf 截断无未来函数、真实个股 sh.600814 体检完备度 53/风险 1 条）。
@@ -113,12 +117,12 @@ quantpilot/
 │   ├── main/                # Electron 主进程（Node/TS）
 │   │   ├── ipc-router/      # 类型安全 IPC 统一注册（禁止裸 ipcMain.on）
 │   │   ├── workers/         # strategyWorker(worker_threads 计算线程) + protocol(通信协议)
-│   │   ├── services/        # dataService(含 journalQuery 句柄暴露) / strategyService / schedulerService(定时选股+收盘自动冻结) / computeService(Worker调度+可选进度回调) / sectorService(板块) / billboardService(龙虎榜·东财) / resonanceService(共振排行·缓存) / walkForwardService(样本外检验·缓存) / paramRobustnessService(热力图·缓存) / strategyHealthService(健康度·只读缓存汇总) / signalJournalService(信号日志·冻结/重放/v0.9.33 一键回补[诊断入口]/v0.9.34 配置快照对比[三组预设·纯内存不落库]/复盘/自动冻结/状态/窗口敏感度[Worker优先+主进程退化+逐窗口进度]/CSV/全窗口CSV)
+│   │   ├── services/        # dataService(含 journalQuery 句柄暴露) / strategyService / schedulerService(定时选股+收盘自动冻结) / computeService(Worker调度+可选进度回调) / sectorService(板块) / billboardService(龙虎榜·东财) / resonanceService(共振排行·缓存) / walkForwardService(样本外检验·缓存) / paramRobustnessService(热力图·缓存) / strategyHealthService(健康度·只读缓存汇总) / signalJournalService(信号日志·冻结/重放/v0.9.33 一键回补[诊断入口]/v0.9.34 配置快照对比[三组预设·纯内存不落库]/复盘/自动冻结/状态/窗口敏感度[Worker优先+主进程退化+逐窗口进度]/CSV/全窗口CSV) / orderService(v0.9.39 模拟台账：订单CRUD+状态机迁移+对账，mode 恒 paper) / runLog(v0.9.39 配置快照留痕持久化，失败不抛)
 │   │   └── main.ts
 │   ├── preload/             # contextBridge 暴露 quantApi
 │   ├── renderer/            # Vue3 渲染进程
 │   │   └── src/
-│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / ResonanceRank(共振排行) / Watchlist(我的自选) / StrategyConfig(v0.9.35 参数治理：只渲染生效参数+帮助图标+百分比/亿元显示+实时校验+诚实护栏) / Backtest / WalkForward(样本外检验) / ParamRobustness(参数稳健性) / StrategyHealth(健康度总览) / SignalJournal(信号日志与事后复盘·含滚动记分卡 / 口径对比 / 窗口敏感度[计算通道标注+逐窗口进度] / CSV 导出 / 全窗口 CSV 导出 / v0.9.33 一键回补[诊断入口] / v0.9.34 配置快照对比[三组预设] + 冻结批次口径体检[纯数据质量提示]) / EntryCheck(v0.9.35 入场前体检 + 历史同类样本对照·非买卖建议；v0.9.36 增加数据覆盖声明分区 + 自然月分布表 + 两处本地 CSV 导出按钮) / DecisionSupport(v0.9.38 概率化前瞻+规则化候选+分组漂移+批量CSV·非买入指令) / StockDetail / Settings / About
+│   │       ├── views/       # Dashboard / Market(A股行情) / LimitUp(涨停池) / Sentiment(市场情绪) / Sectors(板块) / ResonanceRank(共振排行) / Watchlist(我的自选) / Orders(v0.9.39 模拟台账：建单+状态机按钮只渲染合法迁移+对账+run_log 留痕查询) / StrategyConfig(v0.9.35 参数治理：只渲染生效参数+帮助图标+百分比/亿元显示+实时校验+诚实护栏) / Backtest / WalkForward(样本外检验) / ParamRobustness(参数稳健性) / StrategyHealth(健康度总览) / SignalJournal(信号日志与事后复盘·含滚动记分卡 / 口径对比 / 窗口敏感度[计算通道标注+逐窗口进度] / CSV 导出 / 全窗口 CSV 导出 / v0.9.33 一键回补[诊断入口] / v0.9.34 配置快照对比[三组预设] + 冻结批次口径体检[纯数据质量提示]) / EntryCheck(v0.9.35 入场前体检 + 历史同类样本对照·非买卖建议；v0.9.36 增加数据覆盖声明分区 + 自然月分布表 + 两处本地 CSV 导出按钮) / DecisionSupport(v0.9.38 概率化前瞻+规则化候选+分组漂移+批量CSV·非买入指令) / StockDetail / Settings / About
 │   │       ├── App.vue      # v0.9.37 UI 重构（v0.9.38 扩为 7 组）：左侧分组折叠侧栏 + 顶部面包屑/真实状态芯片 + 内容区；关于页仍 fullscreen 独占
 │   │       ├── style.css    # v0.9.37 深色专业终端设计系统：四级背景/三级文字 token、涨红跌绿、等宽数字、细滚动条、focus-visible、qp-* 组件类
 │   │       ├── config/navigation.ts # v0.9.38 导航信息架构单一真源：17 项归 7 组（新增「决策支持」），groupOf/activeItemOf 处理动态路由
@@ -128,14 +132,15 @@ quantpilot/
 │   │       ├── api/         # 类型安全 quantApi 封装
 │   │       └── routers/
 │   └── shared/              # 主/渲染进程共享（禁止 any）
-│       ├── types/           # stock / signal / strategy / backtest / ipc / scheduler / entryCheck / decision / signalJournal
+│       ├── types/           # stock / signal / strategy / backtest / ipc / scheduler / entryCheck / decision / signalJournal / audit(v0.9.39 配置快照与池子口径) / order(v0.9.39 订单与对账)
+│       ├── riskGate.ts      # v0.9.39 前置风控闸门（单票/总仓位/持仓数/单日熔断/容量；纯函数零 IO，回测与选股共用同一份）
 │       ├── reportCore.ts    # 回测报告分析维度（纯函数，主/渲染进程共用）
 │       └── constants/       # channels / strategies(STRATEGY_LABELS 全名 + STRATEGY_SHORT 中文短名)
 ├── strategy/                # 策略引擎（与 Electron 解耦，可独立 Node 运行）
 │   ├── StrategyBase.ts      # 抽象基类：generateSignal + score + backtest
 │   ├── indicators.ts        # MA/EMA/高点/低点/DMI(±DI,ADX)/量比/涨跌停/重采样
 │   ├── scoring.ts           # 7 因子评分分解（板块轴支持真实板块涨幅注入）
-│   ├── backtest.ts          # 通用回测器（T+1/手续费/滑点/止损/止盈，无未来函数）
+│   ├── backtest.ts          # 通用回测器（T+1/手续费/滑点/止损/止盈，无未来函数）；v0.9.39 买入前过 RiskGate + 容量上限截断 + topN/firstCome 两种选择模式 + 结果内嵌配置快照与池子口径
 │   ├── limitup.ts           # 涨停池（连板/N天M板，严格涨跌停口径）
 │   ├── sentiment.ts         # 市场情绪看板（涨跌停/连板/情绪温度）
 │   ├── chip.ts              # 筹码分布估算（v0.9.21：三角分布+换手衰减，纯 TS 可单测）
@@ -156,6 +161,9 @@ quantpilot/
 │   ├── screening.ts         # v0.9.38 规则化候选清单纯函数：按主子自定义规则过滤/排序/TopN，每项带入选依据、风险条数、按计划最大亏损。rank 只是清单序号、非买入优先级；零 IO
 │   ├── drift.ts             # v0.9.38 行业/规模分组漂移纯函数：基于 review.rows 逐行 code+excess，capTierOf(code,asOf) 用信号发生日成交额分位代理（零前视）。恒标 replay、非择时；零 IO
 │   ├── strategyParamRules.ts(v0.9.35, src/shared/) # 参数校验与死参数清理：范围/0值/交叉约束 + sanitize，前后端共用、零 IO
+│   ├── configSnapshot.ts    # v0.9.39 配置快照与稳定指纹：键排序序列化 + sha1 截断（非安全用途）+ 差异定位。零 IO 可单测
+│   ├── universe.ts          # v0.9.39 时点存活池：isAliveAt(asOf) 判上市/退市、mulberry32+Fisher-Yates 确定性洗牌（同种子同样本）、字段缺失时保守放行。零 IO
+│   ├── orderMachine.ts      # v0.9.39 订单状态机：唯一合法迁移表 + 事件重放重建 + 对账检出不一致。纯函数零 IO，服务层与验证脚本共用同一份
 │   ├── journalCsv.ts        # 本地 CSV 导出纯函数（v0.9.31 csvCell 防注入 + buildJournalCsv 记分卡/明细；v0.9.32 buildWindowSensitivityCsv 全窗口结果自带口径与免责，零 IO 可单测）
 │   ├── sentiment.ts         # 市场情绪（情绪温度/涨跌家数/连板分布，纯本地算）
 │   ├── xlsx.ts              # 零依赖 xlsx 生成器（手写 ZIP+XML，供回测导出）
@@ -169,12 +177,14 @@ quantpilot/
 │   ├── registry.ts          # 策略注册表（统一返回全部策略实例）
 │   ├── report.ts            # 回测报告（JSON + HTML；分析维度已抽到 shared/reportCore）
 │   ├── mockData.ts          # 可复现合成数据（离线兜底，含拟真公司名池）
-│   └── dbPool.ts            # Worker 直连 SQLite 流式取池（免结构化克隆整池）
+│   └── dbPool.ts            # Worker 直连 SQLite 流式取池（免结构化克隆整池）；v0.9.39 取池改为「时点存活过滤 + 固定种子确定性洗牌 + 代码分块 IN」，不再按 ORDER BY code 截断（原写法实测只取到沪市主板代码段）
 ├── python/
-│   ├── baostock_fetcher.py  # [dev 仅保留] 旧 Python/baostock 实验引擎；安装包已不再附带，默认走 Node 内置源
+│   ├── baostock_fetcher.py  # [dev 仅保留] 旧 Python/baostock 实验引擎；安装包已不再附带，默认走 Node 内置源。v0.9.39 增 --include-delisted 回填退市股 + stocks 三列（ipo/out/status）+ 老库迁移
 │   └── requirements.txt
 ├── docs/
-│   └── USER_GUIDE.md        # 用户使用文档（面向最终用户）
+│   ├── USER_GUIDE.md        # 用户使用文档（面向最终用户）
+│   ├── AUDIT_STATIC_2026-12-01.md # v0.9.39 六维度静态审计报告（数据层/回测引擎/回测-实盘一致性/风控与订单/可审计性/策略资产化，逐项结论+文件行号证据+最小整改顺序）
+│   └── AUDIT_2026-11-29.md  # 各版本审计与修复全记录（第二十章为 v0.9.39）
 ├── data/
 │   ├── *.db                 # SQLite 行情库（运行时生成）
 │   ├── reports/             # 回测报告（JSON + HTML，phase2-demo 产出）

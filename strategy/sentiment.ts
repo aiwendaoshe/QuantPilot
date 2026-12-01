@@ -17,7 +17,7 @@
 import type { Database } from 'better-sqlite3';
 import type { DailyBar } from '../src/shared/types/stock';
 import type { SentimentResult, SentimentSnapshot, SentimentLevel } from '../src/shared/types/ipc';
-import { streamSeries, screeningSql, clampPool, POOL_HARD_CAP } from './dbPool';
+import { scanPool, clampPool, POOL_HARD_CAP } from './dbPool';
 import { isLimitUpStrict, isLimitDownStrict, limitUpRatio } from './indicators';
 
 /** 历史曲线默认回看天数 */
@@ -125,11 +125,9 @@ export function computeSentiment(
   /** 涨停日 -> 该日涨停的 code 集合（供昨日涨停今表现） */
   const luCodesByDate = new Map<string, Set<string>>();
 
-  const scan = screeningSql(asOf);
-  streamSeries(
+  scanPool(
     db,
-    scan.sql,
-    scan.params(cap),
+    { cap, asOf, order: 'desc', recentBars: SENTIMENT_WINDOW_BARS },
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // 升序
       for (let i = 0; i < bars.length; i++) {
@@ -156,7 +154,6 @@ export function computeSentiment(
         pctIndex.set(`${meta.code}|${bar.date}`, c.pct);
       }
     },
-    SENTIMENT_WINDOW_BARS,
   );
 
   const dates = [...byDate.keys()].sort(); // 升序

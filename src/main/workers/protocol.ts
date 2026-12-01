@@ -58,6 +58,9 @@ export interface BacktestPayload {
   configs?: StrategyConfig[];
   options: BacktestOptions;
   range?: { startDate: string; endDate: string };
+  /** v0.9.39 审计留痕：软件版本 + 数据版本，供 Worker 组装配置快照（Worker 无 electron app 模块） */
+  appVersion?: string;
+  dataVersion?: string;
   /** 兜底/测试用：主进程已读好的池 */
   pool?: StockSeries[];
 }

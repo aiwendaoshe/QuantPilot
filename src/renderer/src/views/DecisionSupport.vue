@@ -374,6 +374,14 @@ onMounted(async () => {
         <div class="flex items-center justify-between gap-3 flex-wrap text-[11px]">
           <div class="text-gray-400">{{ screening.poolNote }}</div>
           <div class="num text-gray-300">扫描 <b>{{ screening.scanned }}</b> · 命中 <b class="text-accent">{{ screening.passed }}</b> · 淘汰 <b>{{ screening.rejected }}</b> · 输出 <b>{{ screening.candidates.length }}</b></div>
+          <!-- v0.9.39 组合级风控：与回测同一套 RiskGate，只提示不删候选 -->
+          <div class="mt-1 rounded border px-2 py-1 text-[11px]"
+               :class="screening.riskGate.allowed ? 'border-edge text-gray-400' : 'border-warn/40 bg-warn/5 text-warn'">
+            组合敞口：{{ screening.riskGate.reason }}
+            <span class="text-gray-500">（总仓位上限 {{ (screening.riskGate.limits.maxTotalPct * 100).toFixed(0) }}% ·
+              单票上限 {{ (screening.riskGate.limits.maxSinglePct * 100).toFixed(0) }}% ·
+              持仓上限 {{ screening.riskGate.limits.maxPositions }} 笔）</span>
+          </div>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full text-[11px] border-collapse">

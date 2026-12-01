@@ -1,4 +1,6 @@
 import type { StrategyId } from './signal';
+import type { ConfigSnapshot, PoolInfo } from './audit';
+import type { RiskLimits } from '../riskGate';
 
 /** 单笔成交记录 */
 export interface Trade {
@@ -7,6 +9,8 @@ export interface Trade {
   name: string;
   entryDate: string;
   entryPrice: number;
+  /** 成交股数（v0.9.39：审计需要「这笔到底下了多大仓」，此前只有价格与盈亏，复算不出仓位） */
+  qty: number;
   exitDate: string;
   exitPrice: number;
   pnlPct: number; // 收益率（含双边佣金/滑点/卖出印花税）
@@ -34,6 +38,20 @@ export interface BacktestOptions {
   holdDays: number; // 最长持仓天数
   /** 涨跌停不可成交建模，默认 true。审计修复：涨停买不进、跌停卖不出 */
   respectLimitUpDown?: boolean;
+  /**
+   * 选择模式（v0.9.39，静态审计维度 3 的整改）。缺省 = topN（与实盘一致）。
+   *  - topN：当日信号按评分降序，受单票仓位/持仓上限/总仓位/容量约束；
+   *  - firstCome：历史口径（按池序先到先买、单票 95% 现金）——结果 notes 会明确标注「不可实盘复现」。
+   */
+  selectionMode?: 'firstCome' | 'topN';
+  /** topN 模式下单票占当前权益比例，默认取 riskLimits.maxSinglePct（0.1） */
+  positionPct?: number;
+  /** 持仓笔数上限，默认取 riskLimits.maxPositions */
+  maxPositions?: number;
+  /** 容量约束：单笔不超过当日成交量的该比例（0.05 = 5%；0 = 关闭） */
+  maxVolumePct?: number;
+  /** 前置风控参数（独立于策略配置，默认 DEFAULT_RISK_LIMITS） */
+  riskLimits?: RiskLimits;
 }
 
 /** 回测结果 */
@@ -56,6 +74,18 @@ export interface BacktestResult {
   unfillableBuys: number;
   /** 因跌停封板顺延卖出的次数 */
   blockedSells: number;
+  /** v0.9.39：被前置风控（单票/总仓位/持仓数/单日熔断）拦下的买入次数 */
+  riskBlockedBuys: number;
+  /** v0.9.39：因「不超过当日成交量 X%」被缩量的买入次数 */
+  capacityCapped: number;
+  /** v0.9.39：实际使用的选择模式（firstCome = 历史口径，不可实盘复现） */
+  selectionMode: 'firstCome' | 'topN';
+  /** v0.9.39：本次实际生效的风控上限（原样回传，供 UI 显示） */
+  riskLimits: RiskLimits;
+  /** v0.9.39：配置快照（策略参数 + 数据版本 + 指纹）；缺省表示调用方未提供 */
+  configSnapshot?: ConfigSnapshot;
+  /** v0.9.39：池子口径（样本从哪来、抽了多少、是否时点过滤） */
+  poolInfo?: PoolInfo;
   /** 口径提示（T+1/涨跌停建模/qfq 复权披露），UI 原样展示 */
   notes: string[];
 }

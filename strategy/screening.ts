@@ -6,6 +6,7 @@ import type {
   CapTier,
 } from '../src/shared/types/decision';
 import { SCREENING_DISCLAIMER, CAP_TIER_LABEL } from '../src/shared/types/decision';
+import { DEFAULT_RISK_LIMITS, gatePortfolioExposure, sanitizeRiskLimits } from '../src/shared/riskGate';
 
 /**
  * 规则化候选清单（v0.9.38）——纯函数，零 IO。
@@ -104,6 +105,18 @@ export function screenCandidates(
     '候选池恒为本地库数据的事后计算，非实时行情；不含手续费、滑点，未按 T+1 不可成交过滤。',
   ];
 
+  // v0.9.39：组合级敞口判定 —— 与回测同一套 RiskGate，把「N 只 × 单票仓位」这个乘法摆明白。
+  // 注意：判定为「超限」不会删除候选，也不会改排序；它只是如实告诉你这张清单整体超出你设的总仓位上限。
+  const limits = sanitizeRiskLimits(rules.riskLimits ?? DEFAULT_RISK_LIMITS);
+  const exposure = gatePortfolioExposure({
+    count: candidates.length,
+    positionPct: plan.positionPct,
+    limits,
+  });
+  if (!exposure.allowed) {
+    caveats.push(`组合敞口提示：${exposure.reason}（清单不给删减建议，由您自己决定取几只）`);
+  }
+
   return {
     generatedAt: generatedAt.toISOString(),
     asOf,
@@ -114,6 +127,7 @@ export function screenCandidates(
     passed: passed.length,
     rejected,
     poolNote,
+    riskGate: { limits, plannedExposure: exposure.plannedExposure, allowed: exposure.allowed, reason: exposure.reason },
     caveats,
     disclaimer: SCREENING_DISCLAIMER,
   };

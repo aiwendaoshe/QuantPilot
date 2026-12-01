@@ -4,6 +4,9 @@ import { dataService } from './dataService';
 import { buildStrategies } from './strategyService';
 import { computeParamRobustness } from '../../../strategy/paramRobustness';
 import { loadBacktestPool, openPoolDb } from '../../../strategy/dbPool';
+import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
+import { persistRunLog } from './runLog';
+import { getAppInfo } from '../appInfo';
 import type { StrategyId } from '../../shared/types/signal';
 import type {
   ParamRobustnessConfig,
@@ -70,6 +73,20 @@ async function run(req: {
     if (cache?.key === key) return cache.result;
     const result = await compute(req.strategyId, req.config);
     cache = { key, result };
+    // v0.9.39：稳健性网格同样留痕（哪套配置、哪批数据、结论档位）
+    const st = dataService.getStatus();
+    persistRunLog(
+      'paramRobustness',
+      buildConfigSnapshot({
+        configs: buildStrategies().map((s) => s.getConfig()),
+        strategyId: req.strategyId,
+        dataVersion: dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit }),
+        appVersion: getAppInfo().version,
+        selectionMode: null,
+      }),
+      req.strategyId,
+      { cells: result.cells.length, verdict: result.verdict, xAxis: result.xAxis.key, yAxis: result.yAxis.key },
+    );
     return result;
   })().finally(() => {
     running = null;
