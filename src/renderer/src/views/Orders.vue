@@ -318,6 +318,15 @@ onMounted(load);
         </h2>
         <div class="flex items-center gap-2 text-[11px] text-muted">
           <span v-if="readyWarns.length" class="text-warn">{{ readyWarns.length }} 项知情</span>
+          <span
+            v-if="readiness && readiness.probeVia"
+            :class="readiness.probeVia === 'worker' ? 'text-positive' : 'text-warn'"
+            :title="readiness.probeVia === 'worker'
+              ? '探针跑在计算线程，主进程不阻塞'
+              : 'Worker 不可用，已回退主进程同步计算（期间窗口事件会迟滞）'"
+          >
+            探针：{{ readiness.probeVia === 'worker' ? '计算线程' : '主进程兜底' }}
+          </span>
           <span v-if="readiness">检查于 {{ readiness.checkedAt.slice(0, 19).replace('T', ' ') }}</span>
           <button class="btn" :disabled="busy || probing" @click="load">重新检查</button>
           <button class="btn" :disabled="busy || probing" @click="probe">
@@ -328,7 +337,7 @@ onMounted(load);
       <p class="text-[11px] text-muted mt-1 leading-relaxed max-w-4xl">
         八条判据全部<strong class="text-gray-300">在真实库上现算</strong>（行数／台账流水／留痕摘要），不读源码也不做主观判断：
         任一项 fail 即判定「不具备动态测试条件」。源码级不变量（回测与实盘共用同一排序键、每笔买入必过闸门）
-        由 <span class="font-num">_smoke/verify-readiness-v0940.mjs</span> 断言，不在本页自证。
+        由 <span class="font-num">_smoke/verify-v0941.mjs</span> 断言，不在本页自证。
       </p>
       <ul v-if="readiness" class="mt-2 grid grid-cols-1 xl:grid-cols-2 gap-2">
         <li v-for="it in readiness.items" :key="it.id" class="border border-edgeSoft rounded px-2 py-1.5 bg-panel/60">

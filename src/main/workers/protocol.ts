@@ -190,6 +190,30 @@ export interface ConfigComparisonPayload {
   topN?: number;
 }
 
+/**
+ * 动态测试就绪「现场探针」载荷（v0.9.41）。
+ *
+ * 为什么下放 Worker：探针要跑一次**真实的完整回测**（120 只池 × 最近 120 个交易日，
+ * 常态 30~60 秒）。v0.9.40 时它在主进程同步跑，期间窗口事件迟滞 —— 用一次卡顿换一次举证，
+ * 属于能改就该改的取舍。下放计算线程后主进程只等结果，渲染进程照常可交互。
+ *
+ * 三条克制（与主进程兜底路径完全一致，不因换了线程就放宽）：
+ *  ① 池上限 120、区间最近 120 个交易日 —— 目的是验证状态机，不是求收益；
+ *  ② 策略固定 maBullish、参数固定，**不允许调用方挑一个跑得好看的配置来自证**；
+ *  ③ 结果只用于台账自校验，不写入任何「业绩」类字段。
+ */
+export interface ReadinessProbePayload {
+  kind: 'readinessProbe';
+  dbPath: string;
+  /** 池上限（默认 120） */
+  limit?: number;
+  /** 回测区间长度（交易日，默认 120） */
+  recentDays?: number;
+  /** 软件版本 / 数据版本（Worker 无 electron app 模块，由主进程算好传入） */
+  appVersion?: string;
+  dataVersion?: string;
+}
+
 export type WorkerPayload =
   | ScreenerPayload
   | BacktestPayload
@@ -200,7 +224,8 @@ export type WorkerPayload =
   | ParamRobustnessPayload
   | JournalReplayPayload
   | WindowSensitivityPayload
-  | ConfigComparisonPayload;
+  | ConfigComparisonPayload
+  | ReadinessProbePayload;
 
 export type WorkerRequest = WorkerPayload & { id: number };
 
@@ -214,6 +239,7 @@ export type WorkerResponse =
   | { kind: 'paramRobustness'; id: number; ok: true; result: ParamRobustnessResult }
   | { kind: 'windowSensitivity'; id: number; ok: true; result: WindowSensitivity }
   | { kind: 'configComparison'; id: number; ok: true; result: ConfigComparison }
+  | { kind: 'readinessProbe'; id: number; ok: true; result: BacktestResult }
   | {
       kind: 'journalReplay';
       id: number;

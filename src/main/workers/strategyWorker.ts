@@ -41,6 +41,7 @@ import {
 } from '../../../strategy/dbPool';
 import type { Signal } from '../../../src/shared/types/signal';
 import type { StockMeta, StockSeries } from '../../../src/shared/types/stock';
+import type { BacktestOptions, BacktestResult } from '../../../src/shared/types/backtest';
 import type {
   LimitUpPoolResult,
   LimitUpRow,
@@ -416,8 +417,56 @@ function handleConfigComparison(
   });
 }
 
+/**
+ * 动态测试就绪「现场探针」（v0.9.41）：在计算线程里跑一次真实完整回测，
+ * 把订单台账（含事件重放自校验结果）回传主进程落 run_log。
+ *
+ * 与主进程兜底路径 `runProbeInMain` 的口径必须一字不差：
+ * 同一只策略（maBullish）、同一套固定参数、同一个池上限与区间长度。
+ * 差别只在“在哪个线程算”，绝不在“算什么”。
+ */
+function handleReadinessProbe(req: Extract<WorkerRequest, { kind: 'readinessProbe' }>): BacktestResult {
+  const probeLimit = Math.max(1, Math.floor(Number(req.limit ?? 120)));
+  const probeDays = Math.max(20, Math.floor(Number(req.recentDays ?? 120)));
+  const strat = allStrategies().find((s) => s.id === 'maBullish');
+  if (!strat) throw new Error('探针需要 maBullish 策略，但策略注册表里没有它');
+  const db = openPoolDb(req.dbPath);
+  const loaded = loadBacktestPoolWithInfo(db, probeLimit);
+  const dates = [...new Set(loaded.pool.flatMap((s) => s.bars.map((b) => b.date)))].sort();
+  const startDate = dates[Math.max(0, dates.length - probeDays)] ?? '';
+  const endDate = dates[dates.length - 1] ?? '';
+  if (!startDate || !endDate) throw new Error('本地没有可用日 K，无法执行探针');
+  const options: BacktestOptions = {
+    initialCapital: 100000,
+    commissionRate: 0.00025,
+    slippage: 0.001,
+    stopLossPct: 0.07,
+    takeProfitPct: 0,
+    tPlusOne: true,
+    holdDays: 8,
+    selectionMode: 'topN',
+    positionPct: 0.1,
+    maxPositions: 6,
+    maxVolumePct: 0.05,
+  };
+  const configSnapshot = buildConfigSnapshot({
+    configs: [{ id: 'maBullish', enabled: true, params: strat.getConfig().params }],
+    strategyId: 'maBullish',
+    dataVersion: req.dataVersion ?? 'unknown',
+    appVersion: req.appVersion ?? 'unknown',
+    selectionMode: 'topN',
+  });
+  return runBacktest(strat, loaded.pool, options, { startDate, endDate }, {
+    configSnapshot,
+    poolInfo: loaded.info,
+  });
+}
+
 function handle(req: WorkerRequest): WorkerResponse {
   try {
+    if (req.kind === 'readinessProbe') {
+      return { kind: 'readinessProbe', id: req.id, ok: true, result: handleReadinessProbe(req) };
+    }
     if (req.kind === 'windowSensitivity') {
       return {
         kind: 'windowSensitivity',

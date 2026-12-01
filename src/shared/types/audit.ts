@@ -114,5 +114,11 @@ export interface ReadinessReport {
   blockers: string[];
   /** 知情项（warn） */
   warns: string[];
+  /**
+   * v0.9.41：最近一次现场探针跑在哪个线程。
+   * `worker` = 计算线程（主进程不阻塞）；`main` = Worker 不可用时的兜底（会短暂阻塞窗口事件）；
+   * `null` = 本次会话还没跑过探针。
+   */
+  probeVia?: 'worker' | 'main' | null;
   note: string;
 }

@@ -47,14 +47,56 @@ export interface BacktestContext {
 //       现在每笔成交/拒绝都落成「订单 + append-only 事件」，状态由 orderMachine.applyEvent 推进，
 //       收尾用 rebuildFromEvents 从零重放自校验 —— 回测＝一次快速重放的模拟台账，
 //       与实盘台账共用同一套状态机（出问题用同一套办法复算）。
+// 审计修复 2026-12-01（第三轮，v0.9.41：退市前成交建模 —— 历史收益仍偏乐观的主要来源）：
+//  P0-5 「数据结束」被一律当成「可以按收盘价平仓」：真实世界里退市股最后那根 K 线
+//       往往是一字跌停（收盘=最低），那天根本卖不掉，而原实现恰好在这一分支**跳过跌停检查**
+//       直接用收盘价强平 —— 等于给了一个不可能成交的退出价。
+//       现在：识别「数据结束于退市日附近」的已退市标的 → 退市前 N 个交易日视为退市整理期 →
+//       ① 整理期内禁止建新仓（拦下并留痕，不制造假成交）；
+//       ② 整理期内单日可卖量 ≤ 当日成交量 × 比例（流动性枯竭，卖不完就顺延）；
+//       ③ 整理期末仍跌停封死 → 按最后可得收盘价**强制清算**，但必须计入 `delistForcedExits`
+//          并在 notes 里写明「这是最乐观假设，真实退市后残值远低于此」。
+//       另修一处台账隐患：末根建仓受 T+1 限制无法在循环内平仓时，收尾兜底结算，
+//       否则「买入股数 ≠ 卖出股数」会让 verifyLedger 静默失败。
 
 const DEFAULT_STAMP_TAX = 0.001;
 const DEFAULT_MIN_COMMISSION = 5;
 /** 止损额外滑点：日线无法还原日内路径，对理想止损价加一层惩罚，保守估计 */
 const STOP_EXTRA_SLIP = 0.002;
 
+/**
+ * 退市整理期长度（交易日）。
+ * 2020 年退市新规后，沪深主板 / 创业板 / 科创板的退市整理期均为 15 个交易日
+ * （此前主板为 30 个）。这里默认 15 并允许 `options.delistTailDays` 覆盖；
+ * 宁可少判也不多判 —— 把正常下跌误当整理期，会凭空给策略加上不存在的约束。
+ */
+const DEFAULT_DELIST_TAIL_DAYS = 15;
+/** 退市整理期单日可卖出量 = 当日成交量 × 此比例（整理期流动性枯竭，真实成交远小于常态） */
+const DEFAULT_DELIST_VOLUME_FACTOR = 0.2;
+/**
+ * 「数据末尾 ≈ 退市日」的最大容差（自然日）。
+ * 只有数据确实结束在退市日附近，才敢把尾部 N 根当作退市整理期；
+ * 数据被截断（例如只抓到 2024 年而退市日在 2025 年）时不宣称整理期 —— 不知道就不假设。
+ */
+const DELIST_END_TOLERANCE_DAYS = 10;
+
 /** 卖出原因 */
-type ExitReason = 'stopLoss' | 'takeProfit' | 'holdTimeout' | 'endOfData' | 'endOfRange';
+type ExitReason =
+  | 'stopLoss'
+  | 'takeProfit'
+  | 'holdTimeout'
+  | 'endOfData'
+  | 'endOfRange'
+  /** v0.9.41：退市整理期结束仍卖不掉，被迫按最后可得收盘价清算（最乐观假设） */
+  | 'delistForced';
+
+/** 两个 ISO 日期之间的自然日差（绝对值无关方向时用 Math.abs） */
+function daysBetweenIso(a: string, b: string): number {
+  const ta = Date.parse(`${a}T00:00:00Z`);
+  const tb = Date.parse(`${b}T00:00:00Z`);
+  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return Number.NaN;
+  return Math.round((tb - ta) / 86400000);
+}
 
 interface Position {
   entryDate: string;
@@ -89,13 +131,44 @@ export function runBacktest(
   const barByDate = new Map<string, Map<string, DailyBar>>();
   const lastBarDate = new Map<string, string>();
   const nameByCode = new Map<string, string>();
+
+  // v0.9.41 退市建模：先算出「哪些标的的数据确实结束在退市日附近」，只有它们才有整理期
+  const delistTailDays = Math.max(1, Math.floor(Number(options.delistTailDays ?? DEFAULT_DELIST_TAIL_DAYS)));
+  const delistVolumeFactor = Math.max(
+    0,
+    Math.min(1, Number(options.delistVolumeFactor ?? DEFAULT_DELIST_VOLUME_FACTOR)),
+  );
+  /**
+   * 被迫清算时的残值回收率（默认 1 = 不折价）。
+   * 日 K 里没有退市后的实际回收金额，任何折价都是我编的数字 —— 所以默认不乱猜，
+   * 只把「还剩几成」这个假设暴露给调用方显式声明（0 = 一文不值，1 = 只做披露）。
+   */
+  const delistRecoveryRate = Math.max(0, Math.min(1, Number(options.delistRecoveryRate ?? 1)));
+  /** code → 退市整理期的日期集合（仅「数据末根 ≈ 退市日」的标的会被收录） */
+  const delistTail = new Map<string, Set<string>>();
+  const delistOutDate = new Map<string, string>();
+
   for (const s of pool) {
     const m = new Map<string, DailyBar>();
     for (const b of s.bars) m.set(b.date, b);
     barByDate.set(s.meta.code, m);
     nameByCode.set(s.meta.code, s.meta.name);
     if (s.bars.length) lastBarDate.set(s.meta.code, s.bars[s.bars.length - 1].date);
+
+    const out = (s.meta.outDate ?? '').trim();
+    if (!out || s.bars.length === 0) continue;
+    const last = s.bars[s.bars.length - 1].date;
+    const gap = Math.abs(daysBetweenIso(last, out));
+    // 数据没跑到退市日附近（被截断 / 该股在区间之后才退市）→ 不宣称整理期
+    if (!Number.isFinite(gap) || gap > DELIST_END_TOLERANCE_DAYS) continue;
+    delistTail.set(s.meta.code, new Set(s.bars.slice(-delistTailDays).map((b) => b.date)));
+    delistOutDate.set(s.meta.code, out);
   }
+
+  /** 该股是否为「已退市且数据结束于退市日附近」的标的 */
+  const isDelisting = (code: string): boolean => delistTail.has(code);
+  /** 该日是否落在该股的退市整理期内 */
+  const inDelistTail = (code: string, date: string): boolean => delistTail.get(code)?.has(date) ?? false;
 
   const holdDays = Math.max(1, Math.floor(options.holdDays || 5));
   const tradingDates = range
@@ -127,6 +200,17 @@ export function runBacktest(
   let riskBlockedBuys = 0;
   let capacityCapped = 0;
   let capacityUnknown = 0;
+  /* v0.9.41 退市建模计数器（全部如实回报，不静默吞掉） */
+  /** 整理期内被禁止建仓的信号数 */
+  let delistBuyBlocked = 0;
+  /** 整理期内因跌停封死 / 流动性不足而卖不掉的次数 */
+  let delistBlockedSells = 0;
+  /** 整理期内因流动性不足只能部分卖出的次数 */
+  let delistPartialSells = 0;
+  /** 被迫按最后可得收盘价清算的笔数（⚠️ 这是最乐观假设，不是真实可成交价） */
+  let delistForcedExits = 0;
+  /** 被迫清算的股数合计 */
+  let delistTrappedQty = 0;
 
   /* ---------- v0.9.40 回测内部订单台账 ---------- */
   const emitOrders = options.emitOrders !== false;
@@ -241,29 +325,62 @@ export function runBacktest(
     return v;
   };
 
-  /** 统一平仓结算（含印花税 + 最低佣金 + netPnl 口径） */
-  const closePosition = (
+  /**
+   * 整理期内单日可卖出的股数上限。
+   * 非整理期的持仓不受限（返回 want）；整理期按当日成交量的折价比例放行，
+   * 停牌/零成交则一股都卖不掉 —— 这是退市前流动性枯竭最直接的后果。
+   * 卖出不要求整手（A 股允许零股卖出），故不取整到 100。
+   */
+  const sellableShares = (code: string, date: string, want: number, volume: number): number => {
+    if (!inDelistTail(code, date)) return want;
+    if (!(volume > 0)) return 0;
+    return Math.min(want, Math.floor(volume * delistVolumeFactor));
+  };
+
+  /**
+   * 被迫清算价 = 最后可得收盘价 ×(1-滑点) × 残值回收率。
+   * 回收率默认 1（只做披露、不折价）；调小即按「退市后只剩几成」的假设重算，
+   * 这是本版唯一允许「让收益变难看」的旋钮，且由调用方显式声明，不由我替他决定。
+   *
+   * 下限取 A 股最小价格单位 0.01 元：回收率设 0 时「0 元成交」在账务上不成立
+   * （状态机会以「成交价必须为正数」拒单，台账随即自校验失败），
+   * 而 0.01 元实质上已等于一文不值，不会把保守假设变乐观。
+   */
+  const forcedExitPrice = (bm: DailyBar): number =>
+    Math.max(0.01, bm.close * (1 - options.slippage) * delistRecoveryRate);
+
+  /**
+   * 平仓结算（含印花税 + 最低佣金 + netPnl 口径），支持**部分成交**。
+   *
+   * v0.9.41：从「一次性整仓平掉」改成按 qty 结算，是因为退市整理期一天卖不完
+   * （流动性枯竭），必须允许「今天卖掉一部分、剩下的顺延」。
+   * 部分成交时买入成本按股数比例分摊，Trade 的 pnlPct 口径与整仓时保持一致。
+   */
+  const settleExit = (
     code: string,
     pos: Position,
     date: string,
     exitPrice: number,
+    qty: number,
     reason: ExitReason,
   ): void => {
-    const gross = pos.qty * exitPrice;
+    const sellQty = Math.min(Math.max(0, Math.floor(qty)), pos.qty);
+    if (sellQty <= 0) return;
+    const gross = sellQty * exitPrice;
     const fee = commission(gross);
     const stamp = gross * stampTax; // 印花税仅卖出收取
     const net = gross - fee - stamp;
     cash += net;
-    const buyGross = pos.qty * pos.entryPrice;
+    const buyGross = sellQty * pos.entryPrice;
     const buyFee = commission(buyGross);
     const buyCost = buyGross + buyFee;
     const netPnl = net - buyCost;
     // v0.9.40：卖出同样走订单（submit → accept → fill），订单号回填到 Trade 便于回溯
     let sellOrderId: number | undefined;
     if (emitOrders) {
-      const so = openOrder(code, 'sell', pos.qty, date, `卖出委托：${reason}`);
+      const so = openOrder(code, 'sell', sellQty, date, `卖出委托：${reason}`);
       if (advanceOrder(so, 'accept', 0, null, date, '撮合受理')) {
-        advanceOrder(so, 'fill', pos.qty, exitPrice, date, reason);
+        advanceOrder(so, 'fill', sellQty, exitPrice, date, reason);
       }
       sellOrderId = so.id;
     }
@@ -272,7 +389,7 @@ export function runBacktest(
       name: nameByCode.get(code) ?? code,
       entryDate: pos.entryDate,
       entryPrice: pos.entryPrice,
-      qty: pos.qty,
+      qty: sellQty,
       exitDate: date,
       exitPrice,
       // 收益率与资金结算同一口径：净收益 / 含佣金买入成本
@@ -283,7 +400,19 @@ export function runBacktest(
       buyOrderId: pos.buyOrderId,
       sellOrderId,
     });
-    positions.delete(code);
+    if (sellQty >= pos.qty) positions.delete(code);
+    else pos.qty -= sellQty;
+  };
+
+  /** 整仓平掉（常规路径的便捷包装，行为与原 closePosition 一致） */
+  const closePosition = (
+    code: string,
+    pos: Position,
+    date: string,
+    exitPrice: number,
+    reason: ExitReason,
+  ): void => {
+    settleExit(code, pos, date, exitPrice, pos.qty, reason);
   };
 
   let prevEquity: number | null = null;
@@ -322,6 +451,15 @@ export function runBacktest(
             ? openOrder(pb.code, 'buy', qtyByBudget, date, `信号日 ${pb.signalDate}，评分 ${pb.score.toFixed(1)}`)
             : null;
 
+        // v0.9.41：退市整理期禁止建新仓 —— 整理期连续跌停、流动性枯竭、退市后残值不确定，
+        // 让策略在这里买进来再「按收盘价卖掉」是自欺。拦下并留痕，不制造假成交。
+        if (inDelistTail(pb.code, date)) {
+          delistBuyBlocked++;
+          if (orderRec) {
+            advanceOrder(orderRec, 'reject', 0, null, date, '处于退市整理期，禁止建新仓（流动性枯竭 + 退市后残值不确定）');
+          }
+          continue;
+        }
         if (isBuyBlocked(pb.code, bm) || isOneWordLimitUpStrict(bm, limitUpRatio(pb.code, namesOf(pb.code)))) {
           unfillableBuys++;
           if (orderRec) advanceOrder(orderRec, 'reject', 0, null, date, '涨停/一字板封死，买不进（信号作废）');
@@ -403,10 +541,58 @@ export function runBacktest(
       }
 
       if (exitPrice !== null && exitPrice > 0) {
+        const delisting = isDelisting(code);
+        const isLastBar = date === lastBarDate.get(code);
+
+        // ★ v0.9.41 退市末根：这是最后一次能卖的机会，也恰恰是最可能卖不掉的时刻。
+        //   原实现走 endOfData 分支时**跳过跌停检查**，等于白送一个不可能的退出价。
+        if (isLastBar && delisting) {
+          if (isSellBlocked(code, bm)) {
+            // 一字跌停封死：真实世界卖不掉；数据到此为止无法顺延 →
+            // 按最后可得收盘价强制清算，并如实计入「被迫按乐观价清算」。
+            delistForcedExits++;
+            delistTrappedQty += pos.qty;
+            settleExit(code, pos, date, forcedExitPrice(bm), pos.qty, 'delistForced');
+            continue;
+          }
+          const cap = sellableShares(code, date, pos.qty, bm.volume);
+          if (cap < pos.qty) {
+            if (cap > 0) {
+              settleExit(code, pos, date, exitPrice, cap, 'endOfData');
+              delistPartialSells++;
+            }
+            // 卖不完的部分同样只能按最后收盘价清算（数据结束，无处顺延）
+            const rest = pos.qty;
+            if (rest > 0) {
+              delistForcedExits++;
+              delistTrappedQty += rest;
+              settleExit(code, pos, date, forcedExitPrice(bm), rest, 'delistForced');
+            }
+          } else {
+            settleExit(code, pos, date, exitPrice, pos.qty, 'endOfData');
+          }
+          continue;
+        }
+
         // 跌停封死无法卖出 → 挂入顺延队列，下一个交易日重试
         if (isSellBlocked(code, bm) && reason !== 'endOfData' && reason !== 'endOfRange') {
           pendingSell.push({ code, reason: reason as ExitReason });
           blockedSells++;
+          if (inDelistTail(code, date)) delistBlockedSells++;
+          continue;
+        }
+        // 整理期流动性不足 → 只能卖掉一部分，剩余顺延（真实整理期一天卖不完）
+        const capQty = sellableShares(code, date, pos.qty, bm.volume);
+        if (capQty <= 0 && inDelistTail(code, date)) {
+          pendingSell.push({ code, reason: reason as ExitReason });
+          blockedSells++;
+          delistBlockedSells++;
+          continue;
+        }
+        if (capQty < pos.qty) {
+          settleExit(code, pos, date, exitPrice, capQty, reason as ExitReason);
+          delistPartialSells++;
+          pendingSell.push({ code, reason: reason as ExitReason });
           continue;
         }
         closePosition(code, pos, date, exitPrice, reason as ExitReason);
@@ -425,6 +611,21 @@ export function runBacktest(
         if (isSellBlocked(ps.code, bm)) {
           pendingSell.push(ps); // 继续封死，再顺延
           blockedSells++;
+          if (inDelistTail(ps.code, date)) delistBlockedSells++;
+          continue;
+        }
+        // v0.9.41：整理期流动性不足 → 先卖能卖的部分，剩余继续顺延
+        const capQty = sellableShares(ps.code, date, pos.qty, bm.volume);
+        if (capQty <= 0 && inDelistTail(ps.code, date)) {
+          pendingSell.push(ps);
+          blockedSells++;
+          delistBlockedSells++;
+          continue;
+        }
+        if (capQty < pos.qty) {
+          settleExit(ps.code, pos, date, bm.open * (1 - options.slippage), capQty, ps.reason);
+          delistPartialSells++;
+          pendingSell.push(ps);
           continue;
         }
         closePosition(ps.code, pos, date, bm.open * (1 - options.slippage), ps.reason);
@@ -474,14 +675,38 @@ export function runBacktest(
     }
   }
 
+  // v0.9.41 收尾兜底：任何仍未平掉的持仓都必须结算，否则「买入股数 ≠ 卖出股数」，
+  // 台账自校验会静默失败（末根建仓受 T+1 限制、退市整理期一直卖不掉，都会走到这里）。
+  for (const [code, pos] of [...positions]) {
+    const last = lastBarDate.get(code) ?? '';
+    const bm = last ? barByDate.get(code)?.get(last) : undefined;
+    if (bm && bm.close > 0) {
+      const forced = isDelisting(code);
+      if (forced) {
+        delistForcedExits++;
+        delistTrappedQty += pos.qty;
+      }
+      settleExit(code, pos, last, forced ? forcedExitPrice(bm) : bm.close * (1 - options.slippage), pos.qty, forced ? 'delistForced' : 'endOfData');
+    } else {
+      // 连一根可用收盘价都没有 → 无法结算。如实记入台账问题，不让账悄悄不平。
+      ledgerIssues.push(`持仓 ${code} 无可用收盘价，未能结算 ${pos.qty} 股（账实不符，需检查数据完整性）`);
+    }
+  }
+
   const startDate = tradingDates[0] ?? '';
   const endDate = tradingDates[tradingDates.length - 1] ?? '';
   // v0.9.40：台账自校验 —— 用事件流水从零重放，逐单比对「重放态 == 当前态」
   const orderBook = emitOrders ? verifyLedger(orders, events, trades, ledgerIssues) : undefined;
   return buildResult(
     strategy.id, startDate, endDate, options, equityCurve, trades,
-    { unfillableBuys, blockedSells, signalsGenerated, riskBlockedBuys, capacityCapped, capacityUnknown },
-    { selectionMode, riskLimits, positionPct, maxPositions, maxVolumePct },
+    {
+      unfillableBuys, blockedSells, signalsGenerated, riskBlockedBuys, capacityCapped, capacityUnknown,
+      delistBuyBlocked, delistBlockedSells, delistPartialSells, delistForcedExits, delistTrappedQty,
+    },
+    {
+      selectionMode, riskLimits, positionPct, maxPositions, maxVolumePct,
+      delistCount: delistTail.size, delistTailDays, delistVolumeFactor, delistRecoveryRate,
+    },
     ctx,
     orderBook,
   );
@@ -560,6 +785,12 @@ interface Counters {
   riskBlockedBuys: number;
   capacityCapped: number;
   capacityUnknown: number;
+  /* v0.9.41 退市建模 */
+  delistBuyBlocked: number;
+  delistBlockedSells: number;
+  delistPartialSells: number;
+  delistForcedExits: number;
+  delistTrappedQty: number;
 }
 
 interface ModeInfo {
@@ -568,6 +799,12 @@ interface ModeInfo {
   positionPct: number;
   maxPositions: number;
   maxVolumePct: number;
+  /** 池内「数据结束于退市日附近」的已退市标的数（0 = 本次没碰到退市股，或库内未回填 out_date） */
+  delistCount: number;
+  delistTailDays: number;
+  delistVolumeFactor: number;
+  /** 被迫清算时的残值回收率（1 = 只做披露不折价） */
+  delistRecoveryRate: number;
 }
 
 function buildResult(
@@ -640,6 +877,26 @@ function buildResult(
     `前置风控：拦截买入 ${c.riskBlockedBuys} 笔（单票/总仓位/持仓数/单日熔断）；` +
       '风控只保证「不越过你设的上限」，不代表被放行的标的会涨',
   );
+  if (m.delistCount > 0) {
+    notes.push(
+      `退市建模：本池识别 ${m.delistCount} 只「数据结束于退市日附近」的已退市标的，`
+        + `退市前 ${m.delistTailDays} 个交易日视为退市整理期 —— 期间禁止建新仓（拦下 ${c.delistBuyBlocked} 笔）、`
+        + `单日可卖量 ≤ 当日成交量的 ${(m.delistVolumeFactor * 100).toFixed(0)}%`
+        + `（流动性不足顺延 ${c.delistBlockedSells} 次、只能部分卖出 ${c.delistPartialSells} 次）、跌停封死即视为卖不掉；`
+        + `整理期末仍卖不掉的持仓按最后可得收盘价强制清算 ${c.delistForcedExits} 笔 / ${c.delistTrappedQty} 股`
+        + `（残值回收率假设 ${(m.delistRecoveryRate * 100).toFixed(0)}%：`
+        + (m.delistRecoveryRate >= 1
+          ? '100% = 只做披露、不折价；真实退市后转老三板残值通常远低于此，'
+            + '想看保守情形请把 delistRecoveryRate 调到 0~0.3'
+          : '已按此比例折价计算，这是你显式声明的假设，不是日 K 里的真实数字')
+        + '）',
+    );
+  } else {
+    notes.push(
+      '退市建模：本次池内没有「数据结束于退市日附近」的已退市标的（或 stocks.out_date 未回填），'
+        + '退市整理期约束未生效 —— 这不代表样本无幸存者偏差，只代表这批样本里没检测到退市股',
+    );
+  }
   if (orderBook) {
     const filled = orderBook.orders.filter((o) => o.status === 'filled').length;
     const partial = orderBook.orders.filter((o) => o.status === 'partiallyFilled' || (o.filledQty > 0 && o.status === 'cancelled')).length;
@@ -668,6 +925,10 @@ function buildResult(
     blockedSells: c.blockedSells,
     riskBlockedBuys: c.riskBlockedBuys,
     capacityCapped: c.capacityCapped,
+    delistForcedExits: c.delistForcedExits,
+    delistTrappedQty: c.delistTrappedQty,
+    delistBuyBlocked: c.delistBuyBlocked,
+    delistCount: m.delistCount,
     selectionMode: m.selectionMode,
     riskLimits: m.riskLimits,
     configSnapshot: ctx?.configSnapshot,

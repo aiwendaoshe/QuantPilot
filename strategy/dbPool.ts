@@ -49,7 +49,8 @@ export function streamSeries(
     if (!cur || cur.meta.code !== r.code) {
       if (cur) onSeries(cur.meta, cur.bars);
       cur = {
-        meta: { code: r.code, name: r.name, industry: r.industry, market: r.market },
+        // v0.9.41：outDate 随 meta 一起带出（老库无该列时为 null，回测据此判定「不知道就不假设」）
+        meta: { code: r.code, name: r.name, industry: r.industry, market: r.market, outDate: r.outDate ?? null },
         bars: [],
         count: 0,
       };
@@ -174,12 +175,20 @@ export function pickPoolCodes(
 }
 
 /** 用代码集构建取数 SQL（可带 asOf 右界 = 防未来函数的第二道锁） */
-function codesSql(codes: string[], order: 'asc' | 'desc', asOf?: string): { sql: string; params: unknown[] } {
+function codesSql(
+  codes: string[],
+  order: 'asc' | 'desc',
+  asOf?: string,
+  withPit = true,
+): { sql: string; params: unknown[] } {
   const placeholders = codes.map(() => '?').join(',');
   const dir = order === 'asc' ? 'ASC' : 'DESC';
   const where = `WHERE d.code IN (${placeholders})${asOf ? ' AND d.date <= ?' : ''}`;
+  // v0.9.41：带出 out_date 供回测做「退市前成交建模」；老库未迁移时退回不带该列（不能因此报错）
+  const pitCol = withPit ? 's.out_date AS outDate,' : '';
   const sql = `
 SELECT s.code AS code, s.name AS name, s.industry AS industry, s.market AS market,
+       ${pitCol}
        d.date AS date, d.open AS open, d.high AS high, d.low AS low, d.close AS close,
        d.volume AS volume, d.amount AS amount, d.preClose AS preClose
 FROM daily d
@@ -187,6 +196,27 @@ JOIN stocks s ON s.code = d.code
 ${where}
 ORDER BY d.code, d.date ${dir}`;
   return { sql, params: asOf ? [...codes, asOf] : [...codes] };
+}
+
+/**
+ * 探测 stocks 是否已迁移出 out_date（v0.9.41）。
+ * 缓存到 db 句柄上：同一连接只探一次，避免每次取池都多打一条 SQL。
+ * 老库未迁移 → 返回 false → 取数 SQL 不带该列，行为回到 v0.9.40（不崩、不静默改口径）。
+ */
+const pitColumnProbe = new WeakMap<object, boolean>();
+function hasOutDateColumn(db: Pick<Database, 'prepare'>): boolean {
+  const key = db as unknown as object;
+  const cached = pitColumnProbe.get(key);
+  if (cached !== undefined) return cached;
+  let ok = false;
+  try {
+    db.prepare('SELECT out_date FROM stocks LIMIT 0').all();
+    ok = true;
+  } catch {
+    ok = false;
+  }
+  pitColumnProbe.set(key, ok);
+  return ok;
 }
 
 /**
@@ -200,9 +230,10 @@ export function scanPool(
   onSeries: (meta: StockMeta, bars: DailyBar[]) => void,
 ): PoolInfo {
   const { codes, info } = pickPoolCodes(db, opts);
+  const withPit = hasOutDateColumn(db);
   for (let i = 0; i < codes.length; i += CODE_CHUNK) {
     const chunk = codes.slice(i, i + CODE_CHUNK);
-    const q = codesSql(chunk, opts.order, opts.asOf);
+    const q = codesSql(chunk, opts.order, opts.asOf, withPit);
     streamSeries(db, q.sql, q.params, onSeries, opts.recentBars);
   }
   return info;

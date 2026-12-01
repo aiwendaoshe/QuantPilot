@@ -1,12 +1,14 @@
 import log from 'electron-log';
 import { dataService } from './dataService';
 import { persistRunLog } from './runLog';
+import { computeService } from './computeService';
 import { pickPoolCodes, loadBacktestPoolWithInfo } from '../../../strategy/dbPool';
 import { buildPaperAccount, reconcileBook } from '../../../strategy/orderMachine';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
 import { runBacktest } from '../../../strategy/backtest';
 import { MaBullish } from '../../../strategy/MaBullish';
 import { getAppInfo } from '../appInfo';
+import type { BacktestResult } from '../../shared/types/backtest';
 import type { ReadinessItem, ReadinessReport } from '../../shared/types/audit';
 
 /**
@@ -26,6 +28,13 @@ import type { ReadinessItem, ReadinessReport } from '../../shared/types/audit';
 
 const FRESH_DAYS_OK = 7;
 const FRESH_DAYS_WARN = 14;
+
+/**
+ * 最近一次现场探针跑在哪个线程（v0.9.41）。
+ * 暴露进自检报告，是为了让「探针这次是 Worker 算的还是主进程兜底算的」成为一个可见事实 ——
+ * 否则「已经不卡了」和「其实还在主进程卡着」从界面上看不出区别。
+ */
+let lastProbeVia: 'worker' | 'main' | null = null;
 
 function daysBetween(a: string, b: string): number {
   const ta = Date.parse(`${a}T00:00:00Z`);
@@ -263,6 +272,7 @@ function check(): ReadinessReport {
     items,
     blockers,
     warns,
+    probeVia: lastProbeVia,
     note:
       '判定规则：任一项 fail 即「不具备动态测试条件」，warn 不阻断但需知情。'
       + '本自检只读本机库，不联网、不下单、不产生买卖建议。'
@@ -275,60 +285,96 @@ function check(): ReadinessReport {
 
 export const readinessService = { check, probe };
 
+/** 探针固定口径（主进程兜底与 Worker 两条路径共用，杜绝「换线程就换算法」） */
+const PROBE_POOL_LIMIT = 120;
+const PROBE_WINDOW_DAYS = 120;
+
+interface ProbeMeta {
+  appVersion: string;
+  dataVersion: string;
+}
+
+/** 主进程兜底路径：与 Worker 内 handleReadinessProbe 同一口径，仅在 Worker 不可用/超时/报错时使用 */
+function runProbeInMain(meta: ProbeMeta): BacktestResult | null {
+  const db = dataService.limitUpScanDb();
+  const loaded = loadBacktestPoolWithInfo(db as never, PROBE_POOL_LIMIT);
+  const dates = [...new Set(loaded.pool.flatMap((s) => s.bars.map((b) => b.date)))].sort();
+  const startDate = dates[Math.max(0, dates.length - PROBE_WINDOW_DAYS)] ?? '';
+  const endDate = dates[dates.length - 1] ?? '';
+  if (!startDate || !endDate) {
+    log.warn('[readiness] probe 中止：本地没有可用日 K');
+    return null;
+  }
+  const strat = new MaBullish();
+  const options = {
+    initialCapital: 100000,
+    commissionRate: 0.00025,
+    slippage: 0.001,
+    stopLossPct: 0.07,
+    takeProfitPct: 0,
+    tPlusOne: true,
+    holdDays: 8,
+    selectionMode: 'topN' as const,
+    positionPct: 0.1,
+    maxPositions: 6,
+    maxVolumePct: 0.05,
+  };
+  const configSnapshot = buildConfigSnapshot({
+    configs: [{ id: 'maBullish', enabled: true, params: strat.getConfig().params }],
+    strategyId: 'maBullish',
+    dataVersion: meta.dataVersion,
+    appVersion: meta.appVersion,
+    selectionMode: 'topN',
+  });
+  return runBacktest(strat, loaded.pool, options, { startDate, endDate }, {
+    configSnapshot,
+    poolInfo: loaded.info,
+  });
+}
+
 /**
- * 现场探针（v0.9.40）：在真实池上跑**一次小而完整的回测**，用它的订单台账自校验结果
- * 去满足 R4，然后重新自检。
+ * 现场探针（v0.9.40 起，v0.9.41 下放 Worker）：在真实池上跑**一次小而完整的回测**，
+ * 用它的订单台账自校验结果去满足 R4，然后重新自检。
  *
  * 为什么要有这一步：R4 的判据是「事件重放能还原每张订单」。如果只让用户「自己去跑一次回测」，
- * 自检就会长期停在 fail，等于把举证责任推回去。这里主动跑一次 —— 30~60 秒，只读行情，
- * 全程 paper，跑完把真实留痕写进 run_log，R4 才有资格转 pass。
+ * 自检就会长期停在 fail，等于把举证责任推回去。这里主动跑一次，跑完把**真实留痕**写进 run_log，
+ * R4 才有资格转 pass。**跑失败就如实失败，绝不为了让自检变绿写假留痕。**
  *
- * 三条克制：
- *  ① 池子上限 120 只、区间最近 120 个交易日 —— 目的是验证状态机，不是求收益；
- *  ② 用固定策略（maBullish）与固定参数，不挑「跑得好看」的配置；
- *  ③ 结果只用于自校验，不写入任何「业绩」类字段，也不改变历史留痕。
+ * v0.9.41 的改进：优先交给 Worker 计算线程（不再阻塞主进程 30~60 秒）；
+ * Worker 不可用 / 超时 / 报错时回退主进程同步计算，功能不因线程失联而不可用 ——
+ * 但回退这件事会写进留痕（`probeVia`），不让「偷偷在主进程跑了」变成不可见事实。
  */
 async function probe(): Promise<ReadinessReport> {
   try {
-    const db = dataService.limitUpScanDb();
     const st = dataService.getStatus();
-    const dataVersion = dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit });
-    const appVersion = getAppInfo().version;
+    const meta: ProbeMeta = {
+      dataVersion: dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit }),
+      appVersion: getAppInfo().version,
+    };
 
-    const loaded = loadBacktestPoolWithInfo(db, 120);
-    const dates = [...new Set(loaded.pool.flatMap((s) => s.bars.map((b) => b.date)))].sort();
-    const startDate = dates[Math.max(0, dates.length - 120)] ?? '';
-    const endDate = dates[dates.length - 1] ?? '';
-    if (!startDate || !endDate) {
-      log.warn('[readiness] probe 中止：本地没有可用日 K');
-      return check();
+    let out: BacktestResult | null = null;
+    lastProbeVia = null;
+
+    const res = await computeService.call({
+      kind: 'readinessProbe',
+      dbPath: dataService.dbPath(),
+      limit: PROBE_POOL_LIMIT,
+      recentDays: PROBE_WINDOW_DAYS,
+      appVersion: meta.appVersion,
+      dataVersion: meta.dataVersion,
+    });
+    if (res && res.ok === true && res.kind === 'readinessProbe') {
+      out = res.result;
+      lastProbeVia = 'worker';
     }
 
-    const strat = new MaBullish();
-    const options = {
-      initialCapital: 100000,
-      commissionRate: 0.00025,
-      slippage: 0.001,
-      stopLossPct: 0.07,
-      takeProfitPct: 0,
-      tPlusOne: true,
-      holdDays: 8,
-      selectionMode: 'topN' as const,
-      positionPct: 0.1,
-      maxPositions: 6,
-      maxVolumePct: 0.05,
-    };
-    const configSnapshot = buildConfigSnapshot({
-      configs: [{ id: 'maBullish', enabled: true, params: strat.getConfig().params }],
-      strategyId: 'maBullish',
-      dataVersion,
-      appVersion,
-      selectionMode: 'topN',
-    });
-    const out = runBacktest(strat, loaded.pool, options, { startDate, endDate }, {
-      configSnapshot,
-      poolInfo: loaded.info,
-    });
+    if (!out) {
+      log.warn('[readiness] probe 在 Worker 侧未取到结果，回退主进程同步计算（会短暂阻塞窗口事件）');
+      out = runProbeInMain(meta);
+      lastProbeVia = 'main';
+    }
+    if (!out) return check();
+
     persistRunLog('backtest', out.configSnapshot, 'maBullish', {
       startDate: out.startDate,
       endDate: out.endDate,
@@ -340,6 +386,9 @@ async function probe(): Promise<ReadinessReport> {
       poolSize: out.poolInfo?.poolSize ?? null,
       riskBlockedBuys: out.riskBlockedBuys,
       capacityCapped: out.capacityCapped,
+      delistCount: out.delistCount ?? null,
+      delistForcedExits: out.delistForcedExits ?? null,
+      delistTrappedQty: out.delistTrappedQty ?? null,
       orders: out.orderBook?.orders.length ?? 0,
       orderEvents: out.orderBook?.events.length ?? 0,
       replayConsistent: out.orderBook?.replayConsistent ?? null,
@@ -347,9 +396,11 @@ async function probe(): Promise<ReadinessReport> {
       poolPointInTime: out.poolInfo?.pointInTime ?? null,
       poolStrata: out.poolInfo?.strata ?? null,
       probe: true,
+      /** v0.9.41：本次探针跑在哪个线程（worker = 不阻塞主进程；main = 兜底路径） */
+      probeVia: lastProbeVia,
     });
     log.info(
-      `[readiness] probe 完成：池 ${loaded.pool.length} 只 / 区间 ${startDate}~${endDate} / `
+      `[readiness] probe 完成（${lastProbeVia}）：区间 ${out.startDate}~${out.endDate} / `
       + `订单 ${out.orderBook?.orders.length ?? 0} 张 / 自校验 ${out.orderBook?.replayConsistent ? '通过' : '未通过'}`,
     );
   } catch (e) {

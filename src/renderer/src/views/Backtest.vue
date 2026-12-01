@@ -305,6 +305,17 @@ const gainPct = computed(() =>
           </span>
           <span>风控拦截 <b class="font-num text-warn">{{ result.riskBlockedBuys }}</b> 笔</span>
           <span>容量截断 <b class="font-num text-warn">{{ result.capacityCapped }}</b> 笔</span>
+          <span v-if="result.delistCount">
+            已退市标的 <b class="font-num">{{ result.delistCount }}</b> 只
+          </span>
+          <span v-if="result.delistBuyBlocked">
+            退市整理期禁买 <b class="font-num text-warn">{{ result.delistBuyBlocked }}</b> 笔
+          </span>
+          <span v-if="result.delistForcedExits">
+            退市被迫清算
+            <b class="font-num text-warn">{{ result.delistForcedExits }}</b> 笔 /
+            <b class="font-num text-warn">{{ result.delistTrappedQty }}</b> 股
+          </span>
           <span v-if="result.orderBook">
             订单台账
             <b class="font-num">{{ result.orderBook.orders.length }}</b> 张 /
