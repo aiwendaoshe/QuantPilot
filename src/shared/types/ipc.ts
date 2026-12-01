@@ -24,6 +24,8 @@ import type {
 import type { SchedulerConfig } from './scheduler';
 import type { ReadinessReport, RunKind, RunLogRow } from './audit';
 import type {
+  BrokerFillRow,
+  BrokerReconcileReport,
   OrderBookView,
   OrderCreateInput,
   OrderAdvanceInput,
@@ -33,6 +35,7 @@ import type {
   PlaceFromSignalsResult,
   ReconcileReport,
 } from './order';
+import type { FinancialCoverage, FinancialPullResult } from './financial';
 import type {
   PaperParams,
   PaperRunRequest,
@@ -128,6 +131,13 @@ export interface ScreenResult {
    * 如实回报，是因为「今天为什么只选出 2 只」必须能回答 —— 是信号少，还是被口径挡了。
    */
   filteredCount?: number;
+  /**
+   * v0.9.45：因**财报数据缺失**而无法判定的标的数（不排除，只是判不了）。
+   * ★ 必须与 `financialExcluded` 分开显示：把「查不到」说成「没问题」是最常见的自欺。
+   */
+  financialUnknown?: number;
+  /** v0.9.45：因「连亏两年 / 净资产为负」被排除的标的数 */
+  financialExcluded?: number;
 }
 
 /**
@@ -140,6 +150,13 @@ export interface ScreenFilter {
   excludeSt?: boolean;
   /** 排除退市整理期 / 已退市标的 */
   excludeDelisting?: boolean;
+  /**
+   * v0.9.45 排除「连亏两年」（最近两个**已公告**年报归母净利润均为负）。
+   * 按公告日做时点判定；无财报数据的标的不排除但计入 `financialUnknown`。
+   */
+  excludeTwoYearLoss?: boolean;
+  /** v0.9.45 排除「净资产为负」（最新已公告一期归母股东权益 < 0） */
+  excludeNegativeEquity?: boolean;
 }
 
 /** 应用信息（关于页 / 关于窗口用） */
@@ -625,6 +642,19 @@ export interface IpcRequestMap {
   'order:account': { initialCapital?: number } | void;
   /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门，只到 submitted 不假装成交） */
   'order:place': PlaceFromSignalsInput;
+  /**
+   * v0.9.45 实盘对账：粘贴券商成交明细（CSV/制表符，列顺序容错），解析后入库。
+   * ★ 这是**用户自愿导入的外部快照**，软件不连券商、不自动同步。
+   */
+  'order:importBroker': { text: string; dryRun?: boolean };
+  /** 与已导入的券商流水做逐笔比对（不传 = 读库内全部流水） */
+  'order:reconcileBroker': void;
+  'order:brokerFills': void;
+  'order:brokerClear': void;
+  /** v0.9.45 财报数据（东财，按报告期全市场批量拉取） */
+  'financial:pull': { refDate?: string; annualYears?: number; quarters?: number; replace?: boolean } | void;
+  'financial:status': void;
+  'financial:clear': void;
   /** v0.9.42 动态测试就绪自检（R1–R9） */
   'audit:readiness': void;
   /**
@@ -963,6 +993,22 @@ export interface IpcResponseMap {
   'order:reconcile': ReconcileReport;
   'order:account': PaperAccountView;
   'order:place': PlaceFromSignalsResult;
+  'order:importBroker': {
+    ok: boolean;
+    /** 解析出的成交流水条数 */
+    parsed: number;
+    /** 实际入库条数（唯一键去重后） */
+    inserted: number;
+    /** 解析失败/被跳过的行（带行号与原因，不静默丢弃） */
+    skipped: { line: number; raw: string; reason: string }[];
+    note: string;
+  };
+  'order:reconcileBroker': BrokerReconcileReport;
+  'order:brokerFills': BrokerFillRow[];
+  'order:brokerClear': { ok: boolean; note: string };
+  'financial:pull': FinancialPullResult;
+  'financial:status': FinancialCoverage & { periods: string[] };
+  'financial:clear': { ok: boolean; note: string };
   'audit:readiness': ReadinessReport;
   'audit:readinessProbe': ReadinessReport;
   'audit:runLogs': RunLogRow[];

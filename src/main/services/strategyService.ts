@@ -9,6 +9,8 @@ import { writeFileSync } from 'node:fs';
 import { aggregateSignals } from '../../../strategy/aggregate';
 // v0.9.44 口径过滤：与 Worker、回测共用同一份退市/ST 判定
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
+// v0.9.45 财报口径：与 Worker 共用同一份纯函数（各写一套必然分叉且不报错）
+import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { presetById, DEFAULT_PRESET_ID, STRATEGY_PRESETS } from '../../../strategy/presets';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
 import { SCREEN_BARS, loadBacktestPoolWithInfo } from '../../../strategy/dbPool';
@@ -75,6 +77,25 @@ interface ScreenCacheEntry {
   dataDate: string | null;
   /** v0.9.44：被口径过滤（ST / 退市整理）挡掉的标的数；缓存命中时一并还原 */
   filteredCount?: number;
+  /** v0.9.45：财报未知 / 被财报口径排除的标的数；缓存命中时一并还原 */
+  financialUnknown?: number;
+  financialExcluded?: number;
+}
+
+/**
+ * v0.9.45：财报数据的「版本号」= 行数 + 最新公告日。
+ *
+ * 为什么选股指纹要含它：补拉了财报之后，同样是「排除连亏两年」这个开关，
+ * 排掉的标的可能从 0 只变成 40 只。若指纹不变，会继续命中旧缓存，
+ * 把「没有财报时的结果」当成「有财报时的结果」展示 —— 静默错误。
+ */
+function financialVersion(): string {
+  try {
+    const c = dataService.financialCoverage();
+    return `${c.rows}@${c.latestNotice}`;
+  } catch {
+    return '0@';
+  }
 }
 
 let screenCache: ScreenCacheEntry | null = null;
@@ -87,7 +108,7 @@ let screenCache: ScreenCacheEntry | null = null;
 function screenKeyOf(
   date?: string,
   scope: ScreenScope = 'all',
-  filter?: { excludeSt?: boolean; excludeDelisting?: boolean },
+  filter?: Required<ScreenFilter>,
 ): string {
   const st = dataService.getStatus();
   const enabled = buildStrategies()
@@ -112,7 +133,11 @@ function screenKeyOf(
         watchSig,
         // v0.9.44：口径过滤必须进 key —— 排除 ST 与不排除是**两份不同结果**，
         // 不进 key 就会互相命中缓存，把「没排除」的结果当成「排除了」展示。
-        `${filter?.excludeSt === true ? 1 : 0}${filter?.excludeDelisting === true ? 1 : 0}`,
+        // v0.9.45：财报两条同理（排除连亏两年 = 另一份结果），而且它们还依赖 financial 表内容，
+        // 所以把「财报覆盖行数」也并进来 —— 补拉了财报但 key 不变，会继续用旧的口径结果。
+        `${filter?.excludeSt === true ? 1 : 0}${filter?.excludeDelisting === true ? 1 : 0}`
+          + `${filter?.excludeTwoYearLoss === true ? 1 : 0}${filter?.excludeNegativeEquity === true ? 1 : 0}`
+          + `:${financialVersion()}`,
         enabled.join('|'),
       ].join('\x1f'),
     )
@@ -260,6 +285,10 @@ export const strategyService = {
     const filter: Required<ScreenFilter> = {
       excludeSt: req?.filter?.excludeSt !== false,
       excludeDelisting: req?.filter?.excludeDelisting !== false,
+      // v0.9.45：财报两条默认也开。无财报数据时判不出来 → 不排除但计数，
+      // 所以「默认开」不会因为数据缺失而误杀，只会少一次「知道它亏了」的机会。
+      excludeTwoYearLoss: req?.filter?.excludeTwoYearLoss !== false,
+      excludeNegativeEquity: req?.filter?.excludeNegativeEquity !== false,
     };
     // 指纹必须含 scope：全市场 vs 自选池是**两份不同结果**，不进 key 会互相命中缓存显示错数据
     const key = screenKeyOf(req?.date, scope, filter);
@@ -283,6 +312,8 @@ export const strategyService = {
         dataDate: hit.dataDate,
         key,
         filteredCount: hit.filteredCount,
+        financialUnknown: hit.financialUnknown,
+        financialExcluded: hit.financialExcluded,
       };
     }
 
@@ -290,13 +321,23 @@ export const strategyService = {
   // 结果依赖的数据日期：先取，计算过程中不会再写库
   const dataDate = dataService.getStatus().barTo ?? null;
   /** 算完即入缓存（内存 + meta 双级），并把「这结果是几号算的」如实带出去 */
-  const pack = (signals: Signal[], cached: boolean, filteredCount = 0): ScreenResult => {
+  const pack = (
+    signals: Signal[],
+    cached: boolean,
+    filteredCount = 0,
+    financialUnknown = 0,
+    financialExcluded = 0,
+  ): ScreenResult => {
     const entry: ScreenCacheEntry = {
       key, signals, computedAt: new Date().toISOString(), dataDate, filteredCount,
+      financialUnknown, financialExcluded,
     };
     screenCache = entry;
     dataService.saveScreenCache(entry);
-    return { signals, cached, computedAt: entry.computedAt, dataDate, key, filteredCount };
+    return {
+      signals, cached, computedAt: entry.computedAt, dataDate, key,
+      filteredCount, financialUnknown, financialExcluded,
+    };
   };
   // 选股池跟随「数据范围」设置：只取每只最近 N 根 K 线，池子放大到上千只也不会吃爆内存。
   // 关键性能改造（PID-02）：不再在主进程读全池后结构化克隆给 Worker（5400×320≈173 万根，
@@ -323,9 +364,16 @@ export const strategyService = {
   if (res && res.ok && res.kind === 'screener') {
     log.info(
       `[strategyService] 选股(Worker) 完成：${res.signals.length} 只`
-      + `（口径已排除 ${res.filteredCount ?? 0} 只 ST/退市整理标的）`,
+      + `（口径已排除 ${res.filteredCount ?? 0} 只 ST/退市整理标的、`
+      + `财报口径排除 ${res.financialExcluded ?? 0} 只、财报未知 ${res.financialUnknown ?? 0} 只）`,
     );
-    return pack(res.signals, false, res.filteredCount ?? 0);
+    return pack(
+      res.signals,
+      false,
+      res.filteredCount ?? 0,
+      res.financialUnknown ?? 0,
+      res.financialExcluded ?? 0,
+    );
   }
   if (res && !res.ok) log.warn('[strategyService] Worker 选股失败，回退主进程:', res.error);
 
@@ -338,6 +386,15 @@ export const strategyService = {
   // v0.9.44：兜底路径必须与 Worker 同一份口径，否则「Worker 挂了 → 结果里冒出 ST 股」这种
   // 只在降级时才出现的差异，最难被发现。
   let fallbackFiltered = 0;
+  // v0.9.45：财报口径在兜底路径也必须生效（同上理由），且与 Worker 同一个纯函数
+  let fallbackFinExcluded = 0;
+  let fallbackFinUnknown = 0;
+  const needFin = filter.excludeTwoYearLoss || filter.excludeNegativeEquity;
+  const finIndex = needFin ? indexFinancial(dataService.financialRows()) : new Map();
+  const finOpts = {
+    excludeTwoYearLoss: filter.excludeTwoYearLoss,
+    excludeNegativeEquity: filter.excludeNegativeEquity,
+  };
   for (const series of pool) {
     if (filter.excludeSt && isRiskName(series.meta.name)) {
       fallbackFiltered += 1;
@@ -353,6 +410,17 @@ export const strategyService = {
         }
       }
     }
+    if (needFin) {
+      const cutoff = asOf || (series.bars.length ? series.bars[series.bars.length - 1]!.date : '');
+      if (cutoff) {
+        const v = verdictOfIndexed(finIndex, series.meta.code, cutoff, finOpts);
+        if (!v.known) fallbackFinUnknown += 1;
+        else if (v.excluded) {
+          fallbackFinExcluded += 1;
+          continue;
+        }
+      }
+    }
     const bars = asOf ? series.bars.filter((b) => b.date <= asOf) : series.bars;
     if (bars.length === 0) continue;
     for (const strat of strategies) {
@@ -364,9 +432,9 @@ export const strategyService = {
       const out = aggregateSignals(signals).slice(0, topN);
       log.info(
         `[strategyService] 选股(主进程) 完成：${out.length} 只（含同股多策略合并）`
-        + `，口径排除 ${fallbackFiltered} 只`,
+        + `，口径排除 ${fallbackFiltered} 只，财报口径排除 ${fallbackFinExcluded} 只、财报未知 ${fallbackFinUnknown} 只`,
       );
-      return pack(out, false, fallbackFiltered);
+      return pack(out, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded);
     })();
     try {
       return await screenTask;

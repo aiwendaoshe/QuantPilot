@@ -15,6 +15,8 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { IPC } from '@shared/constants/channels';
 import {
   ORDER_STATUS_LABEL,
+  type BrokerFillRow,
+  type BrokerReconcileReport,
   type OrderBookView,
   type OrderEventType,
   type OrderStatus,
@@ -290,7 +292,61 @@ async function reconcile(): Promise<void> {
     : `对账发现 ${report.issues.length} 处问题（见下方）`;
 }
 
-onMounted(load);
+/* ===================== v0.9.45 实盘对账（券商流水导入） ===================== */
+const brokerText = ref('');
+const brokerReport = ref<BrokerReconcileReport | null>(null);
+const brokerFills = ref<BrokerFillRow[]>([]);
+const brokerBusy = ref(false);
+const brokerMsg = ref('');
+const brokerSkipped = ref<{ line: number; raw: string; reason: string }[]>([]);
+
+async function loadBroker(): Promise<void> {
+  brokerFills.value = await quantApi().invoke(IPC.ORDER_BROKER_FILLS);
+}
+
+async function importBroker(dryRun: boolean): Promise<void> {
+  brokerBusy.value = true;
+  brokerMsg.value = '';
+  try {
+    const r = await quantApi().invoke(IPC.ORDER_IMPORT_BROKER, { text: brokerText.value, dryRun });
+    brokerSkipped.value = r.skipped;
+    brokerMsg.value = r.note;
+    if (!dryRun) await loadBroker();
+  } catch (e) {
+    brokerMsg.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    brokerBusy.value = false;
+  }
+}
+
+async function reconcileBroker(): Promise<void> {
+  brokerBusy.value = true;
+  try {
+    brokerReport.value = await quantApi().invoke(IPC.ORDER_RECONCILE_BROKER);
+  } catch (e) {
+    brokerMsg.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    brokerBusy.value = false;
+  }
+}
+
+async function clearBroker(): Promise<void> {
+  brokerBusy.value = true;
+  try {
+    const r = await quantApi().invoke(IPC.ORDER_BROKER_CLEAR);
+    brokerMsg.value = r.note;
+    brokerReport.value = null;
+    brokerSkipped.value = [];
+    await loadBroker();
+  } finally {
+    brokerBusy.value = false;
+  }
+}
+
+onMounted(async () => {
+  await load();
+  await loadBroker();
+});
 </script>
 
 <template>
@@ -571,7 +627,7 @@ onMounted(load);
       </div>
       <p class="text-[11px] text-muted mt-1 leading-relaxed">
         口径：订单当前态 vs 事件流水重放。只校验台账自身一致性 —— 软件没有券商接口，
-        真实持仓仍要你自己跟券商对。传入外部快照可逐笔比对（本页暂不提供粘贴入口）。
+        真实持仓仍要你自己跟券商对。与券商流水比对请用下面的「实盘对账」。
       </p>
       <ul v-if="issues.length" class="mt-2 space-y-1">
         <li v-for="(it, i) in issues" :key="i" class="text-[11px] text-gray-300">
@@ -580,6 +636,90 @@ onMounted(load);
           <span class="ml-2">{{ it.detail }}</span>
         </li>
       </ul>
+    </section>
+
+    <!-- v0.9.45 实盘对账：粘贴券商成交明细 → 与本地 paper 台账分组比对（只比对，不改账） -->
+    <section class="border border-edge rounded-lg bg-panel p-3 space-y-2">
+      <div class="flex items-center justify-between">
+        <h2 class="text-sm text-gray-200 font-medium">实盘对账（券商流水）</h2>
+        <span class="text-[11px] text-muted">
+          已导入 {{ brokerFills.length }} 笔
+        </span>
+      </div>
+      <p class="text-[11px] text-muted leading-relaxed">
+        把券商客户端导出的成交明细复制粘贴到下面（CSV 或制表符都认，有表头自动识别列）。
+        <strong class="text-gray-300">这不是连券商</strong>：软件不联网同步、不改本机台账，只把「券商说买了多少」和「本机记了多少」摆在一起。
+        <br />
+        比对粒度是<strong class="text-gray-300">「标的 + 方向」分组</strong>（本机没有券商成交编号，逐笔配对只能靠猜），
+        比数量与均价，不比手续费（券商佣金率各异，比出来全是噪音）。
+      </p>
+
+      <textarea
+        v-model="brokerText"
+        rows="4"
+        class="w-full text-[11px] font-mono bg-panel2 border border-edge rounded px-2 py-1.5 text-gray-300"
+        placeholder="成交日期,证券代码,证券名称,操作,成交数量,成交均价,手续费&#10;2026-11-28,600519,贵州茅台,证券买入,100,1500.00,5.00"
+      />
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button class="btn" :disabled="brokerBusy || !brokerText.trim()" @click="importBroker(true)">
+          试解析（不写库）
+        </button>
+        <button class="btn btn-primary" :disabled="brokerBusy || !brokerText.trim()" @click="importBroker(false)">
+          导入流水
+        </button>
+        <button class="btn" :disabled="brokerBusy || brokerFills.length === 0" @click="reconcileBroker">
+          与台账比对
+        </button>
+        <button class="btn" :disabled="brokerBusy || brokerFills.length === 0" @click="clearBroker">
+          清空流水
+        </button>
+        <span v-if="brokerMsg" class="text-[11px] text-gray-400 flex-1">{{ brokerMsg }}</span>
+      </div>
+
+      <div v-if="brokerSkipped.length" class="text-[11px] text-warn leading-relaxed">
+        跳过 {{ brokerSkipped.length }} 行（不静默丢弃，逐条列出）：
+        <ul class="mt-1 space-y-0.5 list-disc list-inside">
+          <li v-for="(s, i) in brokerSkipped.slice(0, 8)" :key="i">
+            第 {{ s.line }} 行：{{ s.reason }}
+            <span class="text-muted font-mono">（{{ s.raw.slice(0, 48) }}）</span>
+          </li>
+        </ul>
+      </div>
+
+      <div v-if="brokerReport" class="space-y-2">
+        <div class="text-[11px]" :class="brokerReport.ok ? 'text-positive' : 'text-warn'">
+          {{ brokerReport.ok ? '全部一致' : `${brokerReport.issues.length} 处差异` }} ·
+          券商 {{ brokerReport.brokerFills }} 笔 / 本机 {{ brokerReport.localOrders }} 单
+        </div>
+        <table class="w-full text-[11px]">
+          <thead class="text-muted">
+            <tr class="text-left border-b border-edgeSoft">
+              <th class="py-1">标的</th>
+              <th>方向</th>
+              <th class="text-right">本机股数</th>
+              <th class="text-right">券商股数</th>
+              <th class="text-right">本机均价</th>
+              <th class="text-right">券商均价</th>
+              <th class="pl-2">结论</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(p, i) in brokerReport.pairs" :key="i" class="border-b border-edgeSoft/50">
+              <td class="py-1 font-num text-gray-300">{{ p.code }}</td>
+              <td :class="p.side === 'buy' ? 'text-positive' : 'text-negative'">{{ p.side === 'buy' ? '买' : '卖' }}</td>
+              <td class="text-right font-num">{{ p.localQty }}</td>
+              <td class="text-right font-num">{{ p.brokerQty }}</td>
+              <td class="text-right font-num">{{ p.localAvgPrice === null ? '—' : p.localAvgPrice.toFixed(3) }}</td>
+              <td class="text-right font-num">{{ p.brokerAvgPrice === null ? '—' : p.brokerAvgPrice.toFixed(3) }}</td>
+              <td class="pl-2" :class="p.status === 'match' ? 'text-positive' : 'text-warn'">
+                {{ p.status === 'match' ? '一致' : p.note }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="text-[11px] text-muted leading-relaxed">{{ brokerReport.note }}</div>
+      </div>
     </section>
 
     <!-- 计算留痕（run_log）：回测/样本外/稳健性/冻结每次一条，只读 -->

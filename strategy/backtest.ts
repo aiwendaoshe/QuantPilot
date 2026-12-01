@@ -20,6 +20,16 @@ import {
   resolveDelistWindowOfBars,
 } from './delistGuard';
 import { impactOf, DEFAULT_IMPACT_COEF } from './paperFill';
+import {
+  DEFAULT_LIMIT_DOWN_DECAY,
+  DEFAULT_VOL_REF,
+  DEFAULT_VOL_WINDOW,
+  liquidityFactorOf,
+  sellableShares as computeSellableShares,
+  streakSeriesOf,
+  volMultiplierOf,
+  volSeriesOf,
+} from './liquidity';
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, type RiskLimits, type RiskState } from '../src/shared/riskGate';
 import { rankScoreOf } from './scoring';
 import { applyEvent, rebuildFromEvents } from './orderMachine';
@@ -139,20 +149,58 @@ export function runBacktest(
   const delistOutDate = new Map<string, string>();
   /** v0.9.44：code → 整理期**首日**（该日无涨跌幅限制） */
   const delistFirstDay = new Map<string, string>();
+  /**
+   * v0.9.45：恐慌流动性与波动率的**逐日序列**（与 bars 等长，按索引取）。
+   * ★ 只在启用时才算（默认启用）；关闭时保持旧口径做对照实验。
+   */
+  const limitDownDecay = Math.max(
+    0.01,
+    Math.min(1, Number(options.limitDownDecayPct ?? DEFAULT_LIMIT_DOWN_DECAY)),
+  );
+  const limitDownLiquidity = options.limitDownLiquidity !== false;
+  const impactVolRef = Math.max(0.001, Number(options.impactVolRef ?? DEFAULT_VOL_REF));
+  const impactVolWindow = Math.max(5, Math.floor(Number(options.impactVolWindow ?? DEFAULT_VOL_WINDOW)));
+  /** code → date → bars 下标（取「上一交易日」的 streak/σ 用） */
+  const barIdxOf = new Map<string, Map<string, number>>();
+  /** code → 每日连续跌停天数（含当日） */
+  const streakSeries = new Map<string, number[]>();
+  /** code → 每日滚动 σ */
+  const volSeries = new Map<string, (number | null)[]>();
 
   for (const s of pool) {
     const m = new Map<string, DailyBar>();
-    for (const b of s.bars) m.set(b.date, b);
+    const idx = new Map<string, number>();
+    for (let i = 0; i < s.bars.length; i += 1) {
+      const b = s.bars[i]!;
+      m.set(b.date, b);
+      idx.set(b.date, i);
+    }
     barByDate.set(s.meta.code, m);
+    barIdxOf.set(s.meta.code, idx);
     nameByCode.set(s.meta.code, s.meta.name);
     if (s.bars.length) lastBarDate.set(s.meta.code, s.bars[s.bars.length - 1].date);
 
     // v0.9.44：窗口判定统一走 delistGuard（与 paper 结算、选股层同一份口径）
     const win = resolveDelistWindowOfBars(s.bars, s.meta.outDate, delistTailDays);
-    if (!win) continue;
-    delistTail.set(s.meta.code, new Set(win.dates));
-    delistOutDate.set(s.meta.code, win.outDate);
-    delistFirstDay.set(s.meta.code, win.firstDay);
+    if (win) {
+      delistTail.set(s.meta.code, new Set(win.dates));
+      delistOutDate.set(s.meta.code, win.outDate);
+      delistFirstDay.set(s.meta.code, win.firstDay);
+    }
+
+    /**
+     * v0.9.45：连续跌停序列 + 滚动波动率序列（全池一次性正序算好，O(N)）。
+     * ★ 无涨跌幅限制日（整理期首日）必须把跌停数链断开 —— 那天没有「跌停」概念，
+     *   否则整理期首日的大跌会被当成跌停第一天，凭空给出一个缩量惩罚。
+     * ★ 两条序列无条件算：只在真正用到时才起作用的判断（impactCoef/开关）放在使用点上，
+     *   免得「先算哪条」依赖于参数声明顺序 —— 那个顺序错误编译器不一定报得出来。
+     */
+    const firstDay = delistFirstDay.get(s.meta.code);
+    streakSeries.set(
+      s.meta.code,
+      streakSeriesOf(s.bars, s.meta.code, s.meta.name, (d) => isNoLimitDate(firstDay, d)),
+    );
+    volSeries.set(s.meta.code, volSeriesOf(s.bars, impactVolWindow));
   }
 
   /** 该股是否为「已退市且数据结束于退市日附近」的标的 */
@@ -199,6 +247,10 @@ export function runBacktest(
   let delistBlockedSells = 0;
   /** 整理期内因流动性不足只能部分卖出的次数 */
   let delistPartialSells = 0;
+  /** v0.9.45：非整理期因**连续跌停缩量**而一股都卖不掉的次数 */
+  let liquidityBlockedSells = 0;
+  /** v0.9.45：非整理期因连续跌停缩量只能部分卖出的次数 */
+  let liquidityPartialSells = 0;
   /** 被迫按最后可得收盘价清算的笔数（⚠️ 这是最乐观假设，不是真实可成交价） */
   let delistForcedExits = 0;
   /** 被迫清算的股数合计 */
@@ -324,16 +376,54 @@ export function runBacktest(
   };
 
   /**
-   * 整理期内单日可卖出的股数上限。
-   * 非整理期的持仓不受限（返回 want）；整理期按当日成交量的折价比例放行，
-   * 停牌/零成交则一股都卖不掉 —— 这是退市前流动性枯竭最直接的后果。
+   * v0.9.45：某交易日**开盘前就已经知道**的连续跌停天数与波动率。
+   * ★ 一律取「上一交易日」的值：今天能卖多少、冲击多大，取决于开盘前掌握的信息。
+   *   拿当日收盘去判「今天是不是跌停」再决定今天卖不卖得掉，是标准的未来函数。
+   */
+  const priorIdxOf = (code: string, date: string): number => {
+    const i = barIdxOf.get(code)?.get(date);
+    return i === undefined ? -1 : i - 1;
+  };
+  const priorStreakOf = (code: string, date: string): number => {
+    if (!limitDownLiquidity) return 0;
+    const i = priorIdxOf(code, date);
+    if (i < 0) return 0;
+    return streakSeries.get(code)?.[i] ?? 0;
+  };
+  const priorSigmaOf = (code: string, date: string): number | null => {
+    const i = priorIdxOf(code, date);
+    if (i < 0) return null;
+    return volSeries.get(code)?.[i] ?? null;
+  };
+  /** 当日该股的流动性折减 —— 同一个 factor 同时喂「可卖多少股」与「冲击的参与率分母」 */
+  const liquidityAt = (code: string, date: string, volume: number): { factor: number; effectiveVolume: number } => {
+    const f = liquidityFactorOf({
+      limitDownStreak: priorStreakOf(code, date),
+      inDelistWindow: inDelistTail(code, date),
+      delistVolumeFactor,
+      decay: limitDownDecay,
+      limitDownLiquidity,
+    });
+    const v = Number(volume);
+    return { factor: f.factor, effectiveVolume: Number.isFinite(v) && v > 0 ? v * f.factor : 0 };
+  };
+
+  /**
+   * 整理期 + 连续跌停缩量后单日可卖出的股数上限。
+   * v0.9.45：折减口径统一走 strategy/liquidity（与 paper 日常结算是同一份函数），
+   * 本函数只负责把回测侧的几个上下文（整理期、上一交易日的跌停数）喂进去。
    * 卖出不要求整手（A 股允许零股卖出），故不取整到 100。
    */
-  const sellableShares = (code: string, date: string, want: number, volume: number): number => {
-    if (!inDelistTail(code, date)) return want;
-    if (!(volume > 0)) return 0;
-    return Math.min(want, Math.floor(volume * delistVolumeFactor));
-  };
+  const sellableShares = (code: string, date: string, want: number, volume: number): number =>
+    computeSellableShares({
+      want,
+      volume,
+      limitDownStreak: priorStreakOf(code, date),
+      inDelistWindow: inDelistTail(code, date),
+      delistVolumeFactor,
+      decay: limitDownDecay,
+      limitDownLiquidity,
+    }).qty;
 
   /**
    * 被迫清算价 = 最后可得收盘价 ×(1-滑点) × 残值回收率。
@@ -366,7 +456,25 @@ export function runBacktest(
     if (sellQty <= 0) return;
     // ★ v0.9.44 冲击成本：卖出参与率越高，成交价越差（只向不利方向）。
     //   成交量缺失时不施加 —— 没有分母就不编数字。
-    const sellImpact = impactOf(sellQty, barByDate.get(code)?.get(date)?.volume, impactCoef);
+    // ★ v0.9.45：分母换成**有效成交量**（跌停缩量后真正能成交的量），并乘波动率乘数。
+    //   用原始成交量做分母会系统性低估冲击：缩量之后同样是 1000 股，占「能成交的量」的比例更高。
+    // ★ v0.9.45 口径修正：被迫清算（delistForced）是「一字跌停封死、全天无卖出机会」之后的
+    //   **虚拟记账**，代码已经判定当天卖不掉，就不存在「我成交了多少股、占盘口多少比例」。
+    //   若再按被缩量打到近乎为零的有效成交量算参与率，会得出接近 100% 的参与率并扣掉
+    //   两成价格 —— 那等于把「卖不掉」和「砸盘吃光枯竭盘口」两个互斥假设同时用上。
+    //   它的价格由 forcedExitPrice（收盘价 × 滑点 × 残值回收率）给定，残值折价本就应由
+    //   delistRecoveryRate 显式表达，不在这里重复扣一次。
+    const isVirtualLiquidation = reason === 'delistForced';
+    const rawVol = Number(barByDate.get(code)?.get(date)?.volume ?? 0);
+    const liq = liquidityAt(code, date, rawVol);
+    const sellImpact = isVirtualLiquidation
+      ? 0
+      : impactOf(
+        sellQty,
+        liq.effectiveVolume > 0 ? liq.effectiveVolume : null,
+        impactCoef,
+        volMultiplierOf(priorSigmaOf(code, date), impactVolRef),
+      );
     const px = Math.max(1e-6, exitPrice * (1 - sellImpact));
     const gross = sellQty * px;
     const fee = commission(gross);
@@ -487,8 +595,10 @@ export function runBacktest(
         //   注意「部分成交的价格劣化」是自动成立的：参与率按**实际成交股数**算，
         //   被容量截断到一半时只承担一半的冲击，不是一刀切。
         let buyPx = price;
+        // v0.9.45：波动率乘数按「上一交易日」的 σ 算好（当日开盘前已知），循环内不变
+        const buyVolMult = volMultiplierOf(priorSigmaOf(pb.code, date), impactVolRef);
         const recalc = (): void => {
-          buyPx = price * (1 + impactOf(qty, bm.volume, impactCoef));
+          buyPx = price * (1 + impactOf(qty, bm.volume, impactCoef, buyVolMult));
         };
         recalc();
         // 价格被自己推高后可能超出可用现金（预算原本按未劣化价算）→ 逐手回退并重算参与率
@@ -596,17 +706,23 @@ export function runBacktest(
           if (inDelistTail(code, date)) delistBlockedSells++;
           continue;
         }
-        // 整理期流动性不足 → 只能卖掉一部分，剩余顺延（真实整理期一天卖不完）
+        // 流动性不足 → 只能卖掉一部分，剩余顺延（真实整理期一天卖不完；
+        // v0.9.45 起连续跌停缩量也走这条分支，不再只认「整理期」）
         const capQty = sellableShares(code, date, pos.qty, bm.volume);
-        if (capQty <= 0 && inDelistTail(code, date)) {
+        if (capQty <= 0) {
+          // ★ v0.9.45 修复：原实现只在整理期内才把「卖不出去」记入顺延队列，
+          //   非整理期 capQty=0 时会掉到下面的 `settleExit(0)`（内部直接 return），
+          //   结果是「仓位留着、既没卖出也没计数」—— 典型的静默失败。现在一律顺延并计数。
           pendingSell.push({ code, reason: reason as ExitReason });
           blockedSells++;
-          delistBlockedSells++;
+          if (inDelistTail(code, date)) delistBlockedSells++;
+          else liquidityBlockedSells++;
           continue;
         }
         if (capQty < pos.qty) {
           settleExit(code, pos, date, exitPrice, capQty, reason as ExitReason);
-          delistPartialSells++;
+          if (inDelistTail(code, date)) delistPartialSells++;
+          else liquidityPartialSells++;
           pendingSell.push({ code, reason: reason as ExitReason });
           continue;
         }
@@ -629,17 +745,20 @@ export function runBacktest(
           if (inDelistTail(ps.code, date)) delistBlockedSells++;
           continue;
         }
-        // v0.9.41：整理期流动性不足 → 先卖能卖的部分，剩余继续顺延
+        // v0.9.41 流动性不足 → 先卖能卖的部分，剩余继续顺延
+        // v0.9.45：与 2a) 同一口径（整理期折价 × 连续跌停缩量），计数也按是否整理期分开
         const capQty = sellableShares(ps.code, date, pos.qty, bm.volume);
-        if (capQty <= 0 && inDelistTail(ps.code, date)) {
+        if (capQty <= 0) {
           pendingSell.push(ps);
           blockedSells++;
-          delistBlockedSells++;
+          if (inDelistTail(ps.code, date)) delistBlockedSells++;
+          else liquidityBlockedSells++;
           continue;
         }
         if (capQty < pos.qty) {
           settleExit(ps.code, pos, date, bm.open * (1 - options.slippage), capQty, ps.reason);
-          delistPartialSells++;
+          if (inDelistTail(ps.code, date)) delistPartialSells++;
+          else liquidityPartialSells++;
           pendingSell.push(ps);
           continue;
         }
@@ -717,10 +836,12 @@ export function runBacktest(
     {
       unfillableBuys, blockedSells, signalsGenerated, riskBlockedBuys, capacityCapped, capacityUnknown,
       delistBuyBlocked, delistBlockedSells, delistPartialSells, delistForcedExits, delistTrappedQty,
+      liquidityBlockedSells, liquidityPartialSells,
     },
     {
       selectionMode, riskLimits, positionPct, maxPositions, maxVolumePct,
       delistCount: delistTail.size, delistTailDays, delistVolumeFactor, delistRecoveryRate,
+      limitDownDecay, limitDownLiquidity, impactVolRef, impactVolWindow,
     },
     ctx,
     orderBook,
@@ -806,6 +927,9 @@ interface Counters {
   delistPartialSells: number;
   delistForcedExits: number;
   delistTrappedQty: number;
+  /* v0.9.45 恐慌缩量（非整理期的连续跌停） */
+  liquidityBlockedSells: number;
+  liquidityPartialSells: number;
 }
 
 interface ModeInfo {
@@ -820,6 +944,15 @@ interface ModeInfo {
   delistVolumeFactor: number;
   /** 被迫清算时的残值回收率（1 = 只做披露不折价） */
   delistRecoveryRate: number;
+  /* v0.9.45 恐慌缩量 + 波动率冲击 */
+  /** 连续跌停每日可卖量的衰减基数 */
+  limitDownDecay: number;
+  /** 是否启用跌停缩量 */
+  limitDownLiquidity: boolean;
+  /** 冲击成本的波动率参考值 */
+  impactVolRef: number;
+  /** 估 σ 的窗口（交易日） */
+  impactVolWindow: number;
 }
 
 function buildResult(
@@ -878,6 +1011,10 @@ function buildResult(
       ? `冲击成本（v0.9.44）：成交价按参与率平方根劣化，系数 ${impactCoef}（参与率 5% → 约 2.2%、1% → 约 1%）；`
         + '成交量缺失的交易日不施加冲击（没有分母就不编数字）'
       : '⚠️ 未建模冲击成本：按此口径成交价一分不差，等于假设自己的单子对市场没有影响',
+    impactCoef > 0
+      ? `冲击成本的波动率项（v0.9.45）：乘数 = σ(近 ${m.impactVolWindow} 日收益率标准差) / ${(m.impactVolRef * 100).toFixed(1)}%，`
+        + '夹在 [0.5, 3] 之间；σ 按「上一交易日」取（开盘前已知，不用当日收盘），样本不足按 1.0 不施加'
+      : '（冲击成本已关闭，波动率项随之不生效）',
     '止损价为日线理想成交假设（已加额外滑点惩罚）；qfq 前复权序列随除权重绘，历史绝对价位非当时实盘价',
   ];
   if (m.selectionMode === 'topN') {
@@ -898,6 +1035,18 @@ function buildResult(
   notes.push(
     `前置风控：拦截买入 ${c.riskBlockedBuys} 笔（单票/总仓位/持仓数/单日熔断）；` +
       '风控只保证「不越过你设的上限」，不代表被放行的标的会涨',
+  );
+  // v0.9.45：恐慌缩量如实披露（不管有没有触发都要说清楚口径）
+  notes.push(
+    m.limitDownLiquidity
+      ? `恐慌缩量（v0.9.45）：卖出可成交量 = 当日成交量 × 衰减^(上一交易日的连续跌停天数)，衰减基数 ${m.limitDownDecay}；`
+        + '第 1 天 ×0.5、第 2 天 ×0.25、第 3 天 ×0.125 —— 越跌越卖不动。'
+        + '跌停封板另计（一字跌停直接视为卖不掉）。'
+        + (c.liquidityBlockedSells > 0 || c.liquidityPartialSells > 0
+          ? `本次因此顺延 ${c.liquidityBlockedSells} 次、只能部分卖出 ${c.liquidityPartialSells} 次。`
+          : '本次未触发（持仓期间没有遇到连续跌停）。')
+        + '未建模：封单大小、盘中打开跌停后重新封上。'
+      : '⚠️ 已关闭恐慌缩量（limitDownLiquidity=false）：跌停日照当日成交量全额可卖，属乐观对照口径',
   );
   if (m.delistCount > 0) {
     notes.push(
@@ -952,6 +1101,8 @@ function buildResult(
     delistTrappedQty: c.delistTrappedQty,
     delistBuyBlocked: c.delistBuyBlocked,
     delistCount: m.delistCount,
+    liquidityBlockedSells: c.liquidityBlockedSells,
+    liquidityPartialSells: c.liquidityPartialSells,
     selectionMode: m.selectionMode,
     riskLimits: m.riskLimits,
     configSnapshot: ctx?.configSnapshot,

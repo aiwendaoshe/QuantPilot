@@ -9,7 +9,10 @@ import {
   ORDER_TRANSITIONS,
 } from '../../../strategy/orderMachine';
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, DEFAULT_RISK_LIMITS } from '../../shared/riskGate';
+import { parseBrokerCsv, reconcileWithBroker, rangeOfFills } from '../../../strategy/brokerReconcile';
 import type {
+  BrokerFillRow,
+  BrokerReconcileReport,
   OrderRecord,
   OrderEvent,
   OrderCreateInput,
@@ -328,6 +331,92 @@ function placeFromSignals(input: PlaceFromSignalsInput | undefined): PlaceFromSi
   };
 }
 
+/* ===================== v0.9.45 实盘对账 ===================== */
+
+/**
+ * 导入券商成交流水（用户粘贴 CSV / 制表符）。
+ *
+ * ★ 这不是「连券商」。用户自己从券商客户端导出成交明细、粘贴进来，软件只负责解析与比对。
+ * ★ `dryRun` 只解析不入库 —— 让用户先看清「解析出几笔、跳过了哪几行」再决定要不要写库。
+ * ★ 解析失败的行**一条都不丢**，全部带行号与原因回传给 UI。
+ */
+function importBrokerFills(req?: { text: string; dryRun?: boolean }): {
+  ok: boolean;
+  parsed: number;
+  inserted: number;
+  skipped: { line: number; raw: string; reason: string }[];
+  note: string;
+} {
+  const text = String(req?.text ?? '');
+  if (!text.trim()) {
+    return { ok: false, parsed: 0, inserted: 0, skipped: [], note: '没有粘贴任何内容' };
+  }
+  const r = parseBrokerCsv(text);
+  const head = `识别到 ${r.fills.length} 笔成交（分隔符 ${r.delimiter === '\t' ? '制表符' : '逗号'}，`
+    + `${r.headerDetected ? '含表头' : '无表头·按固定列序'}），跳过 ${r.skipped.length} 行。`;
+  if (req?.dryRun === true) {
+    return {
+      ok: r.fills.length > 0,
+      parsed: r.fills.length,
+      inserted: 0,
+      skipped: r.skipped,
+      note: `${head}（试解析：未写入数据库）`,
+    };
+  }
+  const inserted = dataService.brokerFillUpsertMany(
+    r.fills.map((f) => ({
+      tradeDate: f.tradeDate,
+      code: f.code,
+      name: f.name,
+      side: f.side,
+      qty: f.qty,
+      price: f.price,
+      fee: f.fee,
+      brokerOrderId: f.brokerOrderId,
+      raw: f.raw,
+    })),
+  );
+  log.info(`[order] 导入券商流水 ${r.fills.length} 笔，新增 ${inserted} 笔（重复导入会被唯一键挡住）`);
+  return {
+    ok: inserted > 0 || r.fills.length > 0,
+    parsed: r.fills.length,
+    inserted,
+    skipped: r.skipped,
+    note:
+      `${head}入库新增 ${inserted} 笔`
+      + `（${r.fills.length - inserted} 笔为重复导入，已按「日期+代码+方向+数量+价格+编号」去重）。`
+      + '★ 这些是**外部快照**：本机台账没有被改动，对账只做比对不改账。',
+  };
+}
+
+/** 与已导入的券商流水做对账（不改任何台账，只出报告） */
+function reconcileBroker(): BrokerReconcileReport {
+  const rows = dataService.brokerFills();
+  const fills = rows.map((r) => ({
+    tradeDate: r.tradeDate,
+    code: r.code,
+    name: r.name,
+    side: r.side,
+    qty: r.qty,
+    price: r.price,
+    fee: r.fee,
+    brokerOrderId: r.brokerOrderId,
+    raw: '',
+  }));
+  const { from, to } = rangeOfFills(fills);
+  return reconcileWithBroker(dataService.orders(), fills, { from, to });
+}
+
+function brokerFillList(): BrokerFillRow[] {
+  return dataService.brokerFills();
+}
+
+function clearBrokerFills(): { ok: boolean; note: string } {
+  dataService.brokerFillClear();
+  log.info('[order] 券商流水已清空');
+  return { ok: true, note: '已清空的只是导入的外部流水，本机 paper 台账一字未动。' };
+}
+
 export const orderService = {
   list,
   create,
@@ -338,4 +427,8 @@ export const orderService = {
   canAdvance,
   account,
   placeFromSignals,
+  importBrokerFills,
+  reconcileBroker,
+  brokerFillList,
+  clearBrokerFills,
 };

@@ -414,11 +414,60 @@ const detail = computed(() => {
               <input v-model="form.excludeDelist" type="checkbox" @change="dirty = true" />
               排除退市整理期
             </label>
+            <label
+              class="text-[11px] text-muted flex items-end gap-1 pb-1"
+              title="最近两个已公告年报归母净利润均为负 → 排除（按公告日做时点判定；无财报数据的不排除但会计数）"
+            >
+              <input v-model="form.excludeTwoYearLoss" type="checkbox" @change="dirty = true" />
+              排除连亏两年
+            </label>
+            <label
+              class="text-[11px] text-muted flex items-end gap-1 pb-1"
+              title="最新已公告一期归母股东权益 < 0 → 排除"
+            >
+              <input v-model="form.excludeNegativeEquity" type="checkbox" @change="dirty = true" />
+              排除净资产为负
+            </label>
+            <label class="text-[11px] text-muted" title="连续跌停时每日可卖量的衰减基数：0.5 = 每天打半折">
+              跌停衰减（每日×）
+              <input
+                :value="Math.round(form.limitDownDecay * 100) / 100"
+                type="number" step="0.05" min="0.05" max="1" class="input w-full text-xs mt-0.5"
+                @input="form.limitDownDecay = Number(($event.target as HTMLInputElement).value); dirty = true"
+              />
+            </label>
+            <label class="text-[11px] text-muted" title="整理期内单日可卖量 = 当日成交量 × 该比例">
+              整理期折价（占比）
+              <input
+                :value="Math.round(form.delistVolumeFactor * 1000) / 10"
+                type="number" step="1" min="0" max="100" class="input w-full text-xs mt-0.5"
+                @input="form.delistVolumeFactor = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+              />
+            </label>
+            <label class="text-[11px] text-muted" title="冲击乘数 = σ(近20日) / 该参考值，夹在 [0.5, 3]">
+              波动率参考（%）
+              <input
+                :value="Math.round(form.impactVolRef * 1000) / 10"
+                type="number" step="0.5" min="0.1" max="20" class="input w-full text-xs mt-0.5"
+                @input="form.impactVolRef = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+              />
+            </label>
+            <label class="text-[11px] text-muted flex items-end gap-1 pb-1" title="关掉 = 跌停日照成交量全额可卖（乐观对照口径）">
+              <input v-model="form.limitDownLiquidity" type="checkbox" @change="dirty = true" />
+              启用跌停缩量
+            </label>
           </div>
           <p class="text-[11px] text-muted leading-relaxed">
-            冲击系数：成交价按「本单股数 / 当日成交量」的平方根劣化（系数 10 → 参与率 5% 时约贵 2.2%）。
+            冲击系数：成交价按「本单股数 / 当日成交量」的平方根劣化（系数 10 → 参与率 5% 时约贵 2.2%），
+            再乘波动率乘数（σ / 参考值，夹在 0.5~3 倍）。
             调到 0 会让纸面净值变好，但那是<strong class="text-gray-300">成本被拿掉</strong>，不是策略变强。
-            排除项默认开启：ST 涨跌幅 5%、退市整理期 15 个交易日后强制摘牌，都与「持有 N 天」的假设冲突。
+            排除项默认开启：ST 涨跌幅 5%、退市整理期 15 个交易日后强制摘牌，
+            「连亏两年 / 净资产为负」是交易所强制 *ST 的硬条件 —— 等名字带 ST 才躲，等于等跌完才躲。
+          </p>
+          <p class="text-[11px] text-amber-300/70 leading-relaxed">
+            跌停缩量：卖出可成交量 = 当日成交量 × 整理期折价 × 衰减<sup>上一交易日的连续跌停天数</sup>
+            （0.5 → 首日半量、次日四分之一、第三日八分之一）。卖出超过可成交量时按<strong class="text-gray-300">部分成交</strong>处理，
+            剩余顺延到下一交易日 —— 真实盘里跌停时就是这么卖不掉的。
           </p>
           <button class="btn btn-primary w-full" :disabled="busy || !dirty" @click="saveParams">保存参数</button>
         </div>

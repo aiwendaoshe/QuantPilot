@@ -94,6 +94,12 @@ export interface OrderEvent {
    * 费用必须进现金，否则纸面收益会系统性虚高 —— 这是「日常化」能否信的第一道坎。
    */
   fee?: number;
+  /**
+   * v0.9.45 事件来源：`paper`（本机模拟流水）/ `broker`（券商成交流水映射回来）/
+   * `manual`（人工推进）。用途是留痕：对账时要能分清「这条是本机判定的成交」
+   * 和「这条是券商真实回报」，两者混淆等于自欺。
+   */
+  source?: 'paper' | 'broker' | 'manual';
 }
 
 /** 新建订单入参 */
@@ -133,6 +139,55 @@ export interface ReconcileReport {
   checkedAt: string;
   orders: number;
   events: number;
+  issues: ReconcileIssue[];
+  ok: boolean;
+  note: string;
+}
+
+/**
+ * v0.9.45 实盘对账：券商成交流水（用户从券商客户端导出后粘贴导入）。
+ *
+ * ★ 它是**外部快照**，不是本机成交：软件不连券商、不自动同步。
+ *   对账 = 这张表与本机 paper 台账逐组比对，差异一条条列出来。
+ */
+export interface BrokerFillRow {
+  id: number;
+  tradeDate: string;
+  code: string;
+  name: string;
+  side: OrderSide;
+  qty: number;
+  price: number;
+  fee: number;
+  brokerOrderId: string;
+  importedAt: string;
+}
+
+/** v0.9.45 实盘对账：一组（标的 + 方向）的比对结果 */
+export interface BrokerPairRow {
+  code: string;
+  side: OrderSide;
+  localQty: number;
+  localAmount: number;
+  localAvgPrice: number | null;
+  brokerQty: number;
+  brokerAmount: number;
+  brokerAvgPrice: number | null;
+  /** 本机成交笔数 / 券商成交笔数 */
+  localCount: number;
+  brokerCount: number;
+  status: 'match' | 'remote-only' | 'local-only' | 'qty-mismatch';
+  note: string;
+}
+
+/** v0.9.45 实盘对账报告 */
+export interface BrokerReconcileReport {
+  checkedAt: string;
+  /** 参与比对的券商流水条数 */
+  brokerFills: number;
+  /** 参与比对的本地订单数 */
+  localOrders: number;
+  pairs: BrokerPairRow[];
   issues: ReconcileIssue[];
   ok: boolean;
   note: string;

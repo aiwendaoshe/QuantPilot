@@ -8,6 +8,7 @@ data/preview/
 data/reports/
 build/
 _smoke/
+_sandbox/
 python/__pycache__/
 __pycache__/
 *.tsbuildinfo

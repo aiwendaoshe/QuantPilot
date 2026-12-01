@@ -6,6 +6,14 @@ import { strategyService } from './strategyService';
 import { persistRunLog } from './runLog';
 import { buildPaperAccount, applyEvent } from '../../../strategy/orderMachine';
 import { evaluateFill, limitPriceOf } from '../../../strategy/paperFill';
+// v0.9.45 恐慌缩量与波动率：与回测共用 strategy/liquidity，不另写一套折减
+import {
+  dailyVolOf,
+  sellableShares,
+  streakSeriesOf,
+} from '../../../strategy/liquidity';
+// v0.9.45 财报口径：与选股层共用同一个纯函数
+import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, type RiskLimits } from '../../shared/riskGate';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
 import { getAppInfo } from '../appInfo';
@@ -342,6 +350,26 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         return new Map<string, import('@shared/types/paper').PaperDelistContext>();
       }
     })();
+    /**
+     * v0.9.45：结算涉及标的的「上一交易日前」K 线。
+     * ★ 只对本次真正要结算的少数几只查（每只一条索引查询）；全市场扫描另有流式入口。
+     */
+    const hist = (() => {
+      try {
+        return dataService.barsBefore(pendingOrders.map((o) => o.code), tradeDate, 30);
+      } catch (e) {
+        notes.push(`历史 K 线读取失败（本轮不施加跌停缩量与波动率）：${e instanceof Error ? e.message : String(e)}`);
+        return new Map<string, import('@shared/types/stock').DailyBar[]>();
+      }
+    })();
+    /** 取该标的「上一交易日为止」的连续跌停天数与 σ */
+    const histOf = (code: string, name: string, firstDay?: string): { streak: number; sigma: number | null } => {
+      const h = hist.get(code) ?? [];
+      if (!h.length) return { streak: 0, sigma: null };
+      const series = streakSeriesOf(h, code, name, (dt) => Boolean(firstDay) && dt === firstDay);
+      const streak = series.length ? (series[series.length - 1] ?? 0) : 0;
+      return { streak, sigma: dailyVolOf(h, null, 20) };
+    };
     for (const o of pendingOrders) {
       const remaining = Math.max(0, Number(o.orderQty) - Number(o.filledQty));
       const limit = Number(o.limitPrice) || 0;
@@ -353,6 +381,27 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
 
       const bar = bars.get(o.code) ?? null;
       const dctx = delistCtx.get(o.code);
+      /**
+       * v0.9.45：上一交易日为止的连续跌停天数与 σ。
+       * ★ 只用 tradeDate **之前**的 K 线：今天能卖多少、冲击多大，取决于开盘前就知道的事；
+       *   拿当日收盘判「今天是跌停」再决定今天卖不卖得掉，是未来函数。
+       */
+      const prior = histOf(o.code, o.name, dctx?.firstDay);
+      /**
+       * v0.9.45：卖出容量 —— 市场约束（整理期折价 × 连续跌停缩量），不是自律约束。
+       * 买入不施加（跌停时买盘充裕，买不进的真实原因是封板，已由一字涨停判定挡住）。
+       */
+      const liq = o.side === 'sell' && bar
+        ? sellableShares({
+          want: remaining,
+          volume: bar.volume,
+          limitDownStreak: prior.streak,
+          inDelistWindow: dctx?.inWindow === true,
+          delistVolumeFactor: params.delistVolumeFactor,
+          decay: params.limitDownDecay,
+          limitDownLiquidity: params.limitDownLiquidity,
+        })
+        : null;
       const d = evaluateFill({
         side: o.side,
         code: o.code,
@@ -365,7 +414,18 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         noPriceLimit: dctx?.noPriceLimit === true,
         volume: bar ? bar.volume : null,
         impactCoef: params.impactCoef,
+        // v0.9.45：波动率乘数（上一交易日 σ）+ 有效可成交量（部分成交）
+        sigma: prior.sigma,
+        volRef: params.impactVolRef,
+        capacityShares: liq ? liq.qty : null,
+        liquidityNote: liq && liq.parts.length ? liq.note : undefined,
       });
+      if (liq && liq.qty < remaining && d.action === 'fill') {
+        notes.push(
+          `${o.name}(${o.code}) ${tradeDate} 卖出受流动性限制：委托 ${remaining} 股，`
+          + `当日只能成交 ${liq.qty} 股（${liq.parts.join(' × ')}），剩余顺延到下一交易日`,
+        );
+      }
       if (dctx?.noPriceLimit) {
         notes.push(
           `${o.name}(${o.code}) ${tradeDate} 为退市整理期首日（无涨跌幅限制），`
@@ -435,7 +495,13 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         }
       }
 
-      const type = d.action === 'fill' ? 'fill' : 'cancel';
+      /**
+       * v0.9.45：部分成交必须发 `partialFill` 事件，而不是 `fill`。
+       * `partialFill` 会把订单留在 `partiallyFilled` 状态，下一天自然流程继续处理剩余量；
+       * 若仍发 `fill`，状态机会把「只成交了一半」记成「全部成交」，右侧账立刻失真，
+       * 而且这种错误**不会报错** —— 只会在净值上表现成「神奇地躲过了跌停」。
+       */
+      const type = d.action === 'fill' ? (d.partial ? 'partialFill' : 'fill') : 'cancel';
       // ★ 状态机要求 submitted → accepted → filled：真实券商也是「受理后才谈成交」。
       //   v0.9.42 开发时踩过这个坑 —— 直接从 submitted 发 fill 会被状态机拒绝，
       //   结果是「每天都有挂单、从来没有成交」，纸面净值永远一条直线。这里先补一条受理事件。
@@ -578,7 +644,13 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
     const screen = await strategyService.runScreener(
       {
         date: tradeDate,
-        filter: { excludeSt: params.excludeSt, excludeDelisting: params.excludeDelist },
+        filter: {
+          excludeSt: params.excludeSt,
+          excludeDelisting: params.excludeDelist,
+          // v0.9.45：财报两条同样显式传，理由同上
+          excludeTwoYearLoss: params.excludeTwoYearLoss,
+          excludeNegativeEquity: params.excludeNegativeEquity,
+        },
       },
       params.topN,
     );
@@ -590,6 +662,17 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         `选股层已排除 ${screen.filteredCount} 只风险标的（`
         + `${params.excludeSt ? 'ST/风险警示' : '未排除 ST'}、`
         + `${params.excludeDelist ? '退市整理期' : '未排除退市整理'}）`,
+      );
+    }
+    if (typeof screen.financialExcluded === 'number' && screen.financialExcluded > 0) {
+      notes.push(
+        `选股层按财报口径排除 ${screen.financialExcluded} 只（连亏两年 / 净资产为负，按公告日做时点判定）`,
+      );
+    }
+    if (typeof screen.financialUnknown === 'number' && screen.financialUnknown > 0) {
+      notes.push(
+        `选股池内 ${screen.financialUnknown} 只无可用财报数据 → 财报口径判不了（未排除，`
+        + '如需覆盖请到「设置 · 财报数据」拉取）',
       );
     }
 
@@ -620,6 +703,20 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
       }
     })();
     let riskBlockedCandidates = 0;
+    /**
+     * v0.9.45：候选标的的财报事实（只查这几只，几毫秒）。
+     * ★ 与选股层同一个纯函数判定；这一层存在的理由是「signals 可能来自旧口径的缓存」。
+     */
+    const finIndex = (params.excludeTwoYearLoss || params.excludeNegativeEquity)
+      ? (() => {
+        try {
+          return indexFinancial(dataService.financialRows(topSignals.map((s) => s.code)));
+        } catch {
+          return new Map<string, import('@shared/types/financial').FinancialRow[]>();
+        }
+      })()
+      : new Map<string, import('@shared/types/financial').FinancialRow[]>();
+    const finUnknown: string[] = [];
 
     for (const sig of topSignals) {
       const code = sig.code;
@@ -657,6 +754,21 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
           push(false, 0, 0, 0, `${name} 处于退市整理期或已退市（${dc.basis}），按当前口径排除建仓`);
           continue;
         }
+      }
+
+      /* v0.9.45 财报口径第二道拦截：连亏两年 / 净资产为负（按公告日做时点判定）。
+         「不知道」不算「没问题」：无财报数据的标的只记 note，不拦。 */
+      if (params.excludeTwoYearLoss || params.excludeNegativeEquity) {
+        const v = verdictOfIndexed(finIndex, code, tradeDate, {
+          excludeTwoYearLoss: params.excludeTwoYearLoss,
+          excludeNegativeEquity: params.excludeNegativeEquity,
+        });
+        if (v.excluded) {
+          riskBlockedCandidates += 1;
+          push(false, 0, 0, 0, `${name} 财报口径排除建仓：${v.reason}`);
+          continue;
+        }
+        if (!v.known) finUnknown.push(`${name}(${code})`);
       }
 
       const limit = limitPriceOf(bar.close, 'buy', params.limitBufferPct);
@@ -717,8 +829,16 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
     /* ================= Step 4：记账（当日收盘快照） ================= */
     if (riskBlockedCandidates > 0) {
       notes.push(
-        `建单前第二道拦截：${riskBlockedCandidates} 只候选因 ST/退市整理口径被拒（选股层已拦一次，`
+        `建单前第二道拦截：${riskBlockedCandidates} 只候选因 ST/退市整理/财报口径被拒（选股层已拦一次，`
         + '这里是防「缓存里的旧口径结果」和「参数中途被改」的兜底）',
+      );
+    }
+    // ★ v0.9.45：财报未知必须如实写出来。「没排除」有两种完全不同的含义，
+    //   一是「查了，没问题」，二是「没数据，判不了」—— 混为一谈就是自欺。
+    if (finUnknown.length > 0) {
+      notes.push(
+        `财报口径未知 ${finUnknown.length} 只（库内无截至 ${tradeDate} 已公告的财报，`
+        + `未排除但也不代表没问题）：${finUnknown.slice(0, 5).join('、')}${finUnknown.length > 5 ? ' 等' : ''}`,
       );
     }
     const finalAcc = accountOf(params, bars, tradeDate);

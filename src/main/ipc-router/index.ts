@@ -16,6 +16,7 @@ import { entryCheckService } from '../services/entryCheckService';
 import { orderService } from '../services/orderService';
 import { readinessService } from '../services/readinessService';
 import { paperDailyService } from '../services/paperDailyService';
+import { financialService } from '../services/financialService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -237,7 +238,30 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.PAPER_DAILY_BACKFILL]: (_e, req) => paperDailyService.backfill(req ?? undefined),
   [IPC.PAPER_DAILY_PARAMS_SAVE]: (_e, req) => paperDailyService.setParams(req),
   [IPC.PAPER_DAILY_RESET]: (_e, req) => paperDailyService.reset(String(req?.confirm ?? '')),
-  // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
+  // v0.9.45 实盘对账：导入券商成交流水 → 与本地 paper 台账分组比对（只读比对，不改账）
+  [IPC.ORDER_IMPORT_BROKER]: (_e, req) => orderService.importBrokerFills(req),
+  [IPC.ORDER_RECONCILE_BROKER]: () => orderService.reconcileBroker(),
+  [IPC.ORDER_BROKER_FILLS]: () => orderService.brokerFillList(),
+  [IPC.ORDER_BROKER_CLEAR]: () => orderService.clearBrokerFills(),
+  /**
+   * v0.9.45 财报数据拉取。
+   * ★ 拉完必须让选股缓存失效：财报进 key（financialVersion），但显式失效更稳 ——
+   *   万一 key 里的版本号因为并发写库没更新，旧结果会继续冒充新口径。
+   */
+  'financial:pull': async (_e, req) => {
+    const r = await financialService.pull(req ?? undefined);
+    strategyService.invalidateScreenCache('financial:pull');
+    return r;
+  },
+  'financial:status': () => ({
+    ...financialService.coverage(),
+    periods: financialService.previewPeriods(),
+  }),
+  'financial:clear': () => {
+    const r = financialService.clear();
+    strategyService.invalidateScreenCache('financial:clear');
+    return r;
+  },  // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
     const suggested = `QuantPilot-信号复盘-${new Date().toISOString().slice(0, 10)}.csv`;

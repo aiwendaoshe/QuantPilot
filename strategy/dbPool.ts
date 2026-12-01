@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import type { Database, Statement } from 'better-sqlite3';
 import type { DailyBar, StockMeta, StockSeries } from '../src/shared/types/stock';
 import type { PoolInfo } from '../src/shared/types/audit';
+import type { FinancialRow } from '../src/shared/types/financial';
 import { isAliveAt, hasPointInTimeFacts, clampSeed, DEFAULT_POOL_SEED, stratifiedSample, marketBucketOf } from './universe';
 
 // 选股/回测取池的「数据库直读」层：Worker 线程直接连同一份 quantpilot.db，
@@ -279,3 +280,29 @@ export function loadBacktestPool(
 
 /** 默认抽样种子（对外暴露，便于 UI 显示「本样本用哪个种子复现」） */
 export { DEFAULT_POOL_SEED };
+
+/**
+ * v0.9.45：一次性把全量财报事实读进内存（选股层做时点判定用）。
+ *
+ * ★ 为什么不逐只查库：全市场 5400 只 × 每股一条 SELECT，即使有索引也要几十秒，
+ *   而整张 financial 表通常只有几万行（几千只 × 近 3 年 8 期），一次读进来的代价可以忽略。
+ * ★ 老库没有这张表 → 返回空数组，语义是「财报未知 → 不排除但计数」，**不报错也不假装没问题**。
+ */
+export function loadFinancialRows(db: Pick<Database, 'prepare'>): FinancialRow[] {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT code AS code, report_date AS reportDate, notice_date AS noticeDate,
+                report_type AS reportType, net_profit AS netProfit, parent_equity AS parentEquity,
+                revenue AS revenue, eps AS eps, source AS source, fetched_at AS fetchedAt
+           FROM financial`,
+      )
+      .all() as FinancialRow[];
+    return rows.map((r) => ({
+      ...r,
+      reportType: (r.reportType ?? 'UNKNOWN') as FinancialRow['reportType'],
+    }));
+  } catch {
+    return [];
+  }
+}

@@ -53,6 +53,32 @@ export interface PaperParams {
    * 整理期连续跌停概率高、15 个交易日后强制摘牌，任何「持有 N 天等回归」的策略都不适用。
    */
   excludeDelist: boolean;
+  /**
+   * 整理期内单日可卖量 = 当日成交量 × 该比例（v0.9.45，默认 0.2）。
+   * ★ 补这一项是为了消掉一个**静默的口径分叉**：回测从 v0.9.41 起就按 20% 限制整理期卖出，
+   *   而 paper 日常结算此前完全没有容量约束 —— 同一个策略在两边跑出不同结果，且不报错。
+   */
+  delistVolumeFactor: number;
+  /**
+   * 连续跌停时每日可卖量的衰减基数（v0.9.45，默认 0.5）。
+   * `可卖量 = 当日成交量 × 衰减^(上一交易日的连续跌停天数)`：0.5 / 0.25 / 0.125 …
+   */
+  limitDownDecay: number;
+  /**
+   * 是否启用连续跌停缩量（v0.9.45，默认 true）。
+   * 关掉 = 跌停日照成交量全额可卖（乐观对照口径，纸面净值会变好，那不是策略变强）。
+   */
+  limitDownLiquidity: boolean;
+  /** 冲击成本的波动率参考值（v0.9.45，默认 0.02 = 日波动 2%，乘数夹在 [0.5, 3]） */
+  impactVolRef: number;
+  /**
+   * 选股层排除「连亏两年」（v0.9.45，默认 true）。
+   * 判据：最近两个**已公告**年报的归母净利润均为负（按公告日取，不按报告期 —— 见 financialGuard）。
+   * 无财报数据的标的不排除但会计数，绝不当作「没问题」。
+   */
+  excludeTwoYearLoss: boolean;
+  /** 选股层排除「净资产为负」（v0.9.45，默认 true）：最新已公告一期归母股东权益 < 0 */
+  excludeNegativeEquity: boolean;
 }
 
 export const DEFAULT_PAPER_PARAMS: PaperParams = {
@@ -69,6 +95,12 @@ export const DEFAULT_PAPER_PARAMS: PaperParams = {
   impactCoef: 0.1,
   excludeSt: true,
   excludeDelist: true,
+  delistVolumeFactor: 0.2,
+  limitDownDecay: 0.5,
+  limitDownLiquidity: true,
+  impactVolRef: 0.02,
+  excludeTwoYearLoss: true,
+  excludeNegativeEquity: true,
 };
 
 function num(v: unknown, fallback: number, min: number, max: number): number {
@@ -99,6 +131,13 @@ export function normalizePaperParams(input?: Partial<PaperParams> | null): Paper
     // 布尔项只认真正的 boolean：传 'false' 字符串不能悄悄变成 true
     excludeSt: typeof x.excludeSt === 'boolean' ? x.excludeSt : d.excludeSt,
     excludeDelist: typeof x.excludeDelist === 'boolean' ? x.excludeDelist : d.excludeDelist,
+    delistVolumeFactor: num(x.delistVolumeFactor, d.delistVolumeFactor, 0, 1),
+    limitDownDecay: num(x.limitDownDecay, d.limitDownDecay, 0.01, 1),
+    limitDownLiquidity: typeof x.limitDownLiquidity === 'boolean' ? x.limitDownLiquidity : d.limitDownLiquidity,
+    impactVolRef: num(x.impactVolRef, d.impactVolRef, 0.001, 0.2),
+    excludeTwoYearLoss: typeof x.excludeTwoYearLoss === 'boolean' ? x.excludeTwoYearLoss : d.excludeTwoYearLoss,
+    excludeNegativeEquity:
+      typeof x.excludeNegativeEquity === 'boolean' ? x.excludeNegativeEquity : d.excludeNegativeEquity,
   };
 }
 
@@ -116,6 +155,11 @@ export interface PaperDelistContext {
   inWindow: boolean;
   /** 该交易日是否**无涨跌幅限制**（整理期首日） */
   noPriceLimit: boolean;
+  /**
+   * v0.9.45：整理期首日日期（`''` = 不在整理期）。
+   * 用途：算「连续跌停天数」时必须把首日排除在跌停链之外 —— 那天没有涨跌幅概念。
+   */
+  firstDay: string;
   /** 名称是否为 ST / 退市整理标的 */
   riskName: boolean;
   /** 判定依据（写进留痕，事后能回答「凭什么这么判」） */

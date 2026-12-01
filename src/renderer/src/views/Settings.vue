@@ -1,25 +1,67 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useStockStore } from '../stores/stockStore';
+import { quantApi } from '../api/quantApi';
 import type { AdjustBiasEntry, Capability, LayerStatusInfo, ProviderId } from '@shared/types/ipc';
+import type { FinancialCoverage, FinancialPullResult } from '@shared/types/financial';
 import type { SchedulerConfig } from '@shared/types/scheduler';
 import { DEFAULT_SCHEDULER } from '@shared/types/scheduler';
 
+const api = quantApi();
 const store = useStockStore();
 const draft = reactive<SchedulerConfig>({ ...DEFAULT_SCHEDULER });
 const saved = ref(false);
 const running = ref(false);
 
 /**
- * 设置页左侧边栏（顶部导航「设置」→ 页内分两页）。
- * 顺序即用户动线：先进「数据源」（行情从哪来），再看「定时任务」（什么时候跑）。
+ * 设置页左侧边栏（顶部导航「设置」→ 页内三页）。
+ * 顺序即用户动线：先进「数据源」（行情从哪来），再看「定时任务」（什么时候跑），
+ * 最后「财报数据」（口径判定要用的基本面事实）—— 前两件不做好，财报也没处用。
  */
-type SettingsTab = 'source' | 'scheduler';
+type SettingsTab = 'source' | 'scheduler' | 'financial';
 const TABS: { key: SettingsTab; label: string }[] = [
   { key: 'source', label: '数据源' },
   { key: 'scheduler', label: '定时任务' },
+  { key: 'financial', label: '财报数据' },
 ];
 const tab = ref<SettingsTab>('source');
+
+/* ---------------- v0.9.45 财报数据 ---------------- */
+const finCoverage = ref<FinancialCoverage | null>(null);
+const finPeriods = ref<string[]>([]);
+const finPulling = ref(false);
+const finResult = ref<FinancialPullResult | null>(null);
+const finError = ref('');
+
+async function loadFinancial(): Promise<void> {
+  try {
+    const r = await api.invoke('financial:status');
+    finCoverage.value = r;
+    finPeriods.value = r.periods ?? [];
+    finError.value = '';
+  } catch (e) {
+    finError.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function pullFinancial(): Promise<void> {
+  finPulling.value = true;
+  finError.value = '';
+  try {
+    finResult.value = await api.invoke('financial:pull', { replace: true });
+    await loadFinancial();
+  } catch (e) {
+    finError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    finPulling.value = false;
+  }
+}
+
+async function clearFinancial(): Promise<void> {
+  await api.invoke('financial:clear');
+  finResult.value = null;
+  await loadFinancial();
+}
 
 // 数据源区块（P4）：只放开「名单 / 快照」两层，日 K 由主进程锁死腾讯 qfq
 const capLabel: Record<Capability, string> = {
@@ -90,6 +132,7 @@ onMounted(async () => {
   await store.loadScheduler();
   if (store.scheduler) Object.assign(draft, store.scheduler);
   await store.loadSourceConfig();
+  await loadFinancial();
 });
 
 async function save(): Promise<void> {
@@ -355,6 +398,90 @@ async function runNow(): Promise<void> {
 
         <p class="text-[11px] text-gray-600 mt-3 leading-relaxed">
           说明：定时调度运行在主进程，应用需保持运行（最小化到托盘亦可）。应用启动时会按已保存配置自动启动定时器。
+        </p>
+      </template>
+
+      <!-- ===== v0.9.45 财报数据 ===== -->
+      <template v-if="tab === 'financial'">
+        <h1 class="text-xl font-bold mb-4">财报数据（时点口径）</h1>
+
+        <div class="bg-panel2 border border-edge rounded-xl p-5 flex flex-col gap-4">
+          <div class="text-xs text-gray-400 leading-relaxed">
+            选股口径里的「<span class="text-gray-200">连亏两年</span>」「<span class="text-gray-200">净资产为负</span>」
+            需要财报事实。这里从东财公开接口按<span class="text-gray-200">报告期</span>批量拉取
+            （一次拉全市场，不是一只一只查）。
+            <br />
+            <span class="text-amber-300/90">★ 关键在于「公告日」而不是「报告期」：</span>
+            2025 年报通常在 2026-04 才公告，所以在 2026-03 那天你手上只有 2024 年报。
+            本软件一律按公告日做时点判定 —— 否则回测会凭空提前几个月知道亏损，方向永远是「少踩雷」。
+          </div>
+
+          <div v-if="finCoverage" class="grid grid-cols-4 gap-3">
+            <div class="bg-panel border border-edge rounded-lg p-3">
+              <div class="text-[11px] text-gray-500">覆盖标的</div>
+              <div class="text-sm text-gray-200 mt-1">
+                {{ finCoverage.codes }} / {{ finCoverage.universe }}
+                <span class="text-xs text-gray-500">（{{ (finCoverage.coverage * 100).toFixed(1) }}%）</span>
+              </div>
+            </div>
+            <div class="bg-panel border border-edge rounded-lg p-3">
+              <div class="text-[11px] text-gray-500">财报行数</div>
+              <div class="text-sm text-gray-200 mt-1">{{ finCoverage.rows }}</div>
+            </div>
+            <div class="bg-panel border border-edge rounded-lg p-3">
+              <div class="text-[11px] text-gray-500">最新公告日</div>
+              <div class="text-sm text-gray-200 mt-1">{{ finCoverage.latestNotice || '—' }}</div>
+            </div>
+            <div class="bg-panel border border-edge rounded-lg p-3">
+              <div class="text-[11px] text-gray-500">最早报告期</div>
+              <div class="text-sm text-gray-200 mt-1">{{ finCoverage.earliestReport || '—' }}</div>
+            </div>
+          </div>
+
+          <div v-if="finCoverage" class="text-[11px] leading-relaxed"
+               :class="finCoverage.rows === 0 ? 'text-amber-300/90' : 'text-gray-500'">
+            {{ finCoverage.note }}
+          </div>
+
+          <div class="text-[11px] text-gray-500">
+            本次将拉取的报告期：
+            <span class="text-gray-300">{{ finPeriods.length ? finPeriods.join('、') : '—' }}</span>
+          </div>
+
+          <div class="flex items-center gap-3">
+            <button
+              class="px-4 py-2 rounded-lg text-sm bg-accent/20 border border-accent/40 text-accent hover:bg-accent/30 disabled:opacity-50"
+              :disabled="finPulling"
+              @click="pullFinancial"
+            >
+              {{ finPulling ? '拉取中…（约 1~3 分钟，请勿关闭）' : '拉取财报（全市场）' }}
+            </button>
+            <button
+              class="px-4 py-2 rounded-lg text-sm border border-edge text-gray-400 hover:text-gray-200"
+              :disabled="finPulling"
+              @click="clearFinancial"
+            >
+              清空财报数据
+            </button>
+            <span v-if="finError" class="text-xs text-rose-400">{{ finError }}</span>
+          </div>
+
+          <div v-if="finResult" class="rounded-lg border border-edge bg-panel p-3 text-[11px] leading-relaxed">
+            <div class="text-gray-300">{{ finResult.note }}</div>
+            <div v-if="finResult.failed.length" class="mt-2 text-amber-300/90">
+              失败 {{ finResult.failed.length }} 项：
+              <ul class="mt-1 space-y-0.5 list-disc list-inside">
+                <li v-for="(f, i) in finResult.failed.slice(0, 8)" :key="i">
+                  {{ f.period }} · {{ f.report }} · {{ f.error }}
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <p class="text-[11px] text-gray-600 mt-3 leading-relaxed">
+          说明：财报是<b>外部事实</b>，不是本机推演。拉取失败不会静默 —— 失败的报告期/分页会逐条列出。
+          拉完之后选股结果会变（原本「没数据判不了」的标的现在能判了），这是正常的，不是 bug。
         </p>
       </template>
     </div>

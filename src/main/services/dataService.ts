@@ -9,7 +9,9 @@ import type { Signal } from '@shared/types/signal';
 import type { JournalEntry, JournalInsertRow } from '@shared/types/signalJournal';
 import type { RunLogInput, RunLogRow, RunKind } from '@shared/types/audit';
 import type { PaperRunRow, PaperEquityRow, PaperDelistContext } from '@shared/types/paper';
+import type { FinancialRow } from '@shared/types/financial';
 import type {
+  BrokerFillRow,
   OrderRecord,
   OrderEvent,
   OrderSide,
@@ -268,6 +270,41 @@ CREATE TABLE IF NOT EXISTS data_stat (
   max_rowid INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT ''
 );
+-- v0.9.45 财报事实（时点口径）：一行 = 一只股票的一个报告期。
+-- ★ notice_date（公告日）才是「什么时候能知道」的唯一依据，report_date 只是报告期期末。
+--   任何按 report_date 提前使用财报的写法都是未来函数 —— 2025 年报在 2026-04 才公告，
+--   2026-03 那天你手上只有 2024 年报。
+CREATE TABLE IF NOT EXISTS financial (
+  code TEXT NOT NULL,
+  report_date TEXT NOT NULL,
+  notice_date TEXT NOT NULL DEFAULT '',
+  report_type TEXT NOT NULL DEFAULT '',
+  net_profit REAL,
+  parent_equity REAL,
+  revenue REAL,
+  eps REAL,
+  source TEXT NOT NULL DEFAULT 'eastmoney',
+  fetched_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (code, report_date)
+);
+CREATE INDEX IF NOT EXISTS idx_financial_notice ON financial(code, notice_date);
+-- v0.9.45 实盘成交流水（券商导出的成交明细，用户粘贴导入）。
+-- ★ 它是**外部快照**，不是本机的 paper 成交；对账就是把这张表与本机台账逐笔比对。
+CREATE TABLE IF NOT EXISTS broker_fills (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trade_date TEXT NOT NULL,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  side TEXT NOT NULL,
+  qty REAL NOT NULL DEFAULT 0,
+  price REAL NOT NULL DEFAULT 0,
+  fee REAL NOT NULL DEFAULT 0,
+  broker_order_id TEXT NOT NULL DEFAULT '',
+  raw TEXT NOT NULL DEFAULT '',
+  imported_at TEXT NOT NULL,
+  UNIQUE (trade_date, code, side, qty, price, broker_order_id)
+);
+CREATE INDEX IF NOT EXISTS idx_broker_fills_date ON broker_fills(trade_date, code);
 `;
 
 /**
@@ -295,6 +332,9 @@ function migrate(d: SqliteDatabase): void {
   // v0.9.42 动态测试日常化：老库的 orders / order_events 建于 v0.9.39，没有这两列
   addColumn('orders', 'client_id', "client_id TEXT NOT NULL DEFAULT ''");
   addColumn('order_events', 'fee', 'fee REAL NOT NULL DEFAULT 0');
+  // v0.9.45 实盘对账：事件来源。paper = 本机模拟流水；broker = 券商流水导入后回填；
+  // manual = 用户手工推进。★ 只有 'paper' 的行可以被日常流水线改写，broker 行一律只读。
+  addColumn('order_events', 'source', "source TEXT NOT NULL DEFAULT 'paper'");
 
   /**
    * 幂等键唯一索引（部分索引：只约束非空 client_id）。
@@ -348,6 +388,37 @@ function safeJson<T>(raw: string, fallback: T): T {
     return fallback;
   }
 }
+
+/** v0.9.45 财报行（库内原始列名别名后的形状，与 shared/types/financial.FinancialRow 一一对应） */
+interface FinRaw {
+  code: string;
+  reportDate: string;
+  noticeDate: string;
+  reportType: string;
+  netProfit: number | null;
+  parentEquity: number | null;
+  revenue: number | null;
+  eps: number | null;
+  source: string;
+  fetchedAt: string;
+}
+
+/** v0.9.45 券商成交流水（导入用） */
+export interface BrokerFillInput {
+  tradeDate: string;
+  code: string;
+  name?: string;
+  side: OrderSide;
+  qty: number;
+  price: number;
+  fee?: number;
+  brokerOrderId?: string;
+  /** 原始行文本，留着以便「这条对不上」时能回看用户到底粘了什么 */
+  raw?: string;
+}
+
+/** v0.9.45 券商成交流水（库内一行）—— 类型定义在 shared/types/order，避免两处形状漂移 */
+export type { BrokerFillRow } from '@shared/types/order';
 
 function mapPaperRun(r: PaperRunRaw): PaperRunRow {
   return {
@@ -1182,7 +1253,9 @@ export const dataService = {
     const uniq = [...new Set(codes.filter(Boolean))];
     if (!uniq.length) return out;
     const d = getDb();
-    const tail = Math.max(2, Math.floor(Number(tailDays) || 15));
+    // ★ v0.9.45 修复：这里原来是 Math.max(2, …)，会把用户显式传的 tailDays=1 静默改成 2。
+    //   与 delistGuard 里同类问题同源（那边已修），本处漏网 —— 「安静地改参数」比报错更危险。
+    const tail = Math.max(1, Math.floor(Number(tailDays) || 15));
     const datesStmt = d.prepare('SELECT date FROM daily WHERE code=? ORDER BY date DESC LIMIT ?');
     for (let i = 0; i < uniq.length; i += 500) {
       const chunk = uniq.slice(i, i + 500);
@@ -1208,12 +1281,223 @@ export const dataService = {
           outDate: String(r.outDate ?? ''),
           inWindow: win ? win.dates.includes(tradeDate) : false,
           noPriceLimit: win ? win.firstDay === tradeDate : false,
+          firstDay: win?.firstDay ?? '',
           riskName: isRiskName(r.name),
           basis: win?.basis ?? '数据不足或退市日未知 → 不宣称整理期',
         });
       }
     }
     return out;
+  },
+
+  /**
+   * v0.9.45：一批标的在**某交易日之前**（不含当日）的最近 N 根 K 线。
+   *
+   * 用途：算「上一交易日的连续跌停天数」与「上一交易日的 σ」—— 这两样都必须在
+   * 开盘前就已知道，用当日收盘去算再回头决定当日能不能卖，是未来函数。
+   *
+   * ★ 只给结算涉及的少数几只调用（每只一条索引查询）；全市场扫描另有流式入口。
+   */
+  barsBefore(codes: string[], beforeDate: string, n = 25): Map<string, DailyBar[]> {
+    const out = new Map<string, DailyBar[]>();
+    const uniq = [...new Set(codes.filter(Boolean))];
+    const d = getDb();
+    const want = Math.max(2, Math.floor(Number(n) || 25));
+    const stmt = d.prepare(
+      `SELECT date,open,high,low,close,volume,amount,preClose
+         FROM daily WHERE code=? AND date < ? ORDER BY date DESC LIMIT ?`,
+    );
+    for (const code of uniq) {
+      const rows = stmt.all(code, beforeDate, want) as DailyBar[];
+      if (rows.length) out.set(code, rows.reverse());
+    }
+    return out;
+  },
+
+  // ---- v0.9.45 财报事实（时点口径，见 shared/types/financial.ts）------------
+
+  /** 批量写入/更新财报行（同 code+report_date 覆盖）。返回受影响行数 */
+  financialUpsert(rows: FinancialRow[]): number {
+    if (!rows.length) return 0;
+    const d = getDb();
+    const stmt = d.prepare(
+      `INSERT INTO financial(code,report_date,notice_date,report_type,net_profit,parent_equity,revenue,eps,source,fetched_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(code,report_date) DO UPDATE SET
+         notice_date=excluded.notice_date,
+         report_type=excluded.report_type,
+         -- 只补不覆盖空值：某次拉取缺利润但另一次有，不能把已有的好数据冲成 NULL
+         net_profit=COALESCE(excluded.net_profit, financial.net_profit),
+         parent_equity=COALESCE(excluded.parent_equity, financial.parent_equity),
+         revenue=COALESCE(excluded.revenue, financial.revenue),
+         eps=COALESCE(excluded.eps, financial.eps),
+         source=excluded.source,
+         fetched_at=excluded.fetched_at`,
+    );
+    let n = 0;
+    d.transaction((): void => {
+      for (const r of rows) {
+        const change = stmt.run(
+          r.code,
+          r.reportDate,
+          r.noticeDate ?? '',
+          r.reportType ?? 'UNKNOWN',
+          r.netProfit,
+          r.parentEquity,
+          r.revenue,
+          r.eps,
+          r.source ?? 'eastmoney',
+          r.fetchedAt ?? new Date().toISOString(),
+        );
+        n += Number(change.changes) || 0;
+      }
+    })();
+    return n;
+  },
+
+  /**
+   * 取财报行。`codes` 为空 = 全量（选股层要一次性载入内存做时点判定）。
+   * ★ 按 code, notice_date 升序返回，调用方可以顺序扫描而不必再排序。
+   */
+  financialRows(codes?: string[] | null): FinancialRow[] {
+    const d = getDb();
+    const map = (rows: FinRaw[]): FinancialRow[] =>
+      rows.map((r) => ({
+        code: r.code,
+        reportDate: r.reportDate,
+        noticeDate: r.noticeDate ?? '',
+        reportType: (r.reportType ?? 'UNKNOWN') as FinancialRow['reportType'],
+        netProfit: r.netProfit,
+        parentEquity: r.parentEquity,
+        revenue: r.revenue,
+        eps: r.eps,
+        source: r.source ?? '',
+        fetchedAt: r.fetchedAt ?? '',
+      }));
+    const sql = `SELECT code AS code, report_date AS reportDate, notice_date AS noticeDate,
+                        report_type AS reportType, net_profit AS netProfit, parent_equity AS parentEquity,
+                        revenue AS revenue, eps AS eps, source AS source, fetched_at AS fetchedAt
+                   FROM financial`;
+    if (!codes || codes.length === 0) {
+      return map(d.prepare(`${sql} ORDER BY code ASC, notice_date ASC`).all() as FinRaw[]);
+    }
+    const out: FinancialRow[] = [];
+    const uniq = [...new Set(codes.filter(Boolean))];
+    for (let i = 0; i < uniq.length; i += 800) {
+      const chunk = uniq.slice(i, i + 800);
+      const ph = chunk.map(() => '?').join(',');
+      out.push(
+        ...map(
+          d.prepare(`${sql} WHERE code IN (${ph}) ORDER BY code ASC, notice_date ASC`).all(...chunk) as FinRaw[],
+        ),
+      );
+    }
+    return out;
+  },
+
+  /** 财报覆盖度（UI 如实展示「够不够判」，避免把「没数据」读成「没问题」） */
+  financialCoverage(): {
+    rows: number;
+    codes: number;
+    latestNotice: string;
+    earliestReport: string;
+    universe: number;
+    coverage: number;
+    note: string;
+  } {
+    const d = getDb();
+    const agg = d
+      .prepare(
+        `SELECT COUNT(*) AS rows, COUNT(DISTINCT code) AS codes,
+                COALESCE(MAX(notice_date),'') AS latestNotice,
+                COALESCE(MIN(report_date),'') AS earliestReport
+           FROM financial`,
+      )
+      .get() as { rows: number; codes: number; latestNotice: string; earliestReport: string };
+    let universe = 0;
+    let inPool = 0;
+    try {
+      universe = Number((d.prepare('SELECT COUNT(*) AS c FROM stocks').get() as { c: number }).c) || 0;
+      // ★ 东财「全市场」报表含 B 股（sz.900xxx）、老三板（bj.400xxx）等**不在选股池**的代码：
+      //   实测 14002 个 code 里只有 5437 个能对上 stocks。直接用「财报表 distinct code / stocks 数」
+      //   会算出 251% 的荒谬覆盖度。这里分子只数「池内且有财报」的代码，非池代码另行如实披露。
+      inPool = Number((d.prepare(
+        `SELECT COUNT(DISTINCT f.code) AS c FROM financial f
+          WHERE EXISTS (SELECT 1 FROM stocks s WHERE s.code = f.code)`,
+      ).get() as { c: number }).c) || 0;
+    } catch {
+      universe = 0;
+    }
+    const rows = Number(agg?.rows) || 0;
+    const allCodes = Number(agg?.codes) || 0;
+    const codes = universe > 0 ? inPool : allCodes;
+    const coverage = universe > 0 ? codes / universe : 0;
+    const offPool = Math.max(0, allCodes - inPool);
+    return {
+      rows,
+      codes,
+      latestNotice: agg?.latestNotice ?? '',
+      earliestReport: agg?.earliestReport ?? '',
+      universe,
+      coverage,
+      note: rows === 0
+        ? '库内没有财报数据 —— 连亏两年 / 净资产为负两条口径**无法判定**，选股不会因此排除任何标的（这不等于它们没有问题）'
+        : `选股池覆盖 ${codes}/${universe} 只（${(coverage * 100).toFixed(1)}%），最新公告日 ${agg?.latestNotice || '—'}；`
+          + `另有 ${offPool} 个非池代码（B 股 / 老三板等，不计入覆盖度）。`
+          + '未覆盖的标的判为「不知道」，不排除但会计数',
+    };
+  },
+
+  /** 清空财报（重新拉取前用） */
+  financialClear(): void {
+    getDb().exec('DELETE FROM financial');
+  },
+
+  // ---- v0.9.45 实盘对账（broker_fills）--------------------------------------
+
+  /** 批量写入券商成交流水（唯一键去重，重复导入不会灌水）。返回新增行数 */
+  brokerFillUpsertMany(rows: BrokerFillInput[]): number {
+    if (!rows.length) return 0;
+    const d = getDb();
+    const stmt = d.prepare(
+      `INSERT INTO broker_fills(trade_date,code,name,side,qty,price,fee,broker_order_id,raw,imported_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(trade_date,code,side,qty,price,broker_order_id) DO NOTHING`,
+    );
+    const at = new Date().toISOString();
+    let n = 0;
+    d.transaction((): void => {
+      for (const r of rows) {
+        const c = stmt.run(
+          r.tradeDate,
+          r.code,
+          r.name ?? '',
+          r.side,
+          r.qty,
+          r.price,
+          Number(r.fee) || 0,
+          r.brokerOrderId ?? '',
+          r.raw ?? '',
+          at,
+        );
+        n += Number(c.changes) || 0;
+      }
+    })();
+    return n;
+  },
+
+  brokerFills(): BrokerFillRow[] {
+    return getDb()
+      .prepare(
+        `SELECT id AS id, trade_date AS tradeDate, code AS code, name AS name, side AS side,
+                qty AS qty, price AS price, fee AS fee, broker_order_id AS brokerOrderId, imported_at AS importedAt
+           FROM broker_fills ORDER BY trade_date ASC, code ASC, id ASC`,
+      )
+      .all() as BrokerFillRow[];
+  },
+
+  brokerFillClear(): void {
+    getDb().exec('DELETE FROM broker_fills');
   },
 
   /** 按指纹取一条快照原文（回放某次结果时用） */
@@ -1357,7 +1641,8 @@ export const dataService = {
   /** 事件流水（可按订单过滤），按 id 升序 = 发生顺序 */
   orderEvents(orderId?: number): OrderEvent[] {
     const sql = `SELECT id AS id, order_id AS orderId, type AS type, at AS at,
-                        qty AS qty, price AS price, reason AS reason, fee AS fee
+                        qty AS qty, price AS price, reason AS reason, fee AS fee,
+                        COALESCE(source,'paper') AS source
                    FROM order_events ${orderId === undefined ? '' : 'WHERE order_id=?'} ORDER BY id ASC`;
     const stmt = getDb().prepare(sql);
     return (orderId === undefined ? stmt.all() : stmt.all(orderId)) as OrderEvent[];
@@ -1412,10 +1697,17 @@ export const dataService = {
     avgFillPrice: number | null;
     /** v0.9.42 本笔费用（仅成交事件非 0），进现金用 */
     fee?: number;
+    /**
+     * v0.9.45 事件来源：`paper`（本机模拟）/ `broker`（券商流水映射回来）/ `manual`（手工推进）。
+     * 只为留痕可溯，不影响状态机。
+     */
+    source?: 'paper' | 'broker' | 'manual';
   }): void {
     const d = getDb();
     d.transaction((): void => {
-      d.prepare('INSERT INTO order_events(order_id,type,at,qty,price,reason,fee) VALUES (?,?,?,?,?,?,?)').run(
+      d.prepare(
+        'INSERT INTO order_events(order_id,type,at,qty,price,reason,fee,source) VALUES (?,?,?,?,?,?,?,?)',
+      ).run(
         input.orderId,
         input.type,
         input.at,
@@ -1423,6 +1715,7 @@ export const dataService = {
         input.price,
         input.reason,
         Number(input.fee) || 0,
+        input.source ?? 'paper',
       );
       d.prepare('UPDATE orders SET status=?, filled_qty=?, avg_fill_price=?, updated_at=? WHERE id=?').run(
         input.status,

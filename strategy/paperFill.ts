@@ -1,6 +1,7 @@
 import type { DailyBar } from '../src/shared/types/stock';
 import type { OrderSide } from '../src/shared/types/order';
 import { limitUpRatio, isLimitDownStrict, isOneWordLimitUpStrict } from './indicators';
+import { volMultiplierOf, DEFAULT_VOL_REF, VOL_MULT_MIN, VOL_MULT_MAX } from './liquidity';
 
 /**
  * paper 成交判定（v0.9.42，动态测试日常化的地基）
@@ -34,6 +35,16 @@ import { limitUpRatio, isLimitDownStrict, isOneWordLimitUpStrict } from './indic
  * ★ v0.9.44 新增：**退市整理期首日无涨跌幅限制**（见 strategy/delistGuard.ts）。
  *   该日不存在「一字跌停封死卖不掉」这回事 —— 真实盘里那天是全市场最活跃的日子之一。
  *   把首日按 ±10% 判封板，会凭空制造一条卖不出去的假失败，且方向恰好是「少亏」。
+ *
+ * ★ v0.9.45 新增（两条都在把「卖得掉」这件事拉回真实）：
+ *   ⑨ **可成交量上限 → 部分成交**。真实盘里「跌停缩量」时，你挂 5000 股可能只成交 300 股，
+ *      剩下的继续排队。原实现只有「全部成 / 全部不成」两态，等于假设流动性永远够用。
+ *      现在由调用方传入当日**有效可成交量**（`capacityShares`），超过就按上限成交并标明「部分成交」，
+ *      未成交部分留在订单上（`partiallyFilled`），下一天自然流程继续处理。
+ *      ★ 这是本项目第一次允许「一天只成交一部分」，所以判定结果里显式带 `partial` 标记，
+ *        上层必须据此发 `partialFill` 事件（否则状态机与台账会分叉）。
+ *   ⑩ **冲击成本 × 波动率乘数**。同样的参与率，日波动 8% 的妖股冲击远大于日波动 1% 的大盘股。
+ *      σ 由调用方按近 20 日收益率算好传入（strategy/liquidity.dailyVolOf），缺失则不施加。
  */
 
 /** A 股现行费用参数（2023-08-28 印花税减半后的口径） */
@@ -66,7 +77,9 @@ export type FillBlock =
   | 'buyLimitNotTouched'
   | 'sellLimitNotTouched'
   | 'suspended'
-  | 'badBar';
+  | 'badBar'
+  /** v0.9.45：有效可成交量为 0（跌停缩量枯竭 / 停牌），一股都成交不了 */
+  | 'noLiquidity';
 
 export interface FillDecision {
   /** fill = 成交；cancel = 当日撤单 */
@@ -81,6 +94,13 @@ export interface FillDecision {
   amount: number;
   blocked: FillBlock | null;
   reason: string;
+  /**
+   * v0.9.45：是否为**部分成交**（委托量 > 当日有效可成交量）。
+   * 上层必须据此发 `partialFill` 而不是 `fill` 事件，并在后续交易日继续处理剩余量。
+   */
+  partial?: boolean;
+  /** v0.9.45：原始委托股数（部分成交时用于算剩余量） */
+  requestedQty?: number;
 }
 
 export interface EvaluateFillInput {
@@ -110,6 +130,21 @@ export interface EvaluateFillInput {
   volume?: number | null;
   /** v0.9.44：冲击成本系数（默认 0.10，见 DEFAULT_IMPACT_COEF） */
   impactCoef?: number;
+  /**
+   * v0.9.45：该股近 20 日收益率标准差（日波动）。
+   * 缺失/≤0 → 波动率乘数按 1.0（不施加），**不假装低波动**。
+   */
+  sigma?: number | null;
+  /** v0.9.45：波动率参考值（默认 2%），σ/参考 = 乘数，夹在 [0.5, 3] */
+  volRef?: number;
+  /**
+   * v0.9.45：当日**有效可成交量**（股）。由 liquidity.sellableShares 算好传入。
+   * 委托量超过它就按它成交，并标记 partial —— 这是「跌停缩量时卖不完」的唯一正确表达。
+   * 缺省/null = 不做容量约束（旧行为）。
+   */
+  capacityShares?: number | null;
+  /** v0.9.45：容量折减的说明（写进 reason，事后能查「凭什么只成交这些」） */
+  liquidityNote?: string;
 }
 
 export const DEFAULT_FILL_SLIPPAGE = 0.0005;
@@ -132,15 +167,25 @@ export const DEFAULT_IMPACT_COEF = 0.1;
 /**
  * 冲击成本（比率，恒 ≥ 0）。参与率按**实际成交股数**算，因此部分成交也自动适用。
  * 成交量未知（≤0）时返回 0：没有分母就宁可不动，也不拿常数糊上去。
+ *
+ * v0.9.45：新增 `volMult`（波动率乘数，默认 1）。同样 1% 的参与率，日波动 8% 的标的
+ * 冲击显著大于日波动 1% 的标的 —— 盘口深度随波动率收缩。乘数由调用方按 σ 算好传入
+ * （strategy/liquidity.volMultiplierOf），并在那里夹好 [0.5, 3] 边界。
  */
-export function impactOf(qty: number, volume: number | null | undefined, coef = DEFAULT_IMPACT_COEF): number {
+export function impactOf(
+  qty: number,
+  volume: number | null | undefined,
+  coef = DEFAULT_IMPACT_COEF,
+  volMult = 1,
+): number {
   const q = Number(qty);
   const v = Number(volume);
   if (!Number.isFinite(q) || q <= 0) return 0;
   if (!Number.isFinite(v) || v <= 0) return 0;
   const c = Number.isFinite(coef) && Number(coef) >= 0 ? Number(coef) : DEFAULT_IMPACT_COEF;
+  const m = Number.isFinite(volMult) && volMult > 0 ? Number(volMult) : 1;
   const participation = Math.min(1, q / v);
-  return c * Math.sqrt(participation);
+  return c * Math.sqrt(participation) * m;
 }
 
 function cancel(blocked: FillBlock, reason: string): FillDecision {
@@ -187,10 +232,30 @@ export function evaluateFill(input: EvaluateFillInput): FillDecision {
   const impactCoef = Number.isFinite(input.impactCoef) && Number(input.impactCoef) >= 0
     ? Number(input.impactCoef)
     : DEFAULT_IMPACT_COEF;
+  // v0.9.45：波动率乘数（σ 缺失 → 1.0，不施加也不假装低波动）
+  const volMult = volMultiplierOf(input.sigma, Number(input.volRef) || DEFAULT_VOL_REF, VOL_MULT_MIN, VOL_MULT_MAX);
+  /**
+   * v0.9.45：有效可成交量约束 —— 先算「今天到底能成交多少股」，成交价再按这个量算冲击。
+   * ★ 顺序不能反：若先按委托量算价、再截断数量，等于「按买满的冲击去成交一小部分」，
+   *   方向反而是高估冲击；反过来先截断再算价，参与率才是真实的分母口径。
+   */
+  const capRaw = input.capacityShares === undefined || input.capacityShares === null
+    ? Number.NaN
+    : Number(input.capacityShares);
+  const hasCap = Number.isFinite(capRaw);
+  const cappedQty = hasCap ? Math.max(0, Math.floor(capRaw)) : qty;
+  const fillQty = Math.min(qty, cappedQty);
+  const capacityNote = hasCap && fillQty < qty
+    ? `｜当日有效可成交量 ${cappedQty} 股 < 委托 ${qty} 股`
+      + `${input.liquidityNote ? `（${input.liquidityNote}）` : ''}`
+    : input.liquidityNote
+      ? `｜${input.liquidityNote}`
+      : '';
 
   const done = (rawPrice: number): FillDecision => {
     // v0.9.44：参与率越高，成交价越差（买方上推、卖方下压）；成交量未知时不施加
-    const impact = impactOf(qty, vol, impactCoef);
+    // v0.9.45：再乘波动率乘数；参与率按**实际成交股数**算（部分成交不吃满冲击）
+    const impact = impactOf(fillQty, vol, impactCoef, volMult);
     // 滑点只向不利方向、且绝不越限价（限价单的价格边界是硬约束）
     const adverse = side === 'buy' ? 1 + slip + impact : 1 - slip - impact;
     const withSlip = rawPrice * adverse;
@@ -198,44 +263,64 @@ export function evaluateFill(input: EvaluateFillInput): FillDecision {
       ? Math.min(withSlip, limit)
       : Math.max(withSlip, limit);
     const price = Math.round(px * 1000) / 1000;
-    const amount = Math.round(price * qty * 100) / 100;
+    const amount = Math.round(price * fillQty * 100) / 100;
     // 冲击把价格顶到限价上时，如实说明「已顶格」，不假装拿到了更好的价
     const hitLimit = side === 'buy' ? withSlip > limit + 1e-9 : withSlip < limit - 1e-9;
+    const volNote = volMult !== 1 ? `（波动率 ×${volMult.toFixed(2)}）` : '';
     const impactNote = impact > 0
-      ? `｜冲击 ${(impact * 100).toFixed(3)}%（参与率 ${(Math.min(1, qty / vol) * 100).toFixed(3)}%）`
+      ? `｜冲击 ${(impact * 100).toFixed(3)}%（参与率 ${(Math.min(1, fillQty / vol) * 100).toFixed(3)}%）${volNote}`
         + (hitLimit ? '，已顶到限价' : '')
       : '';
+    const partial = fillQty < qty;
     return {
       action: 'fill',
-      qty,
+      qty: fillQty,
       price,
       fee: tradeFee(side, amount),
       amount,
       blocked: null,
-      reason: `以 ${price} 成交 ${qty} 股（金额 ${amount} 元，费用含在 fee）${impactNote}`,
+      reason: `以 ${price} 成交 ${fillQty} 股（金额 ${amount} 元，费用含在 fee）`
+        + (partial ? `【部分成交：委托 ${qty} 股，剩余 ${qty - fillQty} 股顺延】` : '')
+        + impactNote + capacityNote,
+      partial,
+      requestedQty: qty,
     };
   };
 
+  /**
+   * ① 一字封板：必须在「容量」与「限价是否触及」之前判。
+   *    封死那天无论盘口挂了多少量都成交不了，先报「封板」比先报「无量」更能说明真相。
+   *    v0.9.44：无涨跌幅限制日没有涨跌停价，这条不适用。
+   */
   if (side === 'buy') {
-    // ① 一字涨停：买不进。必须在「限价是否触及」之前判，否则限价 ≥ 涨停价时会误判成交
-    //    v0.9.44：无涨跌幅限制日不存在「涨停价」，这条不适用
     if (respectLimit && !noLimit && isOneWordLimitUpStrict(bar, ratio)) {
       return cancel('limitUpSealed', `一字涨停（${(ratio * 100).toFixed(0)}% 封板），全天无买入机会`);
     }
-    // ② 开盘即低于限价 → 按开盘价成交（跳空低开）
+  } else if (respectLimit && !noLimit && isOneWordLimitDownStrict(bar, ratio)) {
+    // v0.9.44：无涨跌幅限制日（退市整理期首日）不存在「跌停封死」——那天是真实竞价，
+    // 按 ±10% 判封板会凭空制造一条卖不出去的假失败，而方向恰好是「少亏」，属系统性乐观偏差。
+    return cancel('limitDownSealed', `一字跌停（-${(ratio * 100).toFixed(0)}% 封死），全天无卖出机会`);
+  }
+
+  /* ② v0.9.45：有效可成交量为 0（跌停缩量枯竭 / 停牌）→ 一股都成交不了，如实撤单 */
+  if (fillQty <= 0) {
+    return cancel(
+      'noLiquidity',
+      hasCap
+        ? `当日有效可成交量 ${cappedQty} 股，不足 1 股${input.liquidityNote ? `（${input.liquidityNote}）` : ''}，本次无法成交`
+        : '可成交量为 0，本次无法成交',
+    );
+  }
+
+  if (side === 'buy') {
+    // ③ 开盘即低于限价 → 按开盘价成交（跳空低开）
     if (bar.open <= limit + 1e-9) return done(bar.open);
-    // ③ 盘中最低触及限价 → 按限价成交
+    // ④ 盘中最低触及限价 → 按限价成交
     if (bar.low <= limit + 1e-9) return done(limit);
-    // ④ 全天未触及 → 撤单
+    // ⑤ 全天未触及 → 撤单
     return cancel('buyLimitNotTouched', `全天最低 ${bar.low} 高于限价 ${limit}，未成交`);
   }
 
-  // 卖单
-  // v0.9.44：无涨跌幅限制日（退市整理期首日）不存在「跌停封死」——那天是真实竞价，
-  // 按 ±10% 判封板会凭空制造一条卖不出去的假失败，而方向恰好是「少亏」，属系统性乐观偏差。
-  if (respectLimit && !noLimit && isOneWordLimitDownStrict(bar, ratio)) {
-    return cancel('limitDownSealed', `一字跌停（-${(ratio * 100).toFixed(0)}% 封死），全天无卖出机会`);
-  }
   if (bar.open >= limit - 1e-9) return done(bar.open);
   if (bar.high >= limit - 1e-9) return done(limit);
   return cancel('sellLimitNotTouched', `全天最高 ${bar.high} 低于限价 ${limit}，未成交`);

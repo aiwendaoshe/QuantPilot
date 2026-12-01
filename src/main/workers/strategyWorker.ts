@@ -11,6 +11,7 @@ import { runBacktest } from '../../../strategy/backtest';
 import { buildConfigSnapshot } from '../../../strategy/configSnapshot';
 import { aggregateSignals } from '../../../strategy/aggregate';
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
+import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
 import { computeResonanceRank } from '../../../strategy/resonance';
@@ -36,6 +37,7 @@ import {
   scanPool,
   loadBacktestPool,
   loadBacktestPoolWithInfo,
+  loadFinancialRows,
   clampPool,
   POOL_HARD_CAP,
   SCREEN_BARS,
@@ -80,7 +82,7 @@ function sectorHeatMap(db: ReturnType<typeof openPoolDb>): Map<string, number> {
  */
 function handleScreener(
   req: Extract<WorkerRequest, { kind: 'screener' }>,
-): { signals: Signal[]; filteredCount: number } {
+): { signals: Signal[]; filteredCount: number; financialUnknown: number; financialExcluded: number } {
   const strategies = allStrategies();
   for (const s of strategies) {
     const cfg = req.configs.find((c) => c.id === s.id);
@@ -89,7 +91,35 @@ function handleScreener(
   /* ---- v0.9.44 口径过滤：在池扫描阶段就排除，而不是选完 TopN 再筛 ---- */
   const exSt = req.filter?.excludeSt === true;
   const exDelist = req.filter?.excludeDelisting === true;
+  /* ---- v0.9.45 财报口径：连亏两年 / 净资产为负（按公告日做时点判定） ---- */
+  const finOpts = {
+    excludeTwoYearLoss: req.filter?.excludeTwoYearLoss !== false,
+    excludeNegativeEquity: req.filter?.excludeNegativeEquity !== false,
+  };
+  // ★ 判据必须与 finOpts 完全一致（都用 !== false）。曾写成 === true，
+  //   传部分 filter（字段缺省）时会出现「finOpts 说要排除、needFin 却没进分支」的静默分歧。
+  const needFin = finOpts.excludeTwoYearLoss || finOpts.excludeNegativeEquity;
+  /**
+   * 财报事实索引（一次读进内存）。
+   * ★ 懒加载：没开这两条口径就一行 SQL 都不打。
+   * ★ 读不到（老库无表 / 文件被锁）→ 空索引 → 每股 verdict.known=false → 不排除但计数。
+   */
+  let finIndex: Map<string, import('../../../src/shared/types/financial').FinancialRow[]> | null = null;
+  const financialIndexOf = (): Map<string, import('../../../src/shared/types/financial').FinancialRow[]> => {
+    if (finIndex) return finIndex;
+    let rows: import('../../../src/shared/types/financial').FinancialRow[] = [];
+    try {
+      if (req.dbPath) rows = loadFinancialRows(openPoolDb(req.dbPath));
+    } catch {
+      rows = [];
+    }
+    finIndex = indexFinancial(rows);
+    return finIndex;
+  };
   let filteredCount = 0;
+  /** 财报未知（无数据）的标的数 —— 必须如实回报，否则「排除 0 只」会被读成「市场很干净」 */
+  let financialUnknown = 0;
+  let financialExcluded = 0;
   /**
    * 该标的是否应在选股池阶段被排除。
    * @param allBars 该股**未按 asOf 切片**的完整（最近 N 根）序列 ——
@@ -109,6 +139,19 @@ function handleScreener(
         const inTail = Boolean(cutoff) && win.dates.includes(cutoff);
         const afterTail = Boolean(cutoff) && cutoff > win.lastBarDate;
         if (inTail || afterTail) return '退市整理期/已退市';
+      }
+    }
+    if (needFin) {
+      const cutoff = asOf || (allBars.length ? allBars[allBars.length - 1]!.date : '');
+      if (!cutoff) return null;
+      const v = verdictOfIndexed(financialIndexOf(), meta.code, cutoff, finOpts);
+      if (!v.known) {
+        financialUnknown += 1;
+        return null; // ★ 不知道就不排除（但已计数，UI 会显示「财报未知 N 只」）
+      }
+      if (v.excluded) {
+        financialExcluded += 1;
+        return `财报口径：${v.reason}`;
       }
     }
     return null;
@@ -150,7 +193,12 @@ function handleScreener(
         }
       }
     }
-    return { signals: aggregateSignals(signals).slice(0, req.topN), filteredCount: filtered.size };
+    return {
+      signals: aggregateSignals(signals).slice(0, req.topN),
+      filteredCount: filtered.size,
+      financialUnknown,
+      financialExcluded,
+    };
   }
 
   // 主路径：Worker 直连 SQLite 流式取池 + 流式算信号（内存仅驻留「当前一只」K 线）
@@ -183,7 +231,7 @@ function handleScreener(
       }
     },
   );
-  return { signals: aggregateSignals(signals).slice(0, req.topN), filteredCount };
+  return { signals: aggregateSignals(signals).slice(0, req.topN), filteredCount, financialUnknown, financialExcluded };
 }
 
 /**
@@ -542,7 +590,16 @@ function handle(req: WorkerRequest): WorkerResponse {
     if (req.kind === 'screener') {
       {
         const out = handleScreener(req);
-        return { kind: 'screener', id: req.id, ok: true, signals: out.signals, filteredCount: out.filteredCount };
+        // ★ v0.9.45：三个计数必须一起回传。漏掉 financial* 会让「财报口径排除 N 只」
+        //   永远显示 0（假绿），而 filteredCount 里其实已经含了这些标的（口径仍生效），
+        //   于是出现「明明多排除了几百只、报告却说 0」的自相矛盾。
+        return {
+          kind: 'screener', id: req.id, ok: true,
+          signals: out.signals,
+          filteredCount: out.filteredCount,
+          financialUnknown: out.financialUnknown,
+          financialExcluded: out.financialExcluded,
+        };
       }
     }
     if (req.kind === 'journalReplay') {

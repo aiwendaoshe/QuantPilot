@@ -77,6 +77,15 @@ export const IPC = {
   ORDER_ACCOUNT: 'order:account',
   /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门） */
   ORDER_PLACE: 'order:place',
+  /** v0.9.45 实盘对账：导入券商成交流水（粘贴 CSV）/ 与本地台账比对 / 查看已导入流水 / 清空 */
+  ORDER_IMPORT_BROKER: 'order:importBroker',
+  ORDER_RECONCILE_BROKER: 'order:reconcileBroker',
+  ORDER_BROKER_FILLS: 'order:brokerFills',
+  ORDER_BROKER_CLEAR: 'order:brokerClear',
+  /** v0.9.45 财报数据：拉取（东财，按报告期批量）/ 覆盖度 / 清空 / 报告期预览 */
+  FINANCIAL_PULL: 'financial:pull',
+  FINANCIAL_STATUS: 'financial:status',
+  FINANCIAL_CLEAR: 'financial:clear',
   /** v0.9.42 动态测试就绪自检（R1–R9，只读） */
   AUDIT_READINESS: 'audit:readiness',
   /** v0.9.40 现场探针：真实池上跑一次小回测，用其台账自校验结果满足 R4 */

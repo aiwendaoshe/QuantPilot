@@ -236,7 +236,16 @@ export type WorkerPayload =
 export type WorkerRequest = WorkerPayload & { id: number };
 
 export type WorkerResponse =
-  | { kind: 'screener'; id: number; ok: true; signals: Signal[]; filteredCount?: number }
+  | {
+      kind: 'screener';
+      id: number;
+      ok: true;
+      signals: Signal[];
+      filteredCount?: number;
+      /** v0.9.45：财报未知 / 财报口径排除的标的数（分开回报，「查不到」≠「没问题」） */
+      financialUnknown?: number;
+      financialExcluded?: number;
+    }
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }
   | { kind: 'limitup'; id: number; ok: true; result: LimitUpPoolResult }
   | { kind: 'sentiment'; id: number; ok: true; result: SentimentResult }
