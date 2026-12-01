@@ -2,7 +2,7 @@ import log from 'electron-log';
 import { dataService } from './dataService';
 import { persistRunLog } from './runLog';
 import { computeService } from './computeService';
-import { pickPoolCodes, loadBacktestPoolWithInfo } from '../../../strategy/dbPool';
+import { pickPoolCodes, loadBacktestPoolAt } from '../../../strategy/dbPool';
 import { buildPaperAccount, reconcileBook } from '../../../strategy/orderMachine';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
 import { runBacktest } from '../../../strategy/backtest';
@@ -461,7 +461,9 @@ function probeCacheInfo(precomputedKey?: ProbeKey): ProbeCacheInfo | null {
 /** 主进程兜底路径：与 Worker 内 handleReadinessProbe 同一口径，仅在 Worker 不可用/超时/报错时使用 */
 function runProbeInMain(snapshot: ConfigSnapshot): BacktestResult | null {
   const db = dataService.limitUpScanDb();
-  const loaded = loadBacktestPoolWithInfo(db as never, PROBE_POOL_LIMIT);
+  // v0.9.46：与 Worker handleReadinessProbe 一字不差 —— 时点池（库内首日判定上市状态），
+  // K 线右界取库内末日；探针区间仍由池内 dates 推，口径不变。
+  const loaded = loadBacktestPoolAt(db as never, PROBE_POOL_LIMIT, {});
   const dates = [...new Set(loaded.pool.flatMap((s) => s.bars.map((b) => b.date)))].sort();
   const startDate = dates[Math.max(0, dates.length - PROBE_WINDOW_DAYS)] ?? '';
   const endDate = dates[dates.length - 1] ?? '';

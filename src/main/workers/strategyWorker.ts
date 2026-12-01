@@ -35,8 +35,7 @@ import type { ConfigComparison } from '../../../src/shared/types/signalJournal';
 import {
   openPoolDb,
   scanPool,
-  loadBacktestPool,
-  loadBacktestPoolWithInfo,
+  loadBacktestPoolAt,
   loadFinancialRows,
   clampPool,
   POOL_HARD_CAP,
@@ -361,7 +360,12 @@ function handleWalkForward(
     pool = req.pool;
   } else {
     if (!req.dbPath) throw new Error('[worker] walk-forward 请求既未提供 pool 也未提供 dbPath');
-    pool = loadBacktestPool(openPoolDb(req.dbPath), req.limit ?? 0);
+    // v0.9.46：按检验起点构造时点存活池，起点在市、区间内退市的样本必须留在池里。
+    // config 的起止日可选，缺省时 loadBacktestPoolAt 自动回落到库内首/末交易日。
+    pool = loadBacktestPoolAt(openPoolDb(req.dbPath), req.limit ?? 0, {
+      asOf: req.config.startDate ?? '',
+      endDate: req.config.endDate ?? '',
+    }).pool;
   }
   return runWalkForward(strat, pool, req.config);
 }
@@ -381,7 +385,11 @@ function handleParamRobustness(
     pool = req.pool;
   } else {
     if (!req.dbPath) throw new Error('[worker] 热力图请求既未提供 pool 也未提供 dbPath');
-    pool = loadBacktestPool(openPoolDb(req.dbPath), req.limit ?? 0);
+    // v0.9.46：网格每格复用同一份池，池口径同样按回测起点做时点过滤（与主回测一致）。
+    pool = loadBacktestPoolAt(openPoolDb(req.dbPath), req.limit ?? 0, {
+      asOf: req.config.startDate,
+      endDate: req.config.endDate,
+    }).pool;
   }
   return runParamRobustness(strat, pool, req.config);
 }
@@ -521,7 +529,10 @@ function handleReadinessProbe(req: Extract<WorkerRequest, { kind: 'readinessProb
   const strat = allStrategies().find((s) => s.id === 'maBullish');
   if (!strat) throw new Error('探针需要 maBullish 策略，但策略注册表里没有它');
   const db = openPoolDb(req.dbPath);
-  const loaded = loadBacktestPoolWithInfo(db, probeLimit);
+  // v0.9.46：探针也是回测，池口径必须与主回测一致 —— 按库内首个交易日做时点存活过滤，
+  // K 线右界取库内末日（读全量历史），由 runBacktest 自己按最近 probeDays 切片。
+  // 与 readinessService.runProbeInMain 一字不差，绝不允许两条路径口径分叉。
+  const loaded = loadBacktestPoolAt(db, probeLimit, {});
   const dates = [...new Set(loaded.pool.flatMap((s) => s.bars.map((b) => b.date)))].sort();
   const startDate = dates[Math.max(0, dates.length - probeDays)] ?? '';
   const endDate = dates[dates.length - 1] ?? '';
@@ -639,7 +650,12 @@ function handle(req: WorkerRequest): WorkerResponse {
       };
     } else {
       if (!req.dbPath) throw new Error('[worker] 回测请求既未提供 pool 也未提供 dbPath');
-      const loaded = loadBacktestPoolWithInfo(openPoolDb(req.dbPath), req.limit ?? 0);
+      // v0.9.46（阶段二动态作弊检测 P0）：按回测起点构造时点存活池，
+      // 让「起点在市、区间内退市」的标的进池；K 线右界单独用回测终点，绝不拿起点切 K 线。
+      const loaded = loadBacktestPoolAt(openPoolDb(req.dbPath), req.limit ?? 0, {
+        asOf: req.range?.startDate ?? '',
+        endDate: req.range?.endDate ?? '',
+      });
       pool = loaded.pool;
       poolInfo = loaded.info;
     }

@@ -66,6 +66,10 @@ export interface PoolInfo {
   strata?: Stratum[];
   /** 人类可读口径说明，UI 原样展示 */
   note: string;
+  /** v0.9.46：池内「时点在市、之后退市」的样本数（0 = 未检测到，不代表样本无偏差） */
+  delistSampleCount?: number;
+  /** v0.9.46：池的上市状态判定时点（空 = 按当前在市过滤，回测路径禁用） */
+  asOf?: string;
 }
 
 /**

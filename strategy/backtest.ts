@@ -102,6 +102,8 @@ interface Position {
   entryDate: string;
   entryPrice: number;
   qty: number;
+  /** v0.9.46：该仓位由哪个信号日生成（T 日），成交在 T+1 开盘；逐笔写进 Trade.signalDate */
+  signalDate: string;
   /** v0.9.40：建仓对应的买入订单号（成交可逐笔回溯到订单与事件） */
   buyOrderId?: number;
 }
@@ -509,6 +511,7 @@ export function runBacktest(
       reason,
       buyOrderId: pos.buyOrderId,
       sellOrderId,
+      signalDate: pos.signalDate,
     });
     if (sellQty >= pos.qty) positions.delete(code);
     else pos.qty -= sellQty;
@@ -542,7 +545,16 @@ export function runBacktest(
         if (!bm) continue;
         if (positions.has(pb.code) || cash <= 0) continue;
         if (!Number.isFinite(bm.open) || bm.open <= 0) continue; // qfq 极端价保护
-        const price = bm.open * (1 + options.slippage);
+        // 阶段二·动态作弊检测对照口径：signalClose 用「信号当日收盘价」成交（乐观、不可实盘复现），
+        // 其余一切条件（封板判定/容量/风控/退出）都仍按当日 bar 走，保持与 nextOpen 唯一变量差异。
+        // 缺省 nextOpen = 次日开盘，生产行为不变。
+        const signalBar = options.fillPriceMode === 'signalClose'
+          ? barByDate.get(pb.code)?.get(pb.signalDate)
+          : null;
+        const rawPx = signalBar && Number.isFinite(signalBar.close) && signalBar.close > 0
+          ? signalBar.close
+          : bm.open;
+        const price = rawPx * (1 + options.slippage);
         const equity = equityAt(date);
         const state: RiskState = {
           equity,
@@ -608,7 +620,7 @@ export function runBacktest(
         }
         if (qty >= LOT_SIZE) {
           cash -= qty * buyPx + commission(qty * buyPx); // 佣金（买入无印花税）
-          positions.set(pb.code, { entryDate: date, entryPrice: buyPx, qty, buyOrderId: orderRec?.id });
+          positions.set(pb.code, { entryDate: date, entryPrice: buyPx, qty, signalDate: pb.signalDate, buyOrderId: orderRec?.id });
           if (orderRec) {
             advanceOrder(orderRec, 'accept', 0, null, date, '撮合受理');
             if (qty < qtyByBudget) {
@@ -1001,7 +1013,14 @@ function buildResult(
   const impactCoef = Math.max(0, Number(options.impactCoef ?? DEFAULT_IMPACT_COEF));
 
   const notes: string[] = [
-    options.tPlusOne ? 'T+1：信号次日开盘成交，买入当日不可卖出' : '⚠️ 非 T+1 模式：当日收盘信号当日成交，属乐观假设、不可实盘复现',
+    // v0.9.46（阶段二动态作弊检测 P1）：options.tPlusOne 在本撮合器里**不参与撮合**，
+    // T+1 是 A 股制度硬约束、恒定生效。原 notes 写「非 T+1 模式：当日收盘信号当日成交」
+    // 会让人以为关掉开关就能当日成交 —— 与实现不符，属诚实性瑕疵，这里如实更正。
+    'T+1 为硬约束：信号 T 日收盘后生成、T+1 开盘成交，买入当日不可卖出；'
+      + 'options.tPlusOne 仅为兼容旧接口的标记，不参与撮合、不可关闭（填 false 也不会当日成交）',
+    options.fillPriceMode === 'signalClose'
+      ? '⚠️ 成交价口径 = 信号当日收盘价（审计对照口径）：收盘前无法知道收盘价，不可实盘复现，仅用于双口径敏感度测试'
+      : '成交价口径 = 信号次日开盘价（默认，T+1 可复现）',
     options.respectLimitUpDown !== false
       ? '涨跌停建模：涨停封板不可买入、跌停封死顺延卖出（按 ST5%/主板10%/创业科创20%/北交所30% 区分；'
         + '退市整理期首日无涨跌幅限制，该日不判封板）'
@@ -1016,6 +1035,10 @@ function buildResult(
         + '夹在 [0.5, 3] 之间；σ 按「上一交易日」取（开盘前已知，不用当日收盘），样本不足按 1.0 不施加'
       : '（冲击成本已关闭，波动率项随之不生效）',
     '止损价为日线理想成交假设（已加额外滑点惩罚）；qfq 前复权序列随除权重绘，历史绝对价位非当时实盘价',
+    // v0.9.46（阶段二动态作弊检测测试 4 WARN 的如实披露）：不静默把「收盘价成交」当真实成交。
+    '⚠️ 退出价口径（v0.9.46）：holdTimeout / endOfData / endOfRange 按 T 日**收盘价**成交，'
+      + '收盘前无法知道收盘价，属理想假设、不可实盘复现；止损/止盈按 T 日开盘与触发价的组合成交，'
+      + '同属盘中触发假设。买入腿为 T+1 开盘价，是本次回测里唯一实盘可复现的口径。',
   ];
   if (m.selectionMode === 'topN') {
     notes.push(
@@ -1067,6 +1090,20 @@ function buildResult(
     notes.push(
       '退市建模：本次池内没有「数据结束于退市日附近」的已退市标的（或 stocks.out_date 未回填），'
         + '退市整理期约束未生效 —— 这不代表样本无幸存者偏差，只代表这批样本里没检测到退市股',
+    );
+  }
+  // v0.9.46：样本口径随结果一起披露 —— 时点存活过滤是否生效、池内有多少「之后退市」的样本。
+  // ⚠️ 与上面 m.delistCount 区分：那个是「数据末根≈退市日、能建模整理期」的只数；
+  //    这个是池子构造时按 asOf 判定「当日仍在市、之后退市」的只数，口径不同，不能互相顶替。
+  if (ctx?.poolInfo) {
+    const pi = ctx.poolInfo;
+    notes.push(
+      `样本口径（v0.9.46）：池 ${pi.poolSize} 只 / 库内 ${pi.universeSize ?? '未知'} 只；`
+        + (pi.pointInTime
+          ? `已按 ${pi.asOf || '回测起点'} 做时点存活过滤，池内含「该日仍在市、之后退市」的标的 ${pi.delistSampleCount ?? 0} 只`
+          : '⚠️ 未做时点存活过滤（按当前在市取池）：历史胜率只在「活到今天的样本」上统计，'
+            + '存在幸存者偏差、不可外推到全市场')
+        + '；按起点时点过滤会排除「回测区间内才 IPO」的新股，属残余样本覆盖不足，如实披露不静默吞掉。',
     );
   }
   if (orderBook) {

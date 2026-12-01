@@ -13,7 +13,7 @@ import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistG
 import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { presetById, DEFAULT_PRESET_ID, STRATEGY_PRESETS } from '../../../strategy/presets';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
-import { SCREEN_BARS, loadBacktestPoolWithInfo } from '../../../strategy/dbPool';
+import { SCREEN_BARS, loadBacktestPoolAt } from '../../../strategy/dbPool';
 import type { StrategyBase } from '../../../strategy/StrategyBase';
 import { computeLimitUpPool } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
@@ -541,7 +541,11 @@ export const strategyService = {
     if (res && !res.ok) log.warn('[strategyService] Worker 回测失败，回退主进程:', res.error);
     // 主进程兜底：自己批量读池再算（PID-07 批量 SQL）。注意 strat 已是 buildStrategies() 出来的，
     // 参数（含 override）已应用，与 Worker 口径一致。
-    const loaded = loadBacktestPoolWithInfo(dataService.limitUpScanDb(), dataService.poolLimit());
+    // v0.9.46：兜底回测与 Worker 同口径 —— 按 range 起点构造时点存活池，终点只作 K 线右界。
+    const loaded = loadBacktestPoolAt(dataService.limitUpScanDb(), dataService.poolLimit(), {
+      asOf: range.startDate,
+      endDate: range.endDate,
+    });
     const configSnapshot = buildConfigSnapshot({
       configs,
       strategyId,

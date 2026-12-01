@@ -852,7 +852,12 @@ export const dataService = {
     return loadScreeningPool(getDb(), opts?.limit ?? poolLimit(), opts?.recentBars ?? SCREEN_BARS);
   },
 
-  /** 全量历史池（回测用）：每只返回完整 K 线。同样走批量 SQL（PID-07）。 */
+  /**
+   * 全量历史池（通用 API，不专供回测）：每只返回完整 K 线。同样走批量 SQL（PID-07）。
+   * ⚠️ v0.9.46：本方法**不做时点存活过滤**（按当前在市取池），因此不得用于任何回测。
+   *    回测一律走 `loadBacktestPoolAt(db, limit, { asOf, endDate })`；
+   *    目前本方法无内部调用点，保留只为兼容外部/调试用途。
+   */
   getPool(limit?: number): StockSeries[] {
     return loadBacktestPool(getDb(), limit ?? poolLimit());
   },

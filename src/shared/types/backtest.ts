@@ -23,6 +23,12 @@ export interface Trade {
   buyOrderId?: number;
   /** v0.9.40：对应的卖出订单号 */
   sellOrderId?: number;
+  /**
+   * v0.9.46：成交对应的**信号日**（T 日收盘后生成信号，T+1 开盘成交）。
+   * 阶段一静态审计点名「Trade 无 signalDate，只能绕订单台账 submit note 反查」的缺口；
+   * 现在逐笔直接带上，让「decision_time < trade_time」可被检验，不再依赖 note 文本解析。
+   */
+  signalDate?: string;
 }
 
 /** 回测参数 */
@@ -121,6 +127,14 @@ export interface BacktestOptions {
   impactVolRef?: number;
   /** 估 σ 的窗口（交易日，v0.9.45，默认 20） */
   impactVolWindow?: number;
+  /**
+   * 买入成交价口径（阶段二·动态作弊检测支撑，默认 `nextOpen`）。
+   *  - `nextOpen`：信号**次日开盘价**成交 —— 唯一实盘可复现的口径，缺省即此；
+   *  - `signalClose`：信号**当日收盘价**成交 —— 收盘前无法知道收盘价，属乐观对照口径，
+   *    仅供「双口径成交价对比」隔离单一变量使用，结果 notes 会显式标注不可实盘复现。
+   * ★ 不传此字段时生产行为与 v0.9.45 完全一致。
+   */
+  fillPriceMode?: 'nextOpen' | 'signalClose';
 }
 
 /** 回测结果 */

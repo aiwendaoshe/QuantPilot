@@ -128,6 +128,17 @@ export interface PickOptions {
   cap: number;
   /** 时点：按该日判定「是否在上市状态」；缺省 = 当前在市 */
   asOf?: string;
+  /**
+   * v0.9.46：K 线取数的**右界**（`d.date <= barsAsOf`），与 asOf 严格解耦。
+   *
+   * asOf 只判「该日是否处于上市状态」，barsAsOf 只限「能看到哪天之前的 K 线」。
+   * 缺省回落到 asOf（选股路径的旧口径完全不变）。
+   *
+   * ★ 回测必须把「回测终点」传到这里：若拿 asOf（回测起点）当 K 线右界，
+   *   会把「起点之后才退市」的标的的历史 K 线整段切掉 —— 那是另一种方向的未来函数错误，
+   *   而且不报错、只会让池里的退市股只剩起点当天一根 bar。
+   */
+  barsAsOf?: string;
   /** 抽样种子：缺省用固定默认值（保证同配置重跑同样本） */
   seed?: number;
 }
@@ -154,10 +165,23 @@ export function pickPoolCodes(
   const sampled = allCodes.length > cap;
   const codes = picked.slice().sort();
 
+  // v0.9.46：池内「时点在市、之后退市」的样本数 —— 让幸存者偏差**可被检查**，而不是被宣称。
+  // alive 已经过 isAliveAt(f, asOf) 过滤，所以带 out_date 的必然是「asOf 时仍在市、之后退市」的标的；
+  // 未传 asOf（按当前在市过滤）时一律记 0，并把「未做时点过滤」写进 note，绝不假装有样本。
+  const outByCode = new Map(facts.map((f) => [f.code, (f.outDate ?? '').trim()]));
+  const delistSampleCount = opts.asOf
+    ? codes.filter((c) => (outByCode.get(c) ?? '') !== '').length
+    : 0;
+
   const stratumNote = strata
     .filter((s) => s.universe > 0)
     .map((s) => `${s.key} ${s.picked}/${s.universe}`)
     .join('、');
+  const pitNote = opts.asOf
+    ? (pit
+      ? `已按 ${opts.asOf} 时点过滤上市状态；池内含已退市标的 ${delistSampleCount} 只（该日仍在市、之后退市）`
+      : 'stocks 表暂无上市/退市日期，时点过滤未生效')
+    : '⚠️ 未做时点过滤（按当前在市取池）：回测路径禁止使用此口径，存在幸存者偏差';
 
   const info: PoolInfo = {
     mode: sampled ? 'sampled' : 'all',
@@ -166,11 +190,11 @@ export function pickPoolCodes(
     seed: sampled ? seed : null,
     pointInTime: Boolean(opts.asOf) && pit,
     strata,
+    delistSampleCount,
+    asOf: opts.asOf ?? '',
     note: sampled
-      ? `从 ${universeSize} 只中按板块分层、种子 ${seed} 抽取 ${codes.length} 只（层内洗牌，不按代码序截断）；分层：${stratumNote}；` +
-        (opts.asOf ? (pit ? `已按 ${opts.asOf} 时点过滤上市状态` : 'stocks 表暂无上市/退市日期，时点过滤未生效') : '')
-      : `全量 ${codes.length} 只（未截断）；分层：${stratumNote}；` +
-        (opts.asOf ? (pit ? `已按 ${opts.asOf} 时点过滤上市状态` : 'stocks 表暂无上市/退市日期，时点过滤未生效') : ''),
+      ? `从 ${universeSize} 只中按板块分层、种子 ${seed} 抽取 ${codes.length} 只（层内洗牌，不按代码序截断）；分层：${stratumNote}；${pitNote}`
+      : `全量 ${codes.length} 只（未截断）；分层：${stratumNote}；${pitNote}`,
   };
   return { codes, info };
 }
@@ -234,7 +258,8 @@ export function scanPool(
   const withPit = hasOutDateColumn(db);
   for (let i = 0; i < codes.length; i += CODE_CHUNK) {
     const chunk = codes.slice(i, i + CODE_CHUNK);
-    const q = codesSql(chunk, opts.order, opts.asOf, withPit);
+    // v0.9.46：K 线右界用 barsAsOf（回测终点），上市状态判定用 asOf（回测起点），两者不再混用。
+    const q = codesSql(chunk, opts.order, opts.barsAsOf ?? opts.asOf, withPit);
     streamSeries(db, q.sql, q.params, onSeries, opts.recentBars);
   }
   return info;
@@ -259,23 +284,79 @@ export function loadScreeningPool(
 export function loadBacktestPoolWithInfo(
   db: Pick<Database, 'prepare'>,
   limit: number,
-  opts?: { asOf?: string; seed?: number },
+  opts?: { asOf?: string; barsAsOf?: string; seed?: number },
 ): { pool: StockSeries[]; info: PoolInfo } {
   const cap = clampPool(limit, BACKTEST_POOL_CAP);
   const out: StockSeries[] = [];
-  const info = scanPool(db, { cap, asOf: opts?.asOf, seed: opts?.seed, order: 'asc' }, (meta, bars) => {
+  const info = scanPool(db, { cap, asOf: opts?.asOf, barsAsOf: opts?.barsAsOf, seed: opts?.seed, order: 'asc' }, (meta, bars) => {
     out.push({ meta, bars });
   });
   return { pool: out, info };
 }
 
-/** 兼容旧签名的回测池（walkForward / paramRobustness 仍在用） */
+/** 兼容旧签名的回测池（供非回测路径 / 显式传 asOf 的调用方使用） */
 export function loadBacktestPool(
   db: Pick<Database, 'prepare'>,
   limit: number,
-  opts?: { asOf?: string; seed?: number },
+  opts?: { asOf?: string; barsAsOf?: string; seed?: number },
 ): StockSeries[] {
   return loadBacktestPoolWithInfo(db, limit, opts).pool;
+}
+
+/**
+ * v0.9.46：库内交易日历的首/末交易日，供「没有显式给区间」的回测入口兜底。
+ * MIN/MAX 走 idx_daily_date，不做全表扫描（getStatus() COUNT(*) 744ms 的假优化教训）。
+ */
+export function tradingDateBounds(db: Pick<Database, 'prepare'>): { from: string; to: string } {
+  try {
+    const r = db.prepare('SELECT MIN(date) AS lo, MAX(date) AS hi FROM daily').get() as
+      | { lo: string | null; hi: string | null }
+      | undefined;
+    return { from: r?.lo ?? '', to: r?.hi ?? '' };
+  } catch {
+    return { from: '', to: '' };
+  }
+}
+
+/** 回测专用取池参数：显式要求时点，杜绝「能力建好但调用没传参」的幸存者偏差 */
+export interface BacktestPoolOptions {
+  /** 池的上市状态判定时点（回测起点；空串时自动取库内首个交易日） */
+  asOf?: string;
+  /** K 线右界（回测终点；空串时取库内末个交易日，等价于读全量历史） */
+  endDate?: string;
+  seed?: number;
+}
+
+/**
+ * v0.9.46：所有回测路径**唯一**的取池入口（主进程兜底与 Worker 共用，口径不许分叉）。
+ *
+ * 阶段二动态作弊检测（docs/AUDIT_CHEAT_DYNAMIC_2026-12-02.md）测试 3 判 FAIL 的根因：
+ * `isAliveAt` / 分层抽样 / `stocks.out_date` 这些能力 v0.9.39~41 就建好了，
+ * 但回测入口一直调 `loadBacktestPool(db, limit)` 不传 asOf →
+ * `isAliveAt(f, undefined)` 直接按**当前** list_status 过滤，343 只退市股全被挡在池外。
+ * 只看代码会以为已经修好，动态跑一次才会发现「能力在、调用没用上」。
+ *
+ * 这里做两件事：
+ *  ① 强制按 `asOf`（回测起点）判定上市状态 —— 起点在市、区间内退市的样本**必须留在池里**；
+ *  ② 把 K 线右界单独设为 `endDate`（回测终点），绝不用 asOf 去切 K 线。
+ *
+ * ⚠️ 残余偏差（如实声明，不假装全修好）：按「起点时点」过滤会排除**回测区间内才 IPO** 的新股，
+ *    也会排除「起点前就退市」的标的（后者本来就不该在池里）。前者属样本覆盖不足，
+ *    在 PoolInfo.note 与回测 notes 里披露，不静默吞掉。
+ */
+export function loadBacktestPoolAt(
+  db: Pick<Database, 'prepare'>,
+  limit: number,
+  opts: BacktestPoolOptions,
+): { pool: StockSeries[]; info: PoolInfo } {
+  const bounds = tradingDateBounds(db);
+  const asOf = (opts.asOf ?? '').trim() || bounds.from;
+  const endDate = (opts.endDate ?? '').trim() || bounds.to;
+  return loadBacktestPoolWithInfo(db, limit, {
+    asOf,
+    barsAsOf: endDate,
+    seed: opts.seed,
+  });
 }
 
 /** 默认抽样种子（对外暴露，便于 UI 显示「本样本用哪个种子复现」） */

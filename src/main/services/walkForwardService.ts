@@ -3,7 +3,7 @@ import { computeService } from './computeService';
 import { dataService } from './dataService';
 import { buildStrategies } from './strategyService';
 import { runWalkForward } from '../../../strategy/walkForward';
-import { loadBacktestPool, openPoolDb } from '../../../strategy/dbPool';
+import { loadBacktestPoolAt, openPoolDb } from '../../../strategy/dbPool';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
 import { persistRunLog } from './runLog';
 import { getAppInfo } from '../appInfo';
@@ -60,7 +60,11 @@ async function compute(
 
   const strat = strategies.find((s) => s.id === strategyId);
   if (!strat) throw new Error(`未知策略: ${strategyId}`);
-  const pool = loadBacktestPool(openPoolDb(dbPath), limit);
+  // v0.9.46：主进程兜底路径与 Worker 同一口径 —— 按检验起点做时点存活过滤。
+  const pool = loadBacktestPoolAt(openPoolDb(dbPath), limit, {
+    asOf: config.startDate ?? '',
+    endDate: config.endDate ?? '',
+  }).pool;
   return runWalkForward(strat, pool, config);
 }
 async function run(req: {
