@@ -2,6 +2,35 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ============================================================
+   QuantPilot 设计系统（v0.9.37 · 深色专业终端）
+   ★ 铁律：A 股涨=红 / 跌=绿，全工程唯一口径，禁止反用。
+   ============================================================ */
+:root {
+  /* 背景分层：越靠上越亮，形成专业终端的层次感 */
+  --qp-bg: #0b0f17;
+  --qp-panel: #11161f;
+  --qp-panel2: #1a212e;
+  --qp-panel3: #222b3a;
+  --qp-edge: #2a3342;
+  --qp-edge-soft: #212936;
+
+  /* 文字层级 */
+  --qp-text: #e5e7eb;
+  --qp-text-2: #9ca3af;
+  --qp-text-3: #6b7280;
+
+  /* 语义色（涨红跌绿不变） */
+  --qp-bull: #ef4444;
+  --qp-bear: #22c55e;
+  --qp-accent: #f59e0b;
+  --qp-warn: #fbbf24;
+
+  /* 数字等宽：行情/评分/百分比对齐，专业终端的关键细节 */
+  --qp-font-num: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'SF Mono', ui-monospace, monospace;
+  --qp-font-ui: 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+}
+
 html,
 body,
 #app {
@@ -10,7 +39,129 @@ body,
 
 body {
   margin: 0;
-  background: #0b0f17;
-  color: #e5e7eb;
-  font-family: 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+  background: var(--qp-bg);
+  color: var(--qp-text);
+  font-family: var(--qp-font-ui);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------- 数字统一等宽（金额/涨跌幅/评分/日期一眼对齐） ---------- */
+.num,
+td.num,
+.numeric {
+  font-family: var(--qp-font-num);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+/* ---------- 滚动条：细、暗、不抢视觉 ---------- */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: #303a4a;
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #414d61;
+  background-clip: padding-box;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb,
+.content-scroll::-webkit-scrollbar-thumb {
+  background: #2b3544;
+  background-clip: padding-box;
+}
+
+/* ---------- 键盘可达性：专业软件必须可键盘操作 ---------- */
+:focus-visible {
+  outline: 2px solid var(--qp-accent);
+  outline-offset: 2px;
+}
+button:focus:not(:focus-visible),
+a:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* ---------- 文本选中态 ---------- */
+::selection {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fff;
+}
+
+/* ---------- 应用基础类（供各视图复用，避免逐页手写样式漂移） ---------- */
+@layer components {
+  .app-shell {
+    background: var(--qp-bg);
+  }
+
+  .brand-mark {
+    background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%);
+    box-shadow: 0 2px 10px rgba(245, 158, 11, 0.22);
+  }
+
+  .status-chip {
+    @apply inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-[11px] whitespace-nowrap;
+    border-color: var(--qp-edge);
+    background: var(--qp-panel2);
+  }
+
+  /* 面板卡片：统一边框/圆角/背景，取代各页手写 border-edge bg-panel2 */
+  .qp-panel {
+    @apply rounded-xl border p-4;
+    border-color: var(--qp-edge);
+    background: var(--qp-panel2);
+  }
+
+  /* 分区标题：专业终端常见的小号大写标签 */
+  .qp-section-title {
+    @apply text-[11px] font-semibold tracking-wider uppercase mb-2;
+    color: var(--qp-text-3);
+  }
+
+  /* 主操作按钮 */
+  .qp-btn-primary {
+    @apply px-4 py-1.5 rounded-lg text-sm font-medium transition-opacity;
+    background: var(--qp-accent);
+    color: #0b0f17;
+  }
+  .qp-btn-primary:hover { opacity: 0.9; }
+  .qp-btn-primary:disabled { opacity: 0.5; }
+
+  /* 次操作按钮 */
+  .qp-btn-ghost {
+    @apply px-4 py-1.5 rounded-lg text-sm border transition-colors;
+    border-color: var(--qp-edge);
+    color: var(--qp-text);
+    background: var(--qp-panel);
+  }
+  .qp-btn-ghost:hover {
+    border-color: var(--qp-accent);
+    color: var(--qp-accent);
+  }
+
+  /* 数据表：紧凑行高 + 等宽数字 */
+  .qp-table {
+    @apply w-full text-[11px];
+    border-collapse: collapse;
+  }
+  .qp-table th {
+    @apply text-left font-medium py-1.5 px-2;
+    color: var(--qp-text-3);
+    border-bottom: 1px solid var(--qp-edge);
+  }
+  .qp-table td {
+    @apply py-1.5 px-2;
+    border-bottom: 1px solid var(--qp-edge-soft);
+    color: var(--qp-text);
+  }
+  .qp-table tbody tr:hover {
+    background: rgba(255, 255, 255, 0.02);
+  }
 }
