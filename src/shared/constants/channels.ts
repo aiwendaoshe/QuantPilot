@@ -73,6 +73,14 @@ export const IPC = {
   ORDER_ADVANCE: 'order:advance',
   ORDER_DELETE: 'order:delete',
   ORDER_RECONCILE: 'order:reconcile',
+  /** v0.9.40 paper 账户（由台账推导，唯一真相源） */
+  ORDER_ACCOUNT: 'order:account',
+  /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门） */
+  ORDER_PLACE: 'order:place',
+  /** v0.9.40 动态测试就绪自检（R1–R8，只读） */
+  AUDIT_READINESS: 'audit:readiness',
+  /** v0.9.40 现场探针：真实池上跑一次小回测，用其台账自校验结果满足 R4 */
+  AUDIT_READINESS_PROBE: 'audit:readinessProbe',
   /** v0.9.39 计算留痕（配置快照 + 数据版本 + 结果摘要）查询 */
   AUDIT_RUN_LOGS: 'audit:runLogs',
   STOCK_DETAIL: 'stock:detail',

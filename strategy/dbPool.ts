@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import type { Database, Statement } from 'better-sqlite3';
 import type { DailyBar, StockMeta, StockSeries } from '../src/shared/types/stock';
 import type { PoolInfo } from '../src/shared/types/audit';
-import { isAliveAt, hasPointInTimeFacts, seededShuffle, clampSeed, DEFAULT_POOL_SEED } from './universe';
+import { isAliveAt, hasPointInTimeFacts, clampSeed, DEFAULT_POOL_SEED, stratifiedSample, marketBucketOf } from './universe';
 
 // 选股/回测取池的「数据库直读」层：Worker 线程直接连同一份 quantpilot.db，
 // 主进程只传 {dbPath, limit, recentBars}，彻底免去「主进程读全池 → 结构化克隆整池」
@@ -145,15 +145,17 @@ export function pickPoolCodes(
   const cap = opts.cap > 0 ? opts.cap : alive.length;
   const seed = clampSeed(opts.seed);
 
-  let codes: string[];
-  let sampled: boolean;
-  if (alive.length <= cap) {
-    codes = alive.map((f) => f.code).sort();
-    sampled = false;
-  } else {
-    codes = seededShuffle(alive.map((f) => f.code), seed).slice(0, cap).sort();
-    sampled = true;
-  }
+  // v0.9.40：按板块分层抽样（沪主板/沪科创/深主板/创业板/北交所按真实比例入样），
+  // 保证「样本代表全市场」可被检查 —— 纯随机在 500 只规模下会让某些层样本过薄。
+  const allCodes = alive.map((f) => f.code);
+  const { picked, strata } = stratifiedSample(allCodes, cap, marketBucketOf, seed);
+  const sampled = allCodes.length > cap;
+  const codes = picked.slice().sort();
+
+  const stratumNote = strata
+    .filter((s) => s.universe > 0)
+    .map((s) => `${s.key} ${s.picked}/${s.universe}`)
+    .join('、');
 
   const info: PoolInfo = {
     mode: sampled ? 'sampled' : 'all',
@@ -161,10 +163,11 @@ export function pickPoolCodes(
     universeSize,
     seed: sampled ? seed : null,
     pointInTime: Boolean(opts.asOf) && pit,
+    strata,
     note: sampled
-      ? `从 ${universeSize} 只中按种子 ${seed} 抽样 ${codes.length} 只（覆盖全市场，不是按代码序截断）；` +
+      ? `从 ${universeSize} 只中按板块分层、种子 ${seed} 抽取 ${codes.length} 只（层内洗牌，不按代码序截断）；分层：${stratumNote}；` +
         (opts.asOf ? (pit ? `已按 ${opts.asOf} 时点过滤上市状态` : 'stocks 表暂无上市/退市日期，时点过滤未生效') : '')
-      : `全量 ${codes.length} 只（未截断）；` +
+      : `全量 ${codes.length} 只（未截断）；分层：${stratumNote}；` +
         (opts.asOf ? (pit ? `已按 ${opts.asOf} 时点过滤上市状态` : 'stocks 表暂无上市/退市日期，时点过滤未生效') : ''),
   };
   return { codes, info };

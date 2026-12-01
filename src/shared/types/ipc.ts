@@ -22,12 +22,15 @@ import type {
   DecisionExportKind,
 } from './decision';
 import type { SchedulerConfig } from './scheduler';
-import type { RunKind, RunLogRow } from './audit';
+import type { ReadinessReport, RunKind, RunLogRow } from './audit';
 import type {
   OrderBookView,
   OrderCreateInput,
   OrderAdvanceInput,
   OrderRecord,
+  PaperAccountView,
+  PlaceFromSignalsInput,
+  PlaceFromSignalsResult,
   ReconcileReport,
 } from './order';
 import type {
@@ -593,6 +596,14 @@ export interface IpcRequestMap {
   'order:delete': { id: number };
   /** 对账：remote 为用户从券商导出后粘贴的外部快照（可选） */
   'order:reconcile': { remote?: { code: string; filledQty: number; status?: string }[] } | void;
+  /** v0.9.40 paper 账户（由台账推导） */
+  'order:account': { initialCapital?: number } | void;
+  /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门，只到 submitted 不假装成交） */
+  'order:place': PlaceFromSignalsInput;
+  /** v0.9.40 动态测试就绪自检（R1–R8） */
+  'audit:readiness': void;
+  /** v0.9.40 现场探针：真实池上跑一次小回测，用其台账自校验结果满足 R4 */
+  'audit:readinessProbe': void;
   /** v0.9.39 计算留痕查询（回测/样本外/稳健性/冻结各写一条） */
   'audit:runLogs': { limit?: number; kind?: RunKind };
   /** v0.9.29 收盘自动冻结状态（只读内存态，非预测） */
@@ -915,6 +926,10 @@ export interface IpcResponseMap {
   'order:advance': { ok: boolean; order: OrderRecord | null; error: string | null };
   'order:delete': { ok: boolean; error: string | null };
   'order:reconcile': ReconcileReport;
+  'order:account': PaperAccountView;
+  'order:place': PlaceFromSignalsResult;
+  'audit:readiness': ReadinessReport;
+  'audit:readinessProbe': ReadinessReport;
   'audit:runLogs': RunLogRow[];
   'journal:autoFreezeStatus': AutoFreezeStatus;
   'journal:windowSensitivity': WindowSensitivity;

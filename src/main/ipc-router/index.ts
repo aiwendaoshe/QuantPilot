@@ -14,6 +14,7 @@ import { strategyHealthService } from '../services/strategyHealthService';
 import { signalJournalService } from '../services/signalJournalService';
 import { entryCheckService } from '../services/entryCheckService';
 import { orderService } from '../services/orderService';
+import { readinessService } from '../services/readinessService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -218,6 +219,13 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.ORDER_ADVANCE]: (_e, req) => orderService.advance(req),
   [IPC.ORDER_DELETE]: (_e, req) => orderService.remove(req.id),
   [IPC.ORDER_RECONCILE]: (_e, req) => orderService.reconcile(req?.remote),
+  // v0.9.40 动态测试闭环：账户由台账推导 + 候选一键建单（每笔必过闸门，不假装成交）
+  [IPC.ORDER_ACCOUNT]: (_e, req) => orderService.account(req?.initialCapital),
+  [IPC.ORDER_PLACE]: (_e, req) => orderService.placeFromSignals(req),
+  // v0.9.40 动态测试就绪自检 R1–R8（只读本机库，不联网不下单）
+  [IPC.AUDIT_READINESS]: () => readinessService.check(),
+  // v0.9.40 现场探针：跑一次小回测，用真实台账自校验结果满足 R4（不改历史留痕、不写业绩）
+  [IPC.AUDIT_READINESS_PROBE]: () => readinessService.probe(),
   // v0.9.39 计算留痕查询：只读，不改任何状态
   [IPC.AUDIT_RUN_LOGS]: (_e, req) => dataService.runLogs(req?.limit ?? 50, req?.kind),
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网

@@ -305,6 +305,18 @@ const gainPct = computed(() =>
           </span>
           <span>风控拦截 <b class="font-num text-warn">{{ result.riskBlockedBuys }}</b> 笔</span>
           <span>容量截断 <b class="font-num text-warn">{{ result.capacityCapped }}</b> 笔</span>
+          <span v-if="result.orderBook">
+            订单台账
+            <b class="font-num">{{ result.orderBook.orders.length }}</b> 张 /
+            <b class="font-num">{{ result.orderBook.events.length }}</b> 条事件
+            <span :class="result.orderBook.replayConsistent ? 'text-positive' : 'text-bear'">
+              {{ result.orderBook.replayConsistent ? '· 重放自校验通过' : `· 自校验未通过（${result.orderBook.issues.length} 项）` }}
+            </span>
+          </span>
+        </div>
+        <div v-if="result.orderBook && !result.orderBook.replayConsistent" class="mt-1 text-bear">
+          ⚠️ 台账自校验未通过：事件重放无法还原订单当前态，或成交股数与 trades 不一致 ——
+          此时收益数字不可信，请先排查状态机与记账（明细见 <code class="font-num">orderBook.issues</code>）。
         </div>
         <div v-if="result.poolInfo" class="mt-1 text-gray-500">
           池子口径：{{ result.poolInfo.note }}（样本 {{ result.poolInfo.poolSize }} 只

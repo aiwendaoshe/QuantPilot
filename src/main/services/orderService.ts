@@ -4,10 +4,11 @@ import {
   applyEvent,
   reconcileBook,
   summarizeBook,
+  buildPaperAccount,
   canAdvance,
   ORDER_TRANSITIONS,
 } from '../../../strategy/orderMachine';
-import { LOT_SIZE } from '../../shared/riskGate';
+import { gateBuy, sanitizeRiskLimits, LOT_SIZE, DEFAULT_RISK_LIMITS } from '../../shared/riskGate';
 import type {
   OrderRecord,
   OrderEvent,
@@ -16,6 +17,10 @@ import type {
   ReconcileReport,
   OrderBookSummary,
   OrderEventType,
+  PaperAccountView,
+  PlaceFromSignalsInput,
+  PlaceFromSignalsResult,
+  PlacedOrderResult,
 } from '../../shared/types/order';
 
 /**
@@ -165,4 +170,172 @@ function transitions(): Record<string, string[]> {
   return ORDER_TRANSITIONS as unknown as Record<string, string[]>;
 }
 
-export const orderService = { list, create, advance, remove, reconcile, transitions, canAdvance };
+/* ===================== v0.9.40：信号 → 模拟下单 ===================== */
+
+/** paper 账户（由台账推导，UI 可直接展示） */
+function account(initialCapital?: number): PaperAccountView {
+  const capital = Number(initialCapital) > 0 ? Number(initialCapital) : 100000;
+  return buildPaperAccount(dataService.orders(), capital, (code) => latestPriceOf(code));
+}
+
+/** 取本地最后一根日 K 的收盘价与成交量（无数据返回 null，绝不编价） */
+function latestBarOf(code: string): { price: number; volume: number; date: string } | null {
+  try {
+    const s = dataService.getSeries(code);
+    if (!s || !s.bars.length) return null;
+    const b = s.bars[s.bars.length - 1]!;
+    if (!(b.close > 0)) return null;
+    return { price: b.close, volume: Number(b.volume) || 0, date: b.date };
+  } catch {
+    return null;
+  }
+}
+
+function latestPriceOf(code: string): number {
+  const b = latestBarOf(code);
+  return b ? b.price : 0;
+}
+
+/**
+ * 从选股/候选清单批量建 **paper** 单（v0.9.40）。
+ *
+ * ★ 这是「动态测试」的每日动作入口：屏幕上的候选 → 过闸门 → 落成订单 → 人工确认成交 → 台账可对账。
+ * ★ 三条硬约束（缺一条就又回到审计前的状态）：
+ *   ① 每一笔都必须过 gateBuy（单票/总仓位/持仓数/容量），**没有绕过闸门的建单路径**；
+ *   ② 买入必须是 100 股整数倍；被拦下的意图也落一张 rejected 单，事后能查「为什么这只没买」；
+ *   ③ 建单只到 submitted，**绝不假装成交**——成交价要用户按真实操作填（或模拟填），
+ *      「软件替用户判定成交」是最容易变成自欺的一步。
+ */
+function placeFromSignals(input: PlaceFromSignalsInput | undefined): PlaceFromSignalsResult {
+  const picks = Array.isArray(input?.picks) ? input!.picks : [];
+  const capital = Number(input?.initialCapital) > 0 ? Number(input!.initialCapital) : 100000;
+  const limits = sanitizeRiskLimits(input?.limits ?? DEFAULT_RISK_LIMITS);
+  const maxVolumePct = Number(input?.maxVolumePct);
+  const source = input?.source === 'signal' ? 'signal' : 'candidate';
+  const baseNote = String(input?.note ?? '来自候选清单');
+
+  const existing = dataService.orders();
+  const acc = buildPaperAccount(existing, capital, latestPriceOf);
+  const heldCodes = new Set(acc.positions.map((p) => p.code));
+  const openBuyCodes = new Set(
+    existing
+      .filter((o) => o.side === 'buy' && (o.status === 'submitted' || o.status === 'accepted' || o.status === 'partiallyFilled'))
+      .map((o) => o.code),
+  );
+  // 本批次内累积的冻结额度：不累计的话，一次点 20 只每只都以为自己是第一笔，会集体超仓
+  let reservedValue = acc.pendingBuyValue;
+  let reservedCount = acc.pendingCount;
+
+  const results: PlacedOrderResult[] = [];
+  let placed = 0;
+  let rejected = 0;
+
+  const reject = (code: string, name: string, price: number, reason: string): void => {
+    rejected += 1;
+    const c = create({
+      code,
+      name,
+      side: 'buy',
+      qty: LOT_SIZE,
+      limitPrice: price > 0 ? price : null,
+      source,
+      note: `${baseNote}｜被闸门拦下：${reason}`,
+    });
+    if (c.ok) {
+      advance({ orderId: c.id, type: 'reject', reason });
+    }
+    results.push({ code, name, ok: false, orderId: c.ok ? c.id : 0, qty: 0, price, reason });
+  };
+
+  for (const p of picks) {
+    const code = String(p?.code ?? '').trim();
+    if (!code) continue;
+    const name = String(p?.name ?? code);
+    const bar = latestBarOf(code);
+    if (!bar) {
+      results.push({ code, name, ok: false, orderId: 0, qty: 0, price: 0, reason: '本地无该股日 K，无法定价（不建单，也不猜价）' });
+      rejected += 1;
+      continue;
+    }
+    const price = Number(p?.price) > 0 ? Number(p.price) : bar.price;
+
+    if (heldCodes.has(code)) {
+      reject(code, name, price, '已持有该标的（同一标的只留一笔，避免无意识的加仓）');
+      continue;
+    }
+    if (openBuyCodes.has(code)) {
+      reject(code, name, price, '已有在途买单未完成');
+      continue;
+    }
+
+    const state = {
+      equity: acc.equity,
+      positionValue: acc.positionValue + reservedValue,
+      positionCount: acc.positions.length + reservedCount,
+      // 手工建单时没有日内权益快照 → 熔断不判定（回测里才有），如实说明而不是假装算过
+      dayStartEquity: 0,
+    };
+    const gate = gateBuy({
+      state,
+      limits,
+      price,
+      maxVolumePct,
+      volumeShares: bar.volume,
+    });
+    if (!gate.allowed) {
+      reject(code, name, price, gate.reason);
+      continue;
+    }
+    const wantQty = Number(p?.qty) > 0
+      ? Math.floor(Number(p.qty) / LOT_SIZE) * LOT_SIZE
+      : gate.maxQty;
+    const qty = Math.min(wantQty, gate.maxQty);
+    if (qty < LOT_SIZE) {
+      reject(code, name, price, `可成交股数 ${qty} 不足 1 手（${LOT_SIZE} 股）`);
+      continue;
+    }
+    const c = create({
+      code,
+      name,
+      side: 'buy',
+      qty,
+      limitPrice: price,
+      source,
+      note: `${baseNote}｜闸门口径：${gate.reason}`,
+    });
+    if (!c.ok) {
+      rejected += 1;
+      results.push({ code, name, ok: false, orderId: 0, qty: 0, price, reason: c.error ?? '写入失败' });
+      continue;
+    }
+    placed += 1;
+    openBuyCodes.add(code);
+    reservedValue += qty * price;
+    reservedCount += 1;
+    results.push({ code, name, ok: true, orderId: c.id, qty, price, reason: `放行：最多 ${gate.maxQty} 股；${gate.reason}` });
+  }
+
+  return {
+    ok: placed > 0,
+    placed,
+    rejected,
+    results,
+    account: account(capital),
+    note:
+      '以上均为 paper 模拟单：仅落本机台账，不报单、不成交、不动真实资金。'
+      + '建单只到「已提交」，成交要您按实际（或模拟）价格手动确认；被拦下的标的也留了一张 rejected 单，方便事后查原因。'
+      + '单个账户初始资金按传入值计算（默认 10 万），只用于风控预算。',
+  };
+}
+
+export const orderService = {
+  list,
+  create,
+  advance,
+  remove,
+  reconcile,
+  transitions,
+  canAdvance,
+  account,
+  placeFromSignals,
+};

@@ -35,6 +35,19 @@ export interface ConfigSnapshot {
 }
 
 /**
+ * 抽样分层明细（v0.9.40）：让「样本代表全市场」可被检查，而不是被宣称。
+ * 每层给出「全池有多少 / 进了多少」，一算就知道某层是不是被结构性漏掉了。
+ */
+export interface Stratum {
+  /** 层名：sh-main / sh-star / sz-main / sz-gem / bj / other */
+  key: string;
+  /** 该层在全池中的标的数 */
+  universe: number;
+  /** 该层最终进入样本的标的数 */
+  picked: number;
+}
+
+/**
  * 参与计算的池子口径。审计要求「样本从哪来」必须写进结果，
  * 否则「回测跑的是哪 500 只」只能靠翻代码猜。
  */
@@ -49,6 +62,8 @@ export interface PoolInfo {
   seed: number | null;
   /** asOf 时点存活过滤是否生效（stocks 表缺 ipo/out 列时为 false） */
   pointInTime: boolean;
+  /** v0.9.40：按板块分层抽样的明细（未抽样时为全池分层统计） */
+  strata?: Stratum[];
   /** 人类可读口径说明，UI 原样展示 */
   note: string;
 }
@@ -71,3 +86,33 @@ export interface RunLogRow {
 
 /** 写入 run_log 的入参（id 由库生成） */
 export type RunLogInput = Omit<RunLogRow, 'id'>;
+
+/**
+ * 动态测试就绪自检（v0.9.40）
+ *
+ * 存在的意义：上一轮审计结论是「不具备动态测试条件」。整改完不能只说「修好了」——
+ * 把「具备条件」写成 8 条能在真实库上现算的判据，每项都带数字证据，不合格就是不合格。
+ */
+export interface ReadinessItem {
+  /** R1–R8 固定编号，便于跨版本对比同一项的通过情况 */
+  id: string;
+  title: string;
+  /** pass = 合格；warn = 不阻断但需知情；fail = 阻断（任一 fail 即不具备条件） */
+  status: 'pass' | 'warn' | 'fail';
+  /** 人类可读结论，带真实数字 */
+  detail: string;
+  /** 判定依据（口径说明，供第三方复核） */
+  evidence: string;
+}
+
+export interface ReadinessReport {
+  checkedAt: string;
+  /** 是否具备进入动态测试的条件（= 无任何 fail） */
+  ready: boolean;
+  items: ReadinessItem[];
+  /** 阻断项（fail） */
+  blockers: string[];
+  /** 知情项（warn） */
+  warns: string[];
+  note: string;
+}

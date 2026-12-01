@@ -6,10 +6,17 @@ import type {
 } from '../src/shared/types/backtest';
 import type { StrategyId } from '../src/shared/types/signal';
 import type { ConfigSnapshot, PoolInfo } from '../src/shared/types/audit';
+import type {
+  OrderRecord,
+  OrderEvent,
+  OrderEventType,
+  BacktestOrderBook,
+} from '../src/shared/types/order';
 import type { StrategyBase } from './StrategyBase';
 import { limitUpRatio, isLimitUpStrict, isOneWordLimitUpStrict } from './indicators';
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, type RiskLimits, type RiskState } from '../src/shared/riskGate';
 import { rankScoreOf } from './scoring';
+import { applyEvent, rebuildFromEvents } from './orderMachine';
 
 export interface BacktestRange {
   startDate: string;
@@ -35,6 +42,11 @@ export interface BacktestContext {
 //  P1   无容量约束：买入量只受现金约束，不看当日成交量 → 小盘股上的收益全是纸面幻觉。
 //       现按 maxVolumePct 截断，并把被截断的次数如实计数。
 //  P1   无前置风控：单票上限/总仓位/持仓数/单日熔断全部缺失 → 现在每笔买入前过 RiskGate。
+// 审计修复 2026-12-01（第二轮，v0.9.40：把 B3「回测≠实盘」根治到底）：
+//  P0-4 回测与实盘仍是两套账：回测直接改 cash/positions 变量，没有订单、没有事件流水。
+//       现在每笔成交/拒绝都落成「订单 + append-only 事件」，状态由 orderMachine.applyEvent 推进，
+//       收尾用 rebuildFromEvents 从零重放自校验 —— 回测＝一次快速重放的模拟台账，
+//       与实盘台账共用同一套状态机（出问题用同一套办法复算）。
 
 const DEFAULT_STAMP_TAX = 0.001;
 const DEFAULT_MIN_COMMISSION = 5;
@@ -48,6 +60,8 @@ interface Position {
   entryDate: string;
   entryPrice: number;
   qty: number;
+  /** v0.9.40：建仓对应的买入订单号（成交可逐笔回溯到订单与事件） */
+  buyOrderId?: number;
 }
 
 /**
@@ -114,6 +128,85 @@ export function runBacktest(
   let capacityCapped = 0;
   let capacityUnknown = 0;
 
+  /* ---------- v0.9.40 回测内部订单台账 ---------- */
+  const emitOrders = options.emitOrders !== false;
+  const orders: OrderRecord[] = [];
+  const events: OrderEvent[] = [];
+  // 台账只在本函数内存里，id 用递增序号即可（不落库，故不依赖数据库自增）
+  let orderSeq = 0;
+  let eventSeq = 0;
+  const ledgerIssues: string[] = [];
+  const namesOf = (code: string): string => nameByCode.get(code) ?? code;
+
+  /** 建单：submitted + 一条 submit 事件（submit 不参与状态迁移，只留痕） */
+  const openOrder = (
+    code: string,
+    side: 'buy' | 'sell',
+    qty: number,
+    at: string,
+    note: string,
+  ): OrderRecord => {
+    orderSeq += 1;
+    eventSeq += 1;
+    const rec: OrderRecord = {
+      id: orderSeq,
+      code,
+      name: namesOf(code),
+      side,
+      status: 'submitted',
+      orderQty: qty,
+      filledQty: 0,
+      avgFillPrice: null,
+      limitPrice: null,
+      source: 'signal',
+      note,
+      mode: 'paper',
+      createdAt: at,
+      updatedAt: at,
+    };
+    orders.push(rec);
+    events.push({ id: eventSeq, orderId: rec.id, type: 'submit', at, qty: 0, price: null, reason: note });
+    return rec;
+  };
+
+  /**
+   * 推进订单：唯一入口。状态只由 orderMachine 决定，绝不在这里手写 status。
+   * 被状态机拒绝时记入 ledgerIssues（收尾会汇总成 replayConsistent=false）。
+   */
+  const advanceOrder = (
+    rec: OrderRecord,
+    type: OrderEventType,
+    qty: number,
+    price: number | null,
+    at: string,
+    reason = '',
+  ): boolean => {
+    const r = applyEvent(
+      { status: rec.status, orderQty: rec.orderQty, filledQty: rec.filledQty, avgFillPrice: rec.avgFillPrice },
+      { type, qty, price },
+    );
+    if (!r.ok) {
+      ledgerIssues.push(`订单 #${rec.id} ${rec.code} 事件 ${type} 被状态机拒绝：${r.error}`);
+      return false;
+    }
+    rec.status = r.core.status;
+    rec.filledQty = r.core.filledQty;
+    rec.avgFillPrice = r.core.avgFillPrice;
+    rec.updatedAt = at;
+    eventSeq += 1;
+    const isFill = type === 'fill' || type === 'partialFill';
+    events.push({
+      id: eventSeq,
+      orderId: rec.id,
+      type,
+      at,
+      qty: isFill ? qty : 0,
+      price: isFill ? price : null,
+      reason,
+    });
+    return true;
+  };
+
   const commission = (amount: number): number =>
     Math.max(amount * options.commissionRate, minCommission);
 
@@ -165,6 +258,15 @@ export function runBacktest(
     const buyFee = commission(buyGross);
     const buyCost = buyGross + buyFee;
     const netPnl = net - buyCost;
+    // v0.9.40：卖出同样走订单（submit → accept → fill），订单号回填到 Trade 便于回溯
+    let sellOrderId: number | undefined;
+    if (emitOrders) {
+      const so = openOrder(code, 'sell', pos.qty, date, `卖出委托：${reason}`);
+      if (advanceOrder(so, 'accept', 0, null, date, '撮合受理')) {
+        advanceOrder(so, 'fill', pos.qty, exitPrice, date, reason);
+      }
+      sellOrderId = so.id;
+    }
     trades.push({
       code,
       name: nameByCode.get(code) ?? code,
@@ -178,6 +280,8 @@ export function runBacktest(
       netPnl,
       holdingDays: Math.max(0, idxOf(date) - idxOf(pos.entryDate)),
       reason,
+      buyOrderId: pos.buyOrderId,
+      sellOrderId,
     });
     positions.delete(code);
   };
@@ -192,17 +296,13 @@ export function runBacktest(
     // 当日开盘权益基准（用于单日亏损熔断）：取上一交易日收盘权益，首日退化为初始资金
     const dayStartEquity = prevEquity ?? options.initialCapital;
 
-    // 1) 执行 T+1 挂单（次日开盘成交）；涨停封板则放弃本次信号并计数
+    // 1) 执行 T+1 挂单（次日开盘成交）；涨停封板/风控拦截都落成「被拒订单」，不再静默丢弃
     if (pendingBuy.length) {
       for (const pb of pendingBuy) {
         const bm = barByDate.get(pb.code)?.get(date);
         if (!bm) continue;
         if (positions.has(pb.code) || cash <= 0) continue;
         if (!Number.isFinite(bm.open) || bm.open <= 0) continue; // qfq 极端价保护
-        if (isBuyBlocked(pb.code, bm) || isOneWordLimitUpStrict(bm, limitUpRatio(pb.code, nameByCode.get(pb.code) ?? ''))) {
-          unfillableBuys++;
-          continue; // 涨停买不进，信号作废（如实计数，不静默丢弃）
-        }
         const price = bm.open * (1 + options.slippage);
         const equity = equityAt(date);
         const state: RiskState = {
@@ -215,6 +315,18 @@ export function runBacktest(
         // topN 口径：单票按 positionPct × 权益，与入场体检默认仓位一致
         const budgetCap =
           selectionMode === 'firstCome' ? cash * 0.95 : equity * positionPct;
+        const qtyByBudget = Math.floor(budgetCap / (price * LOT_SIZE)) * LOT_SIZE;
+        // 委托量 = 预算内可买的整手数：「下单意图」先落单，后续被削减时如实记部分成交
+        const orderRec =
+          emitOrders && qtyByBudget >= LOT_SIZE
+            ? openOrder(pb.code, 'buy', qtyByBudget, date, `信号日 ${pb.signalDate}，评分 ${pb.score.toFixed(1)}`)
+            : null;
+
+        if (isBuyBlocked(pb.code, bm) || isOneWordLimitUpStrict(bm, limitUpRatio(pb.code, namesOf(pb.code)))) {
+          unfillableBuys++;
+          if (orderRec) advanceOrder(orderRec, 'reject', 0, null, date, '涨停/一字板封死，买不进（信号作废）');
+          continue; // 涨停买不进，信号作废（如实计数，不静默丢弃）
+        }
         const gate = gateBuy({
           state,
           limits: { ...riskLimits, maxSinglePct: selectionMode === 'firstCome' ? 1 : positionPct, maxPositions },
@@ -224,16 +336,34 @@ export function runBacktest(
         });
         if (!gate.allowed) {
           riskBlockedBuys++;
+          if (orderRec) advanceOrder(orderRec, 'reject', 0, null, date, gate.reason);
           continue;
         }
         // 容量信息缺失（volume=0）时如实计数，不假装有约束也没假装没有
         if (!(bm.volume > 0)) capacityUnknown++;
-        const qtyByBudget = Math.floor(budgetCap / (price * LOT_SIZE)) * LOT_SIZE;
         const qty = Math.min(qtyByBudget, gate.maxQty);
         if (qty > 0 && qty < qtyByBudget && qtyByBudget > 0) capacityCapped++;
         if (qty >= LOT_SIZE) {
           cash -= qty * price + commission(qty * price); // 佣金（买入无印花税）
-          positions.set(pb.code, { entryDate: date, entryPrice: price, qty });
+          positions.set(pb.code, { entryDate: date, entryPrice: price, qty, buyOrderId: orderRec?.id });
+          if (orderRec) {
+            advanceOrder(orderRec, 'accept', 0, null, date, '撮合受理');
+            if (qty < qtyByBudget) {
+              advanceOrder(orderRec, 'partialFill', qty, price, date, gate.reason);
+              advanceOrder(
+                orderRec,
+                'cancel',
+                0,
+                null,
+                date,
+                `剩余 ${qtyByBudget - qty} 股未成交（容量/额度约束，如实撤单而非假装全成）`,
+              );
+            } else {
+              advanceOrder(orderRec, 'fill', qty, price, date, '全部成交');
+            }
+          }
+        } else if (orderRec) {
+          advanceOrder(orderRec, 'reject', 0, null, date, `可成交股数 ${qty} 不足 1 手`);
         }
       }
       pendingBuy.length = 0;
@@ -346,12 +476,81 @@ export function runBacktest(
 
   const startDate = tradingDates[0] ?? '';
   const endDate = tradingDates[tradingDates.length - 1] ?? '';
+  // v0.9.40：台账自校验 —— 用事件流水从零重放，逐单比对「重放态 == 当前态」
+  const orderBook = emitOrders ? verifyLedger(orders, events, trades, ledgerIssues) : undefined;
   return buildResult(
     strategy.id, startDate, endDate, options, equityCurve, trades,
     { unfillableBuys, blockedSells, signalsGenerated, riskBlockedBuys, capacityCapped, capacityUnknown },
     { selectionMode, riskLimits, positionPct, maxPositions, maxVolumePct },
     ctx,
+    orderBook,
   );
+}
+
+/**
+ * 台账自校验（纯函数）：回答两个问题
+ *  ① 每个订单的事件流水重放，能不能还原它当前的 status / filledQty？
+ *  ② 所有买单的成交股数合计，与 trades 的股数合计对不对得上？
+ * 任一不成立即 replayConsistent=false，此时结果里的收益数字**不可信**（必须先修状态机再谈策略）。
+ */
+function verifyLedger(
+  orders: OrderRecord[],
+  events: OrderEvent[],
+  trades: Trade[],
+  preIssues: string[],
+): BacktestOrderBook {
+  const list = [...preIssues];
+  const byOrder = new Map<number, OrderEvent[]>();
+  for (const e of events) {
+    const arr = byOrder.get(e.orderId);
+    if (arr) arr.push(e);
+    else byOrder.set(e.orderId, [e]);
+  }
+  let filledQtyTotal = 0;
+  for (const o of orders) {
+    const evs = byOrder.get(o.id) ?? [];
+    if (evs.length === 0) {
+      list.push(`订单 #${o.id} ${o.code} 没有任何事件流水`);
+      continue;
+    }
+    const fillSum = evs
+      .filter((e) => e.type === 'fill' || e.type === 'partialFill')
+      .reduce((s, e) => s + e.qty, 0);
+    if (Math.abs(fillSum - o.filledQty) > 1e-9) {
+      list.push(`订单 #${o.id} ${o.code} 当前成交 ${o.filledQty} ≠ 流水合计 ${fillSum}`);
+    }
+    if (o.side === 'buy') filledQtyTotal += fillSum;
+    const rp = rebuildFromEvents(
+      { orderQty: o.orderQty },
+      evs.map((e) => ({ type: e.type, qty: e.qty, price: e.price })),
+    );
+    if (!rp.ok) {
+      list.push(`订单 #${o.id} ${o.code} 重放失败：${rp.error}`);
+      continue;
+    }
+    if (rp.core.status !== o.status) {
+      list.push(`订单 #${o.id} ${o.code} 重放状态 ${rp.core.status} ≠ 当前 ${o.status}`);
+    }
+    if (Math.abs(rp.core.filledQty - o.filledQty) > 1e-9) {
+      list.push(`订单 #${o.id} ${o.code} 重放成交 ${rp.core.filledQty} ≠ 当前 ${o.filledQty}`);
+    }
+  }
+  const tradesQty = trades.reduce((s, t) => s + t.qty, 0);
+  if (Math.abs(tradesQty - filledQtyTotal) > 1e-9) {
+    list.push(`成交股数不一致：trades 合计 ${tradesQty} 股 ≠ 买单成交合计 ${filledQtyTotal} 股`);
+  }
+  return {
+    orders,
+    events,
+    replayConsistent: list.length === 0,
+    issues: list,
+    filledQtyTotal,
+    note:
+      '回测内部 paper 台账：每笔成交与每次拒绝都有订单 + append-only 事件流水，状态由 orderMachine 推进；'
+      + 'replayConsistent=true 表示「事件重放能还原每一张订单的当前态」且「成交股数与 trades 完全对上」。'
+      + (orders.length === 0 ? '本次区间内未产生任何成交或拒绝订单。' : '')
+      + '这不是券商回报，不含真实废单/部分成交推送。',
+  };
 }
 
 interface Counters {
@@ -381,6 +580,7 @@ function buildResult(
   c: Counters,
   m: ModeInfo,
   ctx?: BacktestContext,
+  orderBook?: BacktestOrderBook,
 ): BacktestResult {
   const finalCapital = equityCurve.length
     ? equityCurve[equityCurve.length - 1].equity
@@ -440,6 +640,15 @@ function buildResult(
     `前置风控：拦截买入 ${c.riskBlockedBuys} 笔（单票/总仓位/持仓数/单日熔断）；` +
       '风控只保证「不越过你设的上限」，不代表被放行的标的会涨',
   );
+  if (orderBook) {
+    const filled = orderBook.orders.filter((o) => o.status === 'filled').length;
+    const partial = orderBook.orders.filter((o) => o.status === 'partiallyFilled' || (o.filledQty > 0 && o.status === 'cancelled')).length;
+    const rejected = orderBook.orders.filter((o) => o.status === 'rejected').length;
+    notes.push(
+      `订单台账：${orderBook.orders.length} 张订单 / ${orderBook.events.length} 条事件（全部成交 ${filled}、部分成交 ${partial}、被拒 ${rejected}）；` +
+        `事件重放自校验 ${orderBook.replayConsistent ? '通过（重放能还原每张订单，成交股数与 trades 一致）' : '未通过（结果不可信，见 issues）'}`,
+    );
+  }
 
   return {
     strategyId,
@@ -463,6 +672,7 @@ function buildResult(
     riskLimits: m.riskLimits,
     configSnapshot: ctx?.configSnapshot,
     poolInfo: ctx?.poolInfo,
+    orderBook,
     notes,
   };
 }

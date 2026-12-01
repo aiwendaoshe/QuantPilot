@@ -358,6 +358,14 @@ export const strategyService = {
       poolSize: out.poolInfo?.poolSize ?? null,
       riskBlockedBuys: out.riskBlockedBuys,
       capacityCapped: out.capacityCapped,
+      // v0.9.40：把台账自校验结果一并留痕 —— 动态测试就绪自检要读它
+      // （replayConsistent=false 意味着状态机与记账分歧，那次结果不应被引用）
+      orders: out.orderBook?.orders.length ?? 0,
+      orderEvents: out.orderBook?.events.length ?? 0,
+      replayConsistent: out.orderBook?.replayConsistent ?? null,
+      filledQtyTotal: out.orderBook?.filledQtyTotal ?? null,
+      poolPointInTime: out.poolInfo?.pointInTime ?? null,
+      poolStrata: out.poolInfo?.strata ?? null,
     });
     return out;
   },
@@ -438,7 +446,8 @@ export const strategyService = {
     for (const id of ids) {
       const meta = this.listStrategies().find((s) => s.id === id);
       try {
-        const r = await this.backtestOnce(id, req.startDate, req.endDate, req.options);
+        // 对比/敏感度会跑很多次，关掉订单台账避免结果对象膨胀（单次回测仍保留台账）
+        const r = await this.backtestOnce(id, req.startDate, req.endDate, { ...req.options, emitOrders: false });
         rows.push({
           strategyId: id as StrategyId,
           name: meta?.name ?? id,
@@ -484,7 +493,7 @@ export const strategyService = {
     const points: SensitivityPoint[] = [];
     for (const v of values) {
       try {
-        const r = await this.backtestOnce(req.strategyId, req.startDate, req.endDate, req.options, {
+        const r = await this.backtestOnce(req.strategyId, req.startDate, req.endDate, { ...req.options, emitOrders: false }, {
           [req.paramKey]: v,
         });
         points.push({

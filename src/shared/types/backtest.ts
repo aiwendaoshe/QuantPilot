@@ -1,5 +1,6 @@
 import type { StrategyId } from './signal';
 import type { ConfigSnapshot, PoolInfo } from './audit';
+import type { BacktestOrderBook } from './order';
 import type { RiskLimits } from '../riskGate';
 
 /** 单笔成交记录 */
@@ -18,6 +19,10 @@ export interface Trade {
   netPnl: number;
   holdingDays: number;
   reason: string; // 'stopLoss' | 'takeProfit' | 'holdTimeout' | 'endOfData' | 'endOfRange'
+  /** v0.9.40：对应的买入订单号（可沿订单→事件流水逐笔回溯这笔成交怎么来的） */
+  buyOrderId?: number;
+  /** v0.9.40：对应的卖出订单号 */
+  sellOrderId?: number;
 }
 
 /** 回测参数 */
@@ -52,6 +57,11 @@ export interface BacktestOptions {
   maxVolumePct?: number;
   /** 前置风控参数（独立于策略配置，默认 DEFAULT_RISK_LIMITS） */
   riskLimits?: RiskLimits;
+  /**
+   * 是否生成回测内部订单台账（v0.9.40，默认 true）。
+   * 关掉只会让结果不带 orderBook，成交本身不受影响；跑网格时若嫌对象太大可关闭。
+   */
+  emitOrders?: boolean;
 }
 
 /** 回测结果 */
@@ -86,6 +96,12 @@ export interface BacktestResult {
   configSnapshot?: ConfigSnapshot;
   /** v0.9.39：池子口径（样本从哪来、抽了多少、是否时点过滤） */
   poolInfo?: PoolInfo;
+  /**
+   * v0.9.40：回测内部的订单台账（每笔成交/拒绝都有订单与 append-only 事件流水，
+   * 状态由 orderMachine 推进，收尾用事件重放自校验）。
+   * `replayConsistent=false` 表示状态机与记账出现分歧 —— 此时数字不可信，UI 必须显性报警。
+   */
+  orderBook?: BacktestOrderBook;
   /** 口径提示（T+1/涨跌停建模/qfq 复权披露），UI 原样展示 */
   notes: string[];
 }

@@ -5,6 +5,7 @@ import type {
   OrderStatus,
   ReconcileIssue,
   OrderBookSummary,
+  PaperAccountView,
 } from '../src/shared/types/order';
 
 /**
@@ -201,8 +202,7 @@ export function reconcileBook(
   return issues;
 }
 
-/** 台账汇总：只统计 paper 台账自身的记录，不代表真实资金曲线 */
-export function summarizeBook(
+/** 台账汇总：只统计 paper 台账自身的记录，不代表真实资金曲线 */export function summarizeBook(
   orders: Pick<OrderRecord, 'status' | 'side' | 'filledQty' | 'avgFillPrice'>[],
 ): OrderBookSummary {
   const filled = orders.filter((o) => o.status === 'filled');
@@ -221,5 +221,79 @@ export function summarizeBook(
     rejected: orders.filter((o) => o.status === 'rejected').length,
     realizedPnl: paired > 0 ? (avgSell - avgBuy) * paired : 0,
     note: '已实现盈亏为「成交均价差 × 配对股数」的粗略口径，不含费用、不做逐笔配对，不是真实资金曲线。',
+  };
+}
+
+/* ===================== 台账 → 账户（v0.9.40） ===================== */
+
+/**
+ * 从台账推导 paper 账户 —— **没有第二个真相源**。
+ *
+ * 为什么不让用户单独填「我现在有多少钱、持了什么仓」：
+ * 那样台账和账户会立刻各自漂移，出问题时无法判断是记错了还是算错了。
+ * 这里只认订单流水：成交过的买单加仓、卖单减仓，现金按成交金额增减。
+ *
+ * ⚠️ 口径局限（UI 必须原样展示）：
+ *   · 不含佣金/印花税/滑点 —— 台账记的是「成交价」，费用要券商对账单才有；
+ *   · 未成交挂单不扣现金（只在 pendingBuyValue 里体现冻结额度），与券商「冻结可用」略有差异；
+ *   · 价格缺失的持仓按成本价估值（不猜）。
+ */
+export function buildPaperAccount(
+  orders: Pick<OrderRecord, 'code' | 'side' | 'status' | 'orderQty' | 'filledQty' | 'avgFillPrice' | 'limitPrice'>[],
+  initialCapital: number,
+  priceOf: (code: string) => number,
+): PaperAccountView {
+  const capital = Number.isFinite(initialCapital) && initialCapital > 0 ? initialCapital : 0;
+  let cash = capital;
+  const pos = new Map<string, { qty: number; cost: number }>();
+  let pendingBuyValue = 0;
+  let pendingCount = 0;
+
+  for (const o of orders) {
+    const qty = Number(o.filledQty) || 0;
+    const px = Number(o.avgFillPrice);
+    if (qty > 0 && Number.isFinite(px) && px > 0) {
+      const cur = pos.get(o.code) ?? { qty: 0, cost: 0 };
+      if (o.side === 'buy') {
+        cash -= qty * px;
+        const newQty = cur.qty + qty;
+        pos.set(o.code, { qty: newQty, cost: (cur.cost * cur.qty + px * qty) / newQty });
+      } else {
+        cash += qty * px;
+        const newQty = cur.qty - qty;
+        if (newQty > 1e-9) pos.set(o.code, { qty: newQty, cost: cur.cost });
+        else pos.delete(o.code);
+      }
+      continue;
+    }
+    // 未成交的买单：冻结额度（卖单不冻结股票数量，这里不建模）
+    const open = o.status === 'submitted' || o.status === 'accepted' || o.status === 'partiallyFilled';
+    if (open && o.side === 'buy') {
+      pendingCount += 1;
+      const ref = Number(o.limitPrice) || Number(o.avgFillPrice) || 0;
+      pendingBuyValue += Math.max(0, (Number(o.orderQty) || 0) - (Number(o.filledQty) || 0)) * ref;
+    }
+  }
+
+  const positions: PaperAccountView['positions'] = [...pos.entries()]
+    .map(([code, v]) => ({ code, qty: v.qty, avgCost: v.cost }))
+    .sort((a, b) => a.code.localeCompare(b.code));
+  let positionValue = 0;
+  for (const p of positions) {
+    const live = Number(priceOf(p.code));
+    positionValue += p.qty * (Number.isFinite(live) && live > 0 ? live : p.avgCost);
+  }
+
+  return {
+    initialCapital: capital,
+    cash,
+    positions,
+    positionValue,
+    pendingBuyValue,
+    pendingCount,
+    equity: cash + positionValue,
+    note:
+      '账户由台账流水推导（唯一真相源）：成交买单加仓、卖单减仓，现金按成交金额增减。'
+      + '不含佣金/印花税/滑点；未成交买单只记冻结额度不扣现金；价格缺失的持仓按成本价估值。',
   };
 }

@@ -12,6 +12,7 @@
  * ⚠️ 修完这一层，只代表「池子里可能包含退市股」，不代表历史胜率立刻可信：
  *    退市前的连续跌停、流动性枯竭仍需要成交建模才能反映，这部分本版本未做。
  */
+import type { Stratum } from '../src/shared/types/audit';
 
 export interface ListingFacts {
   code: string;
@@ -78,4 +79,134 @@ export function clampSeed(seed: number | undefined): number {
   const n = Number(seed);
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_POOL_SEED;
   return Math.floor(n) >>> 0;
+}
+
+/* ===================== 分层抽样（v0.9.40） ===================== */
+
+/**
+ * 板块归属：把代码前缀映射成「样本层」。
+ *
+ * 为什么必须分层：纯随机抽样在 500 只规模下，科创板（约 580 只 / 全市场 5566 ≈ 10%）
+ * 期望只进 50 只，且方差大；一旦某层样本过薄，回测结论就可能只是「这层没抽到」。
+ * 分层抽样保证每层按真实比例进入，让「样本代表全市场」这件事**可被检查**而不是被宣称。
+ */
+export function marketBucketOf(code: string): string {
+  const c = (code ?? '').trim();
+  if (c.startsWith('sh.688')) return 'sh-star'; // 科创板
+  if (c.startsWith('sh.6')) return 'sh-main'; // 沪市主板
+  if (c.startsWith('sz.300') || c.startsWith('sz.301')) return 'sz-gem'; // 创业板
+  if (c.startsWith('sz.0')) return 'sz-main'; // 深市主板（含原中小板）
+  if (c.startsWith('bj.')) return 'bj'; // 北交所
+  return 'other';
+}
+
+export interface StratumInfo extends Stratum {}
+
+/** 字符串 → 稳定的 32 位种子扰动（让不同层用不同洗牌序列，但整体仍可复现） */
+function mixSeed(seed: number, key: string): number {
+  let h = 0x811c9dc5 ^ (seed >>> 0);
+  for (let i = 0; i < key.length; i += 1) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/**
+ * 按层比例抽样：层内配额用「最大余数法」分配，层内用确定性洗牌取前 N 个。
+ *
+ * 三条保证：
+ *  ① 同种子 + 同输入 → 完全同样的样本（可复现，且与输入顺序无关）；
+ *  ② 层内不会因为代码排序而只取到某一代码段（洗牌后再取）；
+ *  ③ 某层标的不足配额时，把余量让给还有余量的层（不会凭空造样本，也不会白扔配额）。
+ */
+export function stratifiedSample<T>(
+  items: readonly T[],
+  cap: number,
+  keyOf: (t: T) => string,
+  seed: number,
+): { picked: T[]; strata: Stratum[] } {
+  const limit = Math.max(0, Math.floor(cap));
+  if (limit === 0 || items.length === 0) return { picked: [], strata: [] };
+  if (items.length <= limit) {
+    return {
+      picked: items.slice(),
+      strata: buildStrata(items, items, keyOf),
+    };
+  }
+
+  // 1) 分组（按层名排序，保证分配过程本身确定）
+  const groups = new Map<string, T[]>();
+  for (const it of items) {
+    const k = keyOf(it);
+    const arr = groups.get(k);
+    if (arr) arr.push(it);
+    else groups.set(k, [it]);
+  }
+  const keys = [...groups.keys()].sort();
+
+  // 2) 最大余数法分配配额
+  const quota = new Map<string, number>();
+  let assigned = 0;
+  const fracs: { k: string; frac: number }[] = [];
+  for (const k of keys) {
+    const n = groups.get(k)!.length;
+    const exact = (limit * n) / items.length;
+    const base = Math.min(n, Math.floor(exact));
+    quota.set(k, base);
+    assigned += base;
+    if (base < n) fracs.push({ k, frac: exact - Math.floor(exact) });
+  }
+  fracs.sort((a, b) => b.frac - a.frac || a.k.localeCompare(b.k));
+  let surplus = limit - assigned;
+
+  // 3) 余量按小数部分降序补，补满为止（层内不足则跳过，继续给下一层）
+  for (const f of fracs) {
+    if (surplus <= 0) break;
+    const cur = quota.get(f.k) ?? 0;
+    if (cur < groups.get(f.k)!.length) {
+      quota.set(f.k, cur + 1);
+      surplus -= 1;
+    }
+  }
+  // 4) 仍有余量（某些层被夹到上限）→ 再扫一轮，直到补不进去
+  while (surplus > 0) {
+    let progressed = false;
+    for (const k of keys) {
+      if (surplus <= 0) break;
+      const cur = quota.get(k) ?? 0;
+      if (cur < groups.get(k)!.length) {
+        quota.set(k, cur + 1);
+        surplus -= 1;
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+
+  // 5) 层内确定性洗牌后取配额
+  const picked: T[] = [];
+  for (const k of keys) {
+    const arr = groups.get(k)!;
+    const q = quota.get(k) ?? 0;
+    if (q <= 0) continue;
+    picked.push(...seededShuffle(arr, mixSeed(seed, k)).slice(0, q));
+  }
+  return { picked, strata: buildStrata(items, picked, keyOf) };
+}
+
+function buildStrata<T>(universe: readonly T[], picked: readonly T[], keyOf: (t: T) => string): Stratum[] {
+  const u = new Map<string, number>();
+  for (const it of universe) {
+    const k = keyOf(it);
+    u.set(k, (u.get(k) ?? 0) + 1);
+  }
+  const p = new Map<string, number>();
+  for (const it of picked) {
+    const k = keyOf(it);
+    p.set(k, (p.get(k) ?? 0) + 1);
+  }
+  return [...u.keys()]
+    .sort()
+    .map((k) => ({ key: k, universe: u.get(k) ?? 0, picked: p.get(k) ?? 0 }));
 }

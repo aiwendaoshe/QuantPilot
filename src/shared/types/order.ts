@@ -6,6 +6,8 @@
  *   由用户手动录入/推进状态，用于把「信号 → 意图 → 成交 → 盈亏」这条链留痕，
  *   为将来接模拟盘预留唯一入口。任何字段都不得暗示「已真实成交」。
  */
+import type { RiskLimits } from '../riskGate';
+
 export type OrderSide = 'buy' | 'sell';
 
 /** 订单状态机（Submitted → Accepted → PartiallyFilled → Filled / Cancelled / Rejected） */
@@ -142,4 +144,75 @@ export interface OrderBookView {
   events: OrderEvent[];
   summary: OrderBookSummary;
   report: ReconcileReport;
+}
+
+/**
+ * paper 账户视图（v0.9.40）：由订单台账流水推导，**没有第二个真相源**。
+ * 不单独存「我有多少钱、持了什么仓」，否则台账与账户必然各自漂移。
+ */
+export interface PaperAccountView {
+  initialCapital: number;
+  cash: number;
+  positions: { code: string; qty: number; avgCost: number }[];
+  positionValue: number;
+  /** 已提交未成交买单的冻结金额（按限价/成交价估算） */
+  pendingBuyValue: number;
+  pendingCount: number;
+  equity: number;
+  note: string;
+}
+
+/** 从选股/候选结果批量建 paper 单的入参（v0.9.40） */
+export interface PlaceFromSignalsInput {
+  picks: { code: string; name?: string; price?: number; qty?: number }[];
+  /** paper 账户初始资金（默认 10 万），只影响风控预算，不影响任何真实资金 */
+  initialCapital?: number;
+  limits?: Partial<RiskLimits>;
+  /** 容量约束：单笔不超过当日成交量的该比例（0.05 = 5%；0/undefined = 不限制） */
+  maxVolumePct?: number;
+  source?: OrderSource;
+  note?: string;
+}
+
+/** 单只标的的建单结果（放行或被拦，都要给原因） */
+export interface PlacedOrderResult {
+  code: string;
+  name: string;
+  ok: boolean;
+  /** 放行时为新订单号；被拦时为 0（拦下的意图也会落一张 rejected 单，便于事后查为什么没买） */
+  orderId: number;
+  qty: number;
+  price: number;
+  reason: string;
+}
+
+/** 批量建单结果 */
+export interface PlaceFromSignalsResult {
+  ok: boolean;
+  placed: number;
+  rejected: number;
+  results: PlacedOrderResult[];
+  account: PaperAccountView;
+  note: string;
+}
+
+/**
+ * 回测内部的订单台账（v0.9.40）
+ *
+ * 定位：让回测变成「一次快速重放的模拟台账」。每笔成交都有订单与事件流水，
+ * 状态由 orderMachine 推进而不是直接写变量 —— 这样回测与实盘台账共用同一套状态机，
+ * 出问题时能用同一套办法复算（这是审计 B3「回测≠实盘」的根治）。
+ *
+ * ⚠️ 仍然只是 paper：订单不落库、不报单，`mode` 恒为 paper。
+ */
+export interface BacktestOrderBook {
+  orders: OrderRecord[];
+  events: OrderEvent[];
+  /** 事件重放与订单当前态是否逐笔一致；false = 状态机与记账出现分歧，结果不可信 */
+  replayConsistent: boolean;
+  /** 重放/对账不一致明细（空数组表示一致） */
+  issues: string[];
+  /** 买入成交股数合计（应与 trades 中买入腿合计相等） */
+  filledQtyTotal: number;
+  note: string;
 }

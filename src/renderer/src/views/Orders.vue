@@ -13,13 +13,27 @@
  */
 import { computed, onMounted, reactive, ref } from 'vue';
 import { IPC } from '@shared/constants/channels';
-import { ORDER_STATUS_LABEL, type OrderBookView, type OrderEventType, type OrderStatus } from '@shared/types/order';
-import type { RunLogRow } from '@shared/types/audit';
+import {
+  ORDER_STATUS_LABEL,
+  type OrderBookView,
+  type OrderEventType,
+  type OrderStatus,
+  type PaperAccountView,
+  type PlacedOrderResult,
+} from '@shared/types/order';
+import type { ReadinessReport, RunLogRow } from '@shared/types/audit';
 import { quantApi } from '../api/quantApi';
 import AppIcon from '../components/AppIcon.vue';
 
 const book = ref<OrderBookView | null>(null);
 const runLogs = ref<RunLogRow[]>([]);
+const account = ref<PaperAccountView | null>(null);
+const readiness = ref<ReadinessReport | null>(null);
+const capital = ref(100000);
+const pickText = ref('');
+const pickResults = ref<PlacedOrderResult[]>([]);
+const placing = ref(false);
+const probing = ref(false);
 const busy = ref(false);
 const error = ref('');
 const notice = ref('');
@@ -60,11 +74,104 @@ const summary = computed(() => book.value?.summary ?? null);
 async function load(): Promise<void> {
   error.value = '';
   try {
-    book.value = await quantApi().invoke(IPC.ORDER_LIST);
-    runLogs.value = await quantApi().invoke(IPC.AUDIT_RUN_LOGS, { limit: 12 });
+    const [b, logs, acc, rd] = await Promise.all([
+      quantApi().invoke(IPC.ORDER_LIST),
+      quantApi().invoke(IPC.AUDIT_RUN_LOGS, { limit: 12 }),
+      quantApi().invoke(IPC.ORDER_ACCOUNT, { initialCapital: capital.value }),
+      quantApi().invoke(IPC.AUDIT_READINESS),
+    ]);
+    book.value = b;
+    runLogs.value = logs;
+    account.value = acc;
+    readiness.value = rd;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   }
+}
+
+/**
+ * 批量建单：把屏幕上的候选变成 paper 订单。
+ * ★ 每一笔都过闸门（单票/总仓位/持仓数/容量），被拦下的也落一张 rejected 单留原因；
+ * ★ 只到「已提交」，成交价要你自己按实际（或模拟）填 —— 软件不替你判定成交。
+ */
+async function placeFromCodes(codes: string[]): Promise<void> {
+  error.value = '';
+  notice.value = '';
+  pickResults.value = [];
+  const clean = [...new Set(codes.map((c) => c.trim()).filter(Boolean))];
+  if (!clean.length) {
+    error.value = '没有可建单的代码';
+    return;
+  }
+  placing.value = true;
+  try {
+    const res = await quantApi().invoke(IPC.ORDER_PLACE, {
+      picks: clean.map((code) => ({ code })),
+      initialCapital: capital.value,
+      maxVolumePct: 0.05,
+      source: 'candidate',
+      note: '台账页批量建单',
+    });
+    pickResults.value = res.results;
+    notice.value = `闸门放行 ${res.placed} 只、拦下 ${res.rejected} 只（拦下的也留了 rejected 单，可查原因）`;
+    await load();
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    placing.value = false;
+  }
+}
+
+function placeFromText(): void {
+  void placeFromCodes(pickText.value.split(/[\s,，;；]+/));
+}
+
+/** 取自选池前 N 只建单（自选是主子自己筛过的，比全池更接近真实意图） */
+async function placeFromWatch(n: number): Promise<void> {
+  error.value = '';
+  try {
+    const rows = await quantApi().invoke(IPC.WATCH_LIST);
+    const codes = rows.slice(0, n).map((r) => r.code);
+    if (!codes.length) {
+      error.value = '自选池为空，先到「我的自选」加几只';
+      return;
+    }
+    await placeFromCodes(codes);
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+const readyBlockers = computed(() => readiness.value?.blockers ?? []);
+const readyWarns = computed(() => readiness.value?.warns ?? []);
+
+/**
+ * 现场验证：在真实池上跑一次小回测（120 只 × 最近 120 个交易日），
+ * 用它的订单台账自校验结果去满足 R4。跑完把真实留痕写进 run_log —— 不是伪造通过。
+ */
+async function probe(): Promise<void> {
+  error.value = '';
+  notice.value = '';
+  probing.value = true;
+  try {
+    readiness.value = await quantApi().invoke(IPC.AUDIT_READINESS_PROBE);
+    notice.value = readiness.value.ready
+      ? '现场验证完成：台账事件重放自校验通过，八项判据全部合格'
+      : `现场验证完成，但仍有 ${readiness.value.blockers.length} 项阻断（见下方）`;
+    await load();
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    probing.value = false;
+  }
+}
+
+function itemClass(s: 'pass' | 'warn' | 'fail'): string {
+  return s === 'pass'
+    ? 'border-positive/40 text-positive'
+    : s === 'warn'
+      ? 'border-warn/40 text-warn'
+      : 'border-bear/40 text-bear';
 }
 
 /** 留痕摘要：只挑几个关键键展示，完整 JSON 留给需要的人自己查库 */
@@ -196,7 +303,108 @@ onMounted(load);
     <p v-if="error" class="text-xs text-bear border border-bear/40 bg-bear/10 rounded px-3 py-2">{{ error }}</p>
     <p v-if="notice" class="text-xs text-positive border border-positive/40 bg-positive/10 rounded px-3 py-2">{{ notice }}</p>
 
+    <!-- 动态测试就绪自检（R1–R8）：不合格就明说，不靠语气修饰 -->
+    <section
+      class="border rounded-lg p-3"
+      :class="readiness && readiness.ready ? 'border-positive/40 bg-positive/5' : 'border-bear/40 bg-bear/5'"
+    >
+      <div class="flex items-center justify-between gap-3 flex-wrap">
+        <h2 class="text-sm text-gray-200 font-medium">
+          动态测试就绪自检
+          <span class="text-[11px] font-normal ml-1"
+                :class="readiness && readiness.ready ? 'text-positive' : 'text-bear'">
+            {{ readiness ? (readiness.ready ? '具备进入动态测试条件' : `不具备：${readyBlockers.length} 项阻断`) : '未检查' }}
+          </span>
+        </h2>
+        <div class="flex items-center gap-2 text-[11px] text-muted">
+          <span v-if="readyWarns.length" class="text-warn">{{ readyWarns.length }} 项知情</span>
+          <span v-if="readiness">检查于 {{ readiness.checkedAt.slice(0, 19).replace('T', ' ') }}</span>
+          <button class="btn" :disabled="busy || probing" @click="load">重新检查</button>
+          <button class="btn" :disabled="busy || probing" @click="probe">
+            {{ probing ? '现场验证中…' : '现场跑一次回测验证台账' }}
+          </button>
+        </div>
+      </div>
+      <p class="text-[11px] text-muted mt-1 leading-relaxed max-w-4xl">
+        八条判据全部<strong class="text-gray-300">在真实库上现算</strong>（行数／台账流水／留痕摘要），不读源码也不做主观判断：
+        任一项 fail 即判定「不具备动态测试条件」。源码级不变量（回测与实盘共用同一排序键、每笔买入必过闸门）
+        由 <span class="font-num">_smoke/verify-readiness-v0940.mjs</span> 断言，不在本页自证。
+      </p>
+      <ul v-if="readiness" class="mt-2 grid grid-cols-1 xl:grid-cols-2 gap-2">
+        <li v-for="it in readiness.items" :key="it.id" class="border border-edgeSoft rounded px-2 py-1.5 bg-panel/60">
+          <div class="flex items-center gap-2">
+            <span class="text-[11px] font-num px-1.5 py-0.5 rounded border" :class="itemClass(it.status)">{{ it.id }}</span>
+            <span class="text-xs text-gray-200">{{ it.title }}</span>
+          </div>
+          <p class="text-[11px] text-muted mt-1 leading-relaxed">{{ it.detail }}</p>
+        </li>
+      </ul>
+    </section>
+
     <section class="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-4">
+      <div class="space-y-4">
+      <!-- 账户（由台账推导，唯一真相源） -->
+      <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm text-gray-200 font-medium">paper 账户</h2>
+          <span class="text-[11px] text-muted">由台账推导</span>
+        </div>
+        <div class="grid grid-cols-2 gap-2 text-[11px]">
+          <div class="bg-panel2 rounded px-2 py-1.5">
+            <div class="text-muted">现金</div>
+            <div class="font-num text-gray-200">{{ account ? account.cash.toFixed(0) : '—' }}</div>
+          </div>
+          <div class="bg-panel2 rounded px-2 py-1.5">
+            <div class="text-muted">持仓市值</div>
+            <div class="font-num text-gray-200">{{ account ? account.positionValue.toFixed(0) : '—' }}</div>
+          </div>
+          <div class="bg-panel2 rounded px-2 py-1.5">
+            <div class="text-muted">在途冻结</div>
+            <div class="font-num text-gray-200">{{ account ? account.pendingBuyValue.toFixed(0) : '—' }}</div>
+          </div>
+          <div class="bg-panel2 rounded px-2 py-1.5">
+            <div class="text-muted">权益</div>
+            <div class="font-num text-gray-200">{{ account ? account.equity.toFixed(0) : '—' }}</div>
+          </div>
+        </div>
+        <label class="block text-xs text-muted">初始资金（仅风控预算用）
+          <input v-model.number="capital" type="number" step="10000" min="10000" class="input mt-1" />
+        </label>
+        <p class="text-[11px] text-muted leading-relaxed">
+          持仓 {{ account ? account.positions.length : 0 }} 只 · 在途 {{ account ? account.pendingCount : 0 }} 笔。
+          不含佣金/印花税/滑点；未成交买单只记冻结额度不扣现金。
+        </p>
+      </div>
+
+      <!-- 从候选批量建单（动态测试的每日动作） -->
+      <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
+        <h2 class="text-sm text-gray-200 font-medium">从候选建单（过闸门）</h2>
+        <textarea
+          v-model="pickText"
+          rows="3"
+          class="input font-num"
+          placeholder="粘贴代码，逗号/空格/换行分隔，如 sh.600000 sz.000001"
+        />
+        <div class="flex gap-2">
+          <button class="btn btn-primary flex-1" :disabled="placing || !pickText.trim()" @click="placeFromText">
+            按闸门建单
+          </button>
+          <button class="btn" :disabled="placing" @click="placeFromWatch(5)">取自选前 5</button>
+        </div>
+        <p class="text-[11px] text-muted leading-relaxed">
+          每笔都过单票/总仓位/持仓数/容量闸门；买入取 100 股整数倍；<strong class="text-gray-300">只到「已提交」，不假装成交</strong>。
+          被拦下的也留一张 rejected 单，事后能查「为什么会拦」。
+        </p>
+        <ul v-if="pickResults.length" class="space-y-1 max-h-[160px] overflow-auto">
+          <li v-for="r in pickResults" :key="r.code" class="text-[11px] leading-relaxed">
+            <span :class="r.ok ? 'text-positive' : 'text-warn'">{{ r.ok ? '✓' : '✗' }}</span>
+            <span class="font-num ml-1 text-gray-300">{{ r.code }}</span>
+            <span class="ml-1 text-muted">{{ r.qty > 0 ? `${r.qty} 股 @ ${r.price.toFixed(2)}` : '' }}</span>
+            <span class="ml-1 text-muted">{{ r.reason }}</span>
+          </li>
+        </ul>
+      </div>
+
       <!-- 建单 -->
       <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
         <h2 class="text-sm text-gray-200 font-medium">记录一笔（模拟）</h2>
@@ -231,6 +439,7 @@ onMounted(load);
         <p class="text-[11px] text-muted leading-relaxed">
           买入数量必须是 100 股整数倍；卖出允许零股。记录后不会发生任何真实交易。
         </p>
+      </div>
       </div>
 
       <!-- 台账 -->
