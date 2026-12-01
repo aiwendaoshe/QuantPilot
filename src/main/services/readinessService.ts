@@ -253,14 +253,45 @@ function check(): ReadinessReport {
         return 0;
       }
     });
-    const ok = acc.equity > 0 && acc.cash >= -1e-6;
+    const issues = acc.issues ?? [];
+    const ok = acc.equity > 0 && acc.cash >= -1e-6 && issues.length === 0;
     add({
       id: 'R8',
       title: 'paper 账户可由台账推导且自洽',
       status: ok ? 'pass' : 'fail',
       detail: `现金 ${acc.cash.toFixed(0)} 元、持仓 ${acc.positions.length} 只 / 市值 ${acc.positionValue.toFixed(0)} 元、`
-        + `在途冻结 ${acc.pendingBuyValue.toFixed(0)} 元（${acc.pendingCount} 笔）、权益 ${acc.equity.toFixed(0)} 元`,
-      evidence: 'cash ≥ 0 且 equity > 0（现金为负说明卖了不存在的量）',
+        + `在途冻结 ${acc.pendingBuyValue.toFixed(0)} 元（${acc.pendingCount} 笔）、权益 ${acc.equity.toFixed(0)} 元`
+        + (issues.length ? `；台账矛盾 ${issues.length} 项：${issues.slice(0, 2).join('；')}` : ''),
+      evidence: 'cash ≥ 0 且 equity > 0 且「卖超持仓」类矛盾为 0（现金为负说明卖了不存在的量）',
+    });
+  }
+
+  /* R9 日常化流水线已产生可复算的日频记录（v0.9.42） */
+  {
+    const runs = dataService.paperRuns(60);
+    const okRuns = runs.filter((r) => r.status === 'ok');
+    const mismatched: string[] = [];
+    for (const r of okRuns) {
+      const eq = dataService.paperEquityGet(r.tradeDate);
+      if (!eq) mismatched.push(`${r.tradeDate} 缺净值快照`);
+      else if (Math.abs((Number(r.equity) || 0) - eq.equity) > 0.01) {
+        mismatched.push(`${r.tradeDate} 运行记录 ${Number(r.equity).toFixed(2)} ≠ 快照 ${eq.equity.toFixed(2)}`);
+      }
+    }
+    const orders = dataService.orders();
+    const pipelined = orders.filter((o) => (o.clientId ?? '').startsWith('paper:')).length;
+    const status: ReadinessItem['status'] =
+      okRuns.length === 0 ? 'warn' : mismatched.length === 0 ? 'pass' : 'fail';
+    add({
+      id: 'R9',
+      title: '动态测试日常化已跑通且记录自洽',
+      status,
+      detail: okRuns.length === 0
+        ? '还没有任何一天的日常化成功记录。条件具备 ≠ 已经开始 —— 去「日常化流水线」页跑一天或回补 N 天即可。'
+        : `成功运行 ${okRuns.length} 天（最近 ${okRuns[0]?.tradeDate ?? '—'}），`
+          + `流水线建单 ${pipelined} 张（均带幂等键 paper:…），`
+          + `运行记录与净值快照对不上的 ${mismatched.length} 天${mismatched.length ? `：${mismatched.slice(0, 3).join('；')}` : ''}`,
+      evidence: 'paper_run.status=ok 的记录数 ≥1，且每条的 equity 与该日 paper_equity.equity 一致（差 ≤0.01 元）',
     });
   }
 

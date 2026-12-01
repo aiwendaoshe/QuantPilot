@@ -77,12 +77,18 @@ export const IPC = {
   ORDER_ACCOUNT: 'order:account',
   /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门） */
   ORDER_PLACE: 'order:place',
-  /** v0.9.40 动态测试就绪自检（R1–R8，只读） */
+  /** v0.9.42 动态测试就绪自检（R1–R9，只读） */
   AUDIT_READINESS: 'audit:readiness',
   /** v0.9.40 现场探针：真实池上跑一次小回测，用其台账自校验结果满足 R4 */
   AUDIT_READINESS_PROBE: 'audit:readinessProbe',
   /** v0.9.39 计算留痕（配置快照 + 数据版本 + 结果摘要）查询 */
   AUDIT_RUN_LOGS: 'audit:runLogs',
+  /** v0.9.42 动态测试日常化：每日收盘流水线（跑一天 / 回补 N 天 / 状态 / 参数 / 重置） */
+  PAPER_DAILY_STATUS: 'paper:status',
+  PAPER_DAILY_RUN: 'paper:run',
+  PAPER_DAILY_BACKFILL: 'paper:backfill',
+  PAPER_DAILY_PARAMS_SAVE: 'paper:paramsSave',
+  PAPER_DAILY_RESET: 'paper:reset',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

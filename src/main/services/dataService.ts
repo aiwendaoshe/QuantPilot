@@ -8,6 +8,7 @@ import type { DailyBar, StockMeta, StockSeries } from '@shared/types/stock';
 import type { Signal } from '@shared/types/signal';
 import type { JournalEntry, JournalInsertRow } from '@shared/types/signalJournal';
 import type { RunLogInput, RunLogRow, RunKind } from '@shared/types/audit';
+import type { PaperRunRow, PaperEquityRow } from '@shared/types/paper';
 import type {
   OrderRecord,
   OrderEvent,
@@ -195,6 +196,9 @@ CREATE TABLE IF NOT EXISTS orders (
   source TEXT NOT NULL DEFAULT 'manual',
   note TEXT NOT NULL DEFAULT '',
   mode TEXT NOT NULL DEFAULT 'paper',
+  -- v0.9.42 幂等键：每日流水线用 paper:{tradeDate}:{code}:{side} 保证同一天同一标的同方向只建一张单，
+  -- 重复跑（补跑/定时重复触发）会被唯一索引挡住，不会灌水放大样本
+  client_id TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -206,9 +210,49 @@ CREATE TABLE IF NOT EXISTS order_events (
   at TEXT NOT NULL,
   qty REAL NOT NULL DEFAULT 0,
   price REAL,
-  reason TEXT NOT NULL DEFAULT ''
+  reason TEXT NOT NULL DEFAULT '',
+  -- v0.9.42 本笔费用（佣金+过户费+卖出印花税）。回测内部台账不落库故恒为 0；
+  -- paper 日常流水线按 paperFill.tradeFee 实算，费用从这里进现金，避免纸面收益虚高
+  fee REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_order_events_order ON order_events(order_id);
+-- v0.9.42 动态测试日常化：每天收盘后的流水线运行记录（UNIQUE 保证同一天只跑一次）。
+-- 这张表是「日常化」的审计凭证：某天到底跑没跑、挂了几张单、成了几笔、当时权益多少。
+CREATE TABLE IF NOT EXISTS paper_run (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trade_date TEXT NOT NULL,
+  phase TEXT NOT NULL DEFAULT 'close',
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'running',
+  settled INTEGER NOT NULL DEFAULT 0,
+  filled INTEGER NOT NULL DEFAULT 0,
+  cancelled INTEGER NOT NULL DEFAULT 0,
+  exits INTEGER NOT NULL DEFAULT 0,
+  placed INTEGER NOT NULL DEFAULT 0,
+  rejected INTEGER NOT NULL DEFAULT 0,
+  equity REAL,
+  cash REAL,
+  position_value REAL,
+  day_pnl REAL,
+  blockers_json TEXT NOT NULL DEFAULT '[]',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  UNIQUE (trade_date, phase)
+);
+CREATE INDEX IF NOT EXISTS idx_paper_run_date ON paper_run(trade_date DESC);
+-- v0.9.42 每日收盘权益快照：日常化的产出物是一条纸面净值曲线。
+-- ★ 它不是业绩宣传：口径＝paper 台账按当日收盘价估值，不含未建模的冲击成本，实盘结果必然不同。
+CREATE TABLE IF NOT EXISTS paper_equity (
+  trade_date TEXT PRIMARY KEY,
+  cash REAL NOT NULL DEFAULT 0,
+  position_value REAL NOT NULL DEFAULT 0,
+  equity REAL NOT NULL DEFAULT 0,
+  day_pnl REAL NOT NULL DEFAULT 0,
+  cum_pnl REAL NOT NULL DEFAULT 0,
+  positions_count INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 `;
 
 /**
@@ -233,11 +277,91 @@ function migrate(d: SqliteDatabase): void {
   addColumn('stocks', 'out_date', "out_date TEXT NOT NULL DEFAULT ''");
   addColumn('stocks', 'list_status', 'list_status INTEGER NOT NULL DEFAULT 1');
   addColumn('signal_journal', 'config_hash', "config_hash TEXT NOT NULL DEFAULT ''");
+  // v0.9.42 动态测试日常化：老库的 orders / order_events 建于 v0.9.39，没有这两列
+  addColumn('orders', 'client_id', "client_id TEXT NOT NULL DEFAULT ''");
+  addColumn('order_events', 'fee', 'fee REAL NOT NULL DEFAULT 0');
+
+  /**
+   * 幂等键唯一索引（部分索引：只约束非空 client_id）。
+   * ★ 必须放在 migrate 里而不是 SCHEMA 里：老库的 orders 表在 SCHEMA exec 时还没有 client_id 列，
+   *   写进 SCHEMA 会让整段 exec 直接报「no such column」，连累其它建表语句。
+   */
+  try {
+    d.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_client ON orders(client_id) WHERE client_id <> ''",
+    );
+  } catch (e) {
+    log.warn(`[dataService] 建 orders.client_id 唯一索引失败（幂等性只能靠服务层保证）：${String(e)}`);
+  }
 }
 
-// Python 脚本路径：dev 取项目根（app.getAppPath()）；
-// 打包版起 extraResources 不再发布 python/，所以 resources/python 下会**不存在**这个脚本——
-// UI 的「Python / baostock（实验）」因此要置灰，setEngine 也要当场拒绝，不能让用户点了才发现空跑。
+// ---- v0.9.42 paper_run 读写的公共片段（一处定义，避免两条 SQL 漂移） ----
+const PAPER_RUN_SELECT = `SELECT id AS id, trade_date AS tradeDate, phase AS phase,
+       started_at AS startedAt, finished_at AS finishedAt, status AS status,
+       settled AS settled, filled AS filled, cancelled AS cancelled, exits AS exits,
+       placed AS placed, rejected AS rejected,
+       equity AS equity, cash AS cash, position_value AS positionValue, day_pnl AS dayPnl,
+       blockers_json AS blockersJson, detail_json AS detailJson
+  FROM paper_run`;
+
+interface PaperRunRaw {
+  id: number;
+  tradeDate: string;
+  phase: string;
+  startedAt: string;
+  finishedAt: string;
+  status: string;
+  settled: number;
+  filled: number;
+  cancelled: number;
+  exits: number;
+  placed: number;
+  rejected: number;
+  equity: number | null;
+  cash: number | null;
+  positionValue: number | null;
+  dayPnl: number | null;
+  blockersJson: string;
+  detailJson: string;
+}
+
+function safeJson<T>(raw: string, fallback: T): T {
+  try {
+    const v = JSON.parse(raw) as T;
+    return v ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapPaperRun(r: PaperRunRaw): PaperRunRow {
+  return {
+    id: Number(r.id) || 0,
+    tradeDate: String(r.tradeDate ?? ''),
+    phase: String(r.phase ?? 'close'),
+    startedAt: String(r.startedAt ?? ''),
+    finishedAt: String(r.finishedAt ?? ''),
+    status: (r.status ?? 'running') as PaperRunRow['status'],
+    settled: Number(r.settled) || 0,
+    filled: Number(r.filled) || 0,
+    cancelled: Number(r.cancelled) || 0,
+    exits: Number(r.exits) || 0,
+    placed: Number(r.placed) || 0,
+    rejected: Number(r.rejected) || 0,
+    equity: r.equity === null ? null : Number(r.equity),
+    cash: r.cash === null ? null : Number(r.cash),
+    positionValue: r.positionValue === null ? null : Number(r.positionValue),
+    dayPnl: r.dayPnl === null ? null : Number(r.dayPnl),
+    blockers: safeJson<string[]>(r.blockersJson, []),
+    detail: safeJson<Record<string, unknown>>(r.detailJson, {}),
+  };
+}
+
+/**
+ * Python 脚本路径：dev 取项目根（app.getAppPath()）；
+ * 打包版起 extraResources 不再发布 python/，所以 resources/python 下会**不存在**这个脚本——
+ * UI 的「Python / baostock（实验）」因此要置灰，setEngine 也要当场拒绝，不能让用户点了才发现空跑。
+ */
 const PY_SCRIPT = app.isPackaged
   ? path.join(process.resourcesPath, 'python', 'baostock_fetcher.py')
   : path.join(app.getAppPath(), 'python', 'baostock_fetcher.py');
@@ -879,6 +1003,50 @@ export const dataService = {
     return { meta, bars };
   },
 
+  /**
+   * v0.9.42 某交易日的日 K（可限定代码集合），一次查完。
+   * 日常流水线每天要对「在途单 + 持仓 + 候选」几十只做判定，逐只 getSeries 会把
+   * 5000 行的日表查几十遍；这里一次 IN 查完（分块避开 SQLite 变量上限 999）。
+   */
+  barsAtDate(date: string, codes?: string[]): Map<string, DailyBar> {
+    const d = getDb();
+    const out = new Map<string, DailyBar>();
+    const cols = 'code,date,open,high,low,close,volume,amount,preClose';
+    type Row = DailyBar & { code: string };
+    const put = (rows: Row[]): void => {
+      for (const r of rows) out.set(r.code, { ...r });
+    };
+    if (!codes || codes.length === 0) {
+      put(d.prepare(`SELECT ${cols} FROM daily WHERE date=?`).all(date) as Row[]);
+      return out;
+    }
+    for (let i = 0; i < codes.length; i += 800) {
+      const chunk = codes.slice(i, i + 800);
+      const ph = chunk.map(() => '?').join(',');
+      put(
+        d.prepare(`SELECT ${cols} FROM daily WHERE date=? AND code IN (${ph})`).all(date, ...chunk) as Row[],
+      );
+    }
+    return out;
+  },
+
+  /** 活跃标的名称映射（涨跌停幅度判 ST 用，避免逐只查 stocks） */
+  namesOf(codes: string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!codes.length) return out;
+    const d = getDb();
+    for (let i = 0; i < codes.length; i += 800) {
+      const chunk = codes.slice(i, i + 800);
+      const ph = chunk.map(() => '?').join(',');
+      const rows = d.prepare(`SELECT code,name FROM stocks WHERE code IN (${ph})`).all(...chunk) as {
+        code: string;
+        name: string;
+      }[];
+      for (const r of rows) out.set(r.code, r.name);
+    }
+    return out;
+  },
+
   // ---- v0.9.28 信号日志（冻结存档 + 事后复盘取数）--------------------------
 
   /**
@@ -1011,13 +1179,15 @@ export const dataService = {
     source: OrderSource;
     note: string;
     at: string;
+    /** v0.9.42 幂等键；为空表示不参与去重（手工建单） */
+    clientId?: string;
   }): number {
     const d = getDb();
     const tx = d.transaction((): number => {
       const r = d
         .prepare(
-          `INSERT INTO orders(code,name,side,status,order_qty,filled_qty,avg_fill_price,limit_price,source,note,mode,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,'paper',?,?)`,
+          `INSERT INTO orders(code,name,side,status,order_qty,filled_qty,avg_fill_price,limit_price,source,note,mode,client_id,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,'paper',?,?,?)`,
         )
         .run(
           input.code,
@@ -1030,6 +1200,7 @@ export const dataService = {
           input.limitPrice,
           input.source,
           input.note,
+          input.clientId ?? '',
           input.at,
           input.at,
         );
@@ -1064,6 +1235,7 @@ export const dataService = {
         `SELECT id AS id, code AS code, name AS name, side AS side, status AS status,
                 order_qty AS orderQty, filled_qty AS filledQty, avg_fill_price AS avgFillPrice,
                 limit_price AS limitPrice, source AS source, note AS note, mode AS mode,
+                client_id AS clientId,
                 created_at AS createdAt, updated_at AS updatedAt
            FROM orders ORDER BY id DESC`,
       )
@@ -1077,6 +1249,7 @@ export const dataService = {
         `SELECT id AS id, code AS code, name AS name, side AS side, status AS status,
                 order_qty AS orderQty, filled_qty AS filledQty, avg_fill_price AS avgFillPrice,
                 limit_price AS limitPrice, source AS source, note AS note, mode AS mode,
+                client_id AS clientId,
                 created_at AS createdAt, updated_at AS updatedAt
            FROM orders WHERE id=?`,
       )
@@ -1087,10 +1260,43 @@ export const dataService = {
   /** 事件流水（可按订单过滤），按 id 升序 = 发生顺序 */
   orderEvents(orderId?: number): OrderEvent[] {
     const sql = `SELECT id AS id, order_id AS orderId, type AS type, at AS at,
-                        qty AS qty, price AS price, reason AS reason
+                        qty AS qty, price AS price, reason AS reason, fee AS fee
                    FROM order_events ${orderId === undefined ? '' : 'WHERE order_id=?'} ORDER BY id ASC`;
     const stmt = getDb().prepare(sql);
     return (orderId === undefined ? stmt.all() : stmt.all(orderId)) as OrderEvent[];
+  },
+
+  /** 按幂等键查订单（v0.9.42）：同一 clientId 已存在时流水线直接复用，不重复建单 */
+  orderByClientId(clientId: string): OrderRecord | null {
+    const key = String(clientId ?? '');
+    if (!key) return null;
+    const row = getDb()
+      .prepare(
+        `SELECT id AS id, code AS code, name AS name, side AS side, status AS status,
+                order_qty AS orderQty, filled_qty AS filledQty, avg_fill_price AS avgFillPrice,
+                limit_price AS limitPrice, source AS source, note AS note, mode AS mode,
+                client_id AS clientId, created_at AS createdAt, updated_at AS updatedAt
+           FROM orders WHERE client_id=? LIMIT 1`,
+      )
+      .get(key) as OrderRecord | undefined;
+    return row ?? null;
+  },
+
+  /** 某交易日之前（含当日）仍处于在途状态的订单 —— 每日流水线第一件事就是把它们结算掉 */
+  orderOpenBefore(tradeDate: string): OrderRecord[] {
+    const rows = getDb()
+      .prepare(
+        `SELECT id AS id, code AS code, name AS name, side AS side, status AS status,
+                order_qty AS orderQty, filled_qty AS filledQty, avg_fill_price AS avgFillPrice,
+                limit_price AS limitPrice, source AS source, note AS note, mode AS mode,
+                client_id AS clientId, created_at AS createdAt, updated_at AS updatedAt
+           FROM orders
+          WHERE status IN ('submitted','accepted','partiallyFilled')
+            AND substr(created_at,1,10) < ?
+          ORDER BY id ASC`,
+      )
+      .all(tradeDate) as OrderRecord[];
+    return rows;
   },
 
   /**
@@ -1107,16 +1313,19 @@ export const dataService = {
     status: OrderStatus;
     filledQty: number;
     avgFillPrice: number | null;
+    /** v0.9.42 本笔费用（仅成交事件非 0），进现金用 */
+    fee?: number;
   }): void {
     const d = getDb();
     d.transaction((): void => {
-      d.prepare('INSERT INTO order_events(order_id,type,at,qty,price,reason) VALUES (?,?,?,?,?,?)').run(
+      d.prepare('INSERT INTO order_events(order_id,type,at,qty,price,reason,fee) VALUES (?,?,?,?,?,?,?)').run(
         input.orderId,
         input.type,
         input.at,
         input.qty,
         input.price,
         input.reason,
+        Number(input.fee) || 0,
       );
       d.prepare('UPDATE orders SET status=?, filled_qty=?, avg_fill_price=?, updated_at=? WHERE id=?').run(
         input.status,
@@ -1133,6 +1342,176 @@ export const dataService = {
     return d.transaction((): boolean => {
       d.prepare('DELETE FROM order_events WHERE order_id=?').run(id);
       return d.prepare('DELETE FROM orders WHERE id=?').run(id).changes > 0;
+    })();
+  },
+
+  // ---- v0.9.42 动态测试日常化（paper_run / paper_equity）--------------------
+
+  /**
+   * 该交易日是否已经跑过流水线（幂等第一道闸）。
+   * 返回既有记录；不存在返回 null。
+   */
+  paperRunGet(tradeDate: string, phase = 'close'): PaperRunRow | null {
+    const row = getDb()
+      .prepare(`${PAPER_RUN_SELECT} WHERE trade_date=? AND phase=?`)
+      .get(tradeDate, phase) as PaperRunRaw | undefined;
+    return row ? mapPaperRun(row) : null;
+  },
+
+  /**
+   * 抢占该交易日的运行权（幂等第二道闸，靠 UNIQUE(trade_date,phase)）。
+   * 返回 true = 抢到了；false = 已存在（并发/重复触发），调用方应直接返回既有结果。
+   * ★ 先插一条 running 记录再干活，是为了让「跑到一半崩了」也留下痕迹，
+   *   而不是等到最后才写一行 —— 那样崩溃就等于什么都没发生，事后无法判断那天跑没跑。
+   */
+  paperRunBegin(input: { tradeDate: string; phase?: string; startedAt: string }): boolean {
+    try {
+      getDb()
+        .prepare(
+          `INSERT INTO paper_run(trade_date,phase,started_at,status) VALUES (?,?,?,'running')`,
+        )
+        .run(input.tradeDate, input.phase ?? 'close', input.startedAt);
+      return true;
+    } catch {
+      // UNIQUE 冲突 = 已经有人在跑（或已跑完）
+      return false;
+    }
+  },
+
+  /** 收尾：把这次运行的统计与 blockers 写回 */
+  paperRunFinish(input: {
+    tradeDate: string;
+    phase?: string;
+    finishedAt: string;
+    status: PaperRunRow['status'];
+    settled: number;
+    filled: number;
+    cancelled: number;
+    exits: number;
+    placed: number;
+    rejected: number;
+    equity: number | null;
+    cash: number | null;
+    positionValue: number | null;
+    dayPnl: number | null;
+    blockers: string[];
+    detail: Record<string, unknown>;
+  }): void {
+    getDb()
+      .prepare(
+        `UPDATE paper_run SET finished_at=?, status=?, settled=?, filled=?, cancelled=?, exits=?,
+                placed=?, rejected=?, equity=?, cash=?, position_value=?, day_pnl=?,
+                blockers_json=?, detail_json=?
+          WHERE trade_date=? AND phase=?`,
+      )
+      .run(
+        input.finishedAt,
+        input.status,
+        input.settled,
+        input.filled,
+        input.cancelled,
+        input.exits,
+        input.placed,
+        input.rejected,
+        input.equity,
+        input.cash,
+        input.positionValue,
+        input.dayPnl,
+        JSON.stringify(input.blockers ?? []),
+        JSON.stringify(input.detail ?? {}),
+        input.tradeDate,
+        input.phase ?? 'close',
+      );
+  },
+
+  /** 删掉某日的运行记录（仅用于「僵尸运行」接管：上次跑到一半进程没了） */
+  paperRunDelete(tradeDate: string, phase = 'close'): boolean {
+    return getDb().prepare('DELETE FROM paper_run WHERE trade_date=? AND phase=?').run(tradeDate, phase).changes > 0;
+  },
+
+  /** 最近若干次运行（新→旧） */
+  paperRuns(limit = 60): PaperRunRow[] {
+    const n = Math.max(1, Math.min(500, Math.floor(limit) || 60));
+    const rows = getDb()
+      .prepare(`${PAPER_RUN_SELECT} ORDER BY trade_date DESC, id DESC LIMIT ?`)
+      .all(n) as PaperRunRaw[];
+    return rows.map(mapPaperRun);
+  },
+
+  /** 写当日收盘权益快照（同一交易日覆盖写：重跑补数据后净值应以最新为准） */
+  paperEquityWrite(row: {
+    tradeDate: string;
+    cash: number;
+    positionValue: number;
+    equity: number;
+    dayPnl: number;
+    cumPnl: number;
+    positionsCount: number;
+    note: string;
+    createdAt: string;
+  }): void {
+    getDb()
+      .prepare(
+        `INSERT INTO paper_equity(trade_date,cash,position_value,equity,day_pnl,cum_pnl,positions_count,note,created_at)
+         VALUES (?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(trade_date) DO UPDATE SET
+           cash=excluded.cash, position_value=excluded.position_value, equity=excluded.equity,
+           day_pnl=excluded.day_pnl, cum_pnl=excluded.cum_pnl,
+           positions_count=excluded.positions_count, note=excluded.note, created_at=excluded.created_at`,
+      )
+      .run(
+        row.tradeDate,
+        row.cash,
+        row.positionValue,
+        row.equity,
+        row.dayPnl,
+        row.cumPnl,
+        row.positionsCount,
+        row.note,
+        row.createdAt,
+      );
+  },
+
+  /** 权益曲线（升序，便于直接画图）；limit 取最近 N 条 */
+  paperEquitySeries(limit = 250): PaperEquityRow[] {
+    const n = Math.max(1, Math.min(2000, Math.floor(limit) || 250));
+    const rows = getDb()
+      .prepare(
+        `SELECT trade_date AS tradeDate, cash, position_value AS positionValue, equity,
+                day_pnl AS dayPnl, cum_pnl AS cumPnl, positions_count AS positionsCount,
+                note, created_at AS createdAt
+           FROM paper_equity ORDER BY trade_date DESC LIMIT ?`,
+      )
+      .all(n) as PaperEquityRow[];
+    return rows.reverse();
+  },
+
+  paperEquityGet(tradeDate: string): PaperEquityRow | null {
+    const row = getDb()
+      .prepare(
+        `SELECT trade_date AS tradeDate, cash, position_value AS positionValue, equity,
+                day_pnl AS dayPnl, cum_pnl AS cumPnl, positions_count AS positionsCount,
+                note, created_at AS createdAt
+           FROM paper_equity WHERE trade_date=?`,
+      )
+      .get(tradeDate) as PaperEquityRow | undefined;
+    return row ?? null;
+  },
+
+  /**
+   * 重置整个模拟盘：清空 orders / order_events / paper_run / paper_equity。
+   * ★ 这是破坏性操作，服务层要求显式 confirm 字符串（不只靠 UI 拦）。
+   * 清空后账户回到初始资金，净值曲线从零开始 —— 半清不清才会让人误判。
+   */
+  paperReset(confirm: string): { ok: boolean; deletedOrders: number; error: string | null } {
+    if (confirm !== 'RESET') return { ok: false, deletedOrders: 0, error: '未提供确认口令，拒绝清空' };
+    const d = getDb();
+    return d.transaction((): { ok: boolean; deletedOrders: number; error: string | null } => {
+      const n = d.prepare('DELETE FROM orders').run().changes;
+      d.prepare('DELETE FROM order_events').run();
+      d.prepare('DELETE FROM paper_run').run();
+      d.prepare('DELETE FROM paper_equity').run();
+      return { ok: true, deletedOrders: n, error: null };
     })();
   },
 

@@ -176,6 +176,20 @@ async function runNow(): Promise<void> {
             <input type="checkbox" v-model="draft.autoFreeze" class="accent-[#f59e0b] w-5 h-5 shrink-0" />
           </label>
 
+          <!-- v0.9.42 自动跑日常化：默认关闭，开启即意味着软件每天往模拟台账写单 -->
+          <label class="flex items-center justify-between border-t border-edge pt-4">
+            <div class="pr-4">
+              <div class="font-medium">收盘自动跑动态测试日常化 <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 ml-1">v0.9.42</span></div>
+              <div class="text-xs text-gray-500 leading-relaxed mt-0.5">
+                选股完成后自动执行一天完整流水线：结算昨日挂单 → 评估持仓退出 → 按当日数据选股挂 paper 单 → 记当日净值。
+                同一天只跑成功一次，数据陈旧或当日 K 线不全会被前置闸门拦下并如实记「没跑」。
+                <span class="text-amber-400/90">全部为 paper 模拟，不连券商、不报单、不动真实资金。</span>
+                应用需保持运行 + 定时任务启用才会触发；明细见「日常化流水线」页。
+              </div>
+            </div>
+            <input type="checkbox" v-model="draft.autoPaper" class="accent-[#f59e0b] w-5 h-5 shrink-0" />
+          </label>
+
           <label class="flex flex-col gap-1 text-xs text-gray-500">
             飞书 Webhook 地址（自定义机器人）
             <input

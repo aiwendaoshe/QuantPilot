@@ -15,6 +15,7 @@ import { signalJournalService } from '../services/signalJournalService';
 import { entryCheckService } from '../services/entryCheckService';
 import { orderService } from '../services/orderService';
 import { readinessService } from '../services/readinessService';
+import { paperDailyService } from '../services/paperDailyService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -222,12 +223,19 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // v0.9.40 动态测试闭环：账户由台账推导 + 候选一键建单（每笔必过闸门，不假装成交）
   [IPC.ORDER_ACCOUNT]: (_e, req) => orderService.account(req?.initialCapital),
   [IPC.ORDER_PLACE]: (_e, req) => orderService.placeFromSignals(req),
-  // v0.9.40 动态测试就绪自检 R1–R8（只读本机库，不联网不下单）
+  // v0.9.40 动态测试就绪自检 R1–R9（只读本机库，不联网不下单）
   [IPC.AUDIT_READINESS]: () => readinessService.check(),
   // v0.9.40 现场探针：跑一次小回测，用真实台账自校验结果满足 R4（不改历史留痕、不写业绩）
   [IPC.AUDIT_READINESS_PROBE]: () => readinessService.probe(),
   // v0.9.39 计算留痕查询：只读，不改任何状态
   [IPC.AUDIT_RUN_LOGS]: (_e, req) => dataService.runLogs(req?.limit ?? 50, req?.kind),
+  // v0.9.42 动态测试日常化：每日收盘 → 结算昨日单 → 评估退出 → 按当日数据选股建单 → 记当日净值
+  // ★ 全部 paper：不连券商、不报单；成交由日频限价规则判定（strategy/paperFill.ts）
+  [IPC.PAPER_DAILY_STATUS]: () => paperDailyService.status(),
+  [IPC.PAPER_DAILY_RUN]: (_e, req) => paperDailyService.runOnce(req ?? undefined),
+  [IPC.PAPER_DAILY_BACKFILL]: (_e, req) => paperDailyService.backfill(req ?? undefined),
+  [IPC.PAPER_DAILY_PARAMS_SAVE]: (_e, req) => paperDailyService.setParams(req),
+  [IPC.PAPER_DAILY_RESET]: (_e, req) => paperDailyService.reset(String(req?.confirm ?? '')),
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];

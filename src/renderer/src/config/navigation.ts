@@ -84,6 +84,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { path: '/watchlist', label: '我的自选', sub: 'Watchlist', icon: 'watchlist', hint: '本地自选股池与批量操作' },
       { path: '/orders', label: '模拟台账', sub: 'Paper Book', icon: 'orders', hint: 'paper 订单状态机 + 事件流水对账；不连券商、不代表真实成交' },
+      { path: '/paper-daily', label: '日常化流水线', sub: 'Paper Daily', icon: 'orders', hint: '每天收盘后自动结算昨日单 → 评估退出 → 按当日数据建 paper 单 → 记当日净值' },
       { path: '/stock/sh.600000', label: '个股详情', sub: 'Stock Detail', icon: 'stock', hint: '单只标的的 K 线与历史信号；进入后从列表选股', dynamic: true },
     ],
   },

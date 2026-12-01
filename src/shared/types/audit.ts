@@ -68,8 +68,8 @@ export interface PoolInfo {
   note: string;
 }
 
-/** 计算类型：区分回测 / 样本外 / 参数敏感度 / 信号冻结 */
-export type RunKind = 'backtest' | 'walkforward' | 'paramRobustness' | 'journal' | 'screening';
+/** 计算类型：区分回测 / 样本外 / 参数敏感度 / 信号冻结 / 每日日常化（v0.9.42） */
+export type RunKind = 'backtest' | 'walkforward' | 'paramRobustness' | 'journal' | 'screening' | 'paperDaily';
 
 /** run_log 一行（即一次可复现的计算留痕） */
 export interface RunLogRow {
@@ -94,7 +94,7 @@ export type RunLogInput = Omit<RunLogRow, 'id'>;
  * 把「具备条件」写成 8 条能在真实库上现算的判据，每项都带数字证据，不合格就是不合格。
  */
 export interface ReadinessItem {
-  /** R1–R8 固定编号，便于跨版本对比同一项的通过情况 */
+  /** R1–R9 固定编号，便于跨版本对比同一项的通过情况（R9 于 v0.9.42 增加） */
   id: string;
   title: string;
   /** pass = 合格；warn = 不阻断但需知情；fail = 阻断（任一 fail 即不具备条件） */

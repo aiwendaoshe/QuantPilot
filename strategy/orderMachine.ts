@@ -234,32 +234,52 @@ export function reconcileBook(
  * 这里只认订单流水：成交过的买单加仓、卖单减仓，现金按成交金额增减。
  *
  * ⚠️ 口径局限（UI 必须原样展示）：
- *   · 不含佣金/印花税/滑点 —— 台账记的是「成交价」，费用要券商对账单才有；
+ *   · 费用（v0.9.42）：只有传了 feeOf 才扣。回测内部台账自己算费用、不传 feeOf；
+ *     paper 日常流水线的费用记在 order_events.fee 上，从这里进现金 —— 不扣费用净值必然虚高。
  *   · 未成交挂单不扣现金（只在 pendingBuyValue 里体现冻结额度），与券商「冻结可用」略有差异；
  *   · 价格缺失的持仓按成本价估值（不猜）。
  */
 export function buildPaperAccount(
-  orders: Pick<OrderRecord, 'code' | 'side' | 'status' | 'orderQty' | 'filledQty' | 'avgFillPrice' | 'limitPrice'>[],
+  orders: Pick<OrderRecord, 'id' | 'code' | 'side' | 'status' | 'orderQty' | 'filledQty' | 'avgFillPrice' | 'limitPrice'>[],
   initialCapital: number,
   priceOf: (code: string) => number,
+  feeOf?: (orderId: number) => number,
 ): PaperAccountView {
   const capital = Number.isFinite(initialCapital) && initialCapital > 0 ? initialCapital : 0;
   let cash = capital;
+  let totalFee = 0;
   const pos = new Map<string, { qty: number; cost: number }>();
+  const issues: string[] = [];
   let pendingBuyValue = 0;
   let pendingCount = 0;
 
-  for (const o of orders) {
+  /**
+   * ★ 必须按 id 升序重放，绝不能信调用方的数组顺序（v0.9.42 修的真 bug）：
+   *   dataService.orders() 是 `ORDER BY id DESC`（新→旧），直接遍历就是「先卖后买」——
+   *   卖出时持仓还是 0，`pos.delete` 之后现金照样加，买单再补回持仓。
+   *   结果：同一份持仓被卖 N 次，现金每次全额入账，纸面净值 12 天涨 235%。
+   *   这个错误在 v0.9.40 就存在，只是当时台账里只有买单、没有卖出场景，一直没暴露。
+   */
+  const seq = [...orders].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+
+  for (const o of seq) {
     const qty = Number(o.filledQty) || 0;
     const px = Number(o.avgFillPrice);
     if (qty > 0 && Number.isFinite(px) && px > 0) {
+      const fee = feeOf ? Math.max(0, Number(feeOf(Number(o.id))) || 0) : 0;
+      totalFee += fee;
       const cur = pos.get(o.code) ?? { qty: 0, cost: 0 };
       if (o.side === 'buy') {
-        cash -= qty * px;
+        cash -= qty * px + fee;
         const newQty = cur.qty + qty;
-        pos.set(o.code, { qty: newQty, cost: (cur.cost * cur.qty + px * qty) / newQty });
+        // 成本含买入费用：卖出时才算得清真实盈亏（与券商「摊薄成本」口径一致）
+        pos.set(o.code, { qty: newQty, cost: (cur.cost * cur.qty + px * qty + fee) / newQty });
       } else {
-        cash += qty * px;
+        // 第二道防线：卖超了要显式记下来，不能静默 delete 之后照样加现金
+        if (qty > cur.qty + 1e-9) {
+          issues.push(`订单 #${Number(o.id) || 0} ${o.code} 卖出 ${qty} 股超过持仓 ${cur.qty} 股（台账自相矛盾）`);
+        }
+        cash += qty * px - fee;
         const newQty = cur.qty - qty;
         if (newQty > 1e-9) pos.set(o.code, { qty: newQty, cost: cur.cost });
         else pos.delete(o.code);
@@ -292,8 +312,11 @@ export function buildPaperAccount(
     pendingBuyValue,
     pendingCount,
     equity: cash + positionValue,
+    totalFee,
+    issues,
     note:
-      '账户由台账流水推导（唯一真相源）：成交买单加仓、卖单减仓，现金按成交金额增减。'
-      + '不含佣金/印花税/滑点；未成交买单只记冻结额度不扣现金；价格缺失的持仓按成本价估值。',
+      '账户由台账流水推导（唯一真相源）：按订单 id 升序重放，成交买单加仓、卖单减仓，现金按成交金额增减。'
+      + (feeOf ? '已扣佣金/过户费/卖出印花税（记在 order_events.fee）。' : '未扣任何费用（回测内部台账口径）。')
+      + '未成交买单只记冻结额度不扣现金；价格缺失的持仓按成本价估值。',
   };
 }

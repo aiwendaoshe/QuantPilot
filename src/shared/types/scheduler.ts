@@ -11,6 +11,12 @@ export interface SchedulerConfig {
    * 默认关闭 —— 是否让软件每天自动留痕，必须由用户显式知情开启。
    */
   autoFreeze: boolean;
+  /**
+   * v0.9.42：收盘定时选股之后，自动跑一遍「动态测试日常化」流水线
+   * （结算昨日挂单 → 评估持仓退出 → 按当日数据选股建 paper 单 → 记当日净值）。
+   * 默认关闭。开启即意味着软件每天自动往模拟台账写单 —— 必须由用户显式知情开启。
+   */
+  autoPaper: boolean;
 }
 
 export const DEFAULT_SCHEDULER: SchedulerConfig = {
@@ -21,6 +27,7 @@ export const DEFAULT_SCHEDULER: SchedulerConfig = {
   notifyDesktop: true,
   topN: 20,
   autoFreeze: false,
+  autoPaper: false,
 };
 
 /**
@@ -38,5 +45,6 @@ export function normalizeScheduler(input: Partial<SchedulerConfig> | null | unde
     notifyDesktop: typeof x.notifyDesktop === 'boolean' ? x.notifyDesktop : d.notifyDesktop,
     topN: Number.isFinite(x.topN) ? Number(x.topN) : d.topN,
     autoFreeze: typeof x.autoFreeze === 'boolean' ? x.autoFreeze : d.autoFreeze,
+    autoPaper: typeof x.autoPaper === 'boolean' ? x.autoPaper : d.autoPaper,
   };
 }

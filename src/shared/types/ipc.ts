@@ -34,6 +34,14 @@ import type {
   ReconcileReport,
 } from './order';
 import type {
+  PaperParams,
+  PaperRunRequest,
+  PaperDailyResult,
+  PaperDailyStatus,
+  PaperBackfillRequest,
+  PaperBackfillResult,
+} from './paper';
+import type {
   SignalJournalReview,
   SnapshotResult,
   JournalClearResult,
@@ -600,12 +608,18 @@ export interface IpcRequestMap {
   'order:account': { initialCapital?: number } | void;
   /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门，只到 submitted 不假装成交） */
   'order:place': PlaceFromSignalsInput;
-  /** v0.9.40 动态测试就绪自检（R1–R8） */
+  /** v0.9.42 动态测试就绪自检（R1–R9） */
   'audit:readiness': void;
   /** v0.9.40 现场探针：真实池上跑一次小回测，用其台账自校验结果满足 R4 */
   'audit:readinessProbe': void;
   /** v0.9.39 计算留痕查询（回测/样本外/稳健性/冻结各写一条） */
   'audit:runLogs': { limit?: number; kind?: RunKind };
+  /** v0.9.42 动态测试日常化：每日收盘流水线（成交由日频限价规则判定，全部 paper） */
+  'paper:status': void;
+  'paper:run': PaperRunRequest | void;
+  'paper:backfill': PaperBackfillRequest | void;
+  'paper:paramsSave': Partial<PaperParams>;
+  'paper:reset': { confirm: string };
   /** v0.9.29 收盘自动冻结状态（只读内存态，非预测） */
   'journal:autoFreezeStatus': void;
   /** v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐） */
@@ -931,6 +945,11 @@ export interface IpcResponseMap {
   'audit:readiness': ReadinessReport;
   'audit:readinessProbe': ReadinessReport;
   'audit:runLogs': RunLogRow[];
+  'paper:status': PaperDailyStatus;
+  'paper:run': PaperDailyResult;
+  'paper:backfill': PaperBackfillResult;
+  'paper:paramsSave': { ok: boolean; params: PaperParams };
+  'paper:reset': { ok: boolean; deletedOrders: number; error: string | null };
   'journal:autoFreezeStatus': AutoFreezeStatus;
   'journal:windowSensitivity': WindowSensitivity;
   'journal:exportCsv': JournalExportResult;

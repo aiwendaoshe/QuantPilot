@@ -60,6 +60,11 @@ export interface OrderRecord {
   note: string;
   /** 恒为 paper：库里不存在实盘订单，字段本身即声明 */
   mode: 'paper';
+  /**
+   * v0.9.42 幂等键（可空）。每日流水线用 `paper:{tradeDate}:{code}:{side}`，
+   * 保证同一天同一标的同方向只建一张单 —— 重复跑/定时重复触发不会灌水。
+   */
+  clientId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -83,6 +88,12 @@ export interface OrderEvent {
   /** 本次事件的成交价（非成交事件为 null） */
   price: number | null;
   reason: string;
+  /**
+   * v0.9.42 本笔费用（佣金+过户费+卖出印花税，元）。
+   * 只在 paper 日常流水线的成交事件上非 0；回测内部台账不落库故为空。
+   * 费用必须进现金，否则纸面收益会系统性虚高 —— 这是「日常化」能否信的第一道坎。
+   */
+  fee?: number;
 }
 
 /** 新建订单入参 */
@@ -159,6 +170,10 @@ export interface PaperAccountView {
   pendingBuyValue: number;
   pendingCount: number;
   equity: number;
+  /** v0.9.42 累计已扣费用（佣金+过户费+印花税）；回测内部台账没传 feeOf 时恒为 0 */
+  totalFee?: number;
+  /** v0.9.42 台账自相矛盾项（如卖超持仓）。空数组 = 一致；非空表示账本本身有问题，必须处理 */
+  issues?: string[];
   note: string;
 }
 

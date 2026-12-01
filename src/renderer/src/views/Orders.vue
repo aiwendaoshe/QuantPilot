@@ -303,7 +303,7 @@ onMounted(load);
     <p v-if="error" class="text-xs text-bear border border-bear/40 bg-bear/10 rounded px-3 py-2">{{ error }}</p>
     <p v-if="notice" class="text-xs text-positive border border-positive/40 bg-positive/10 rounded px-3 py-2">{{ notice }}</p>
 
-    <!-- 动态测试就绪自检（R1–R8）：不合格就明说，不靠语气修饰 -->
+    <!-- 动态测试就绪自检（R1–R9）：不合格就明说，不靠语气修饰 -->
     <section
       class="border rounded-lg p-3"
       :class="readiness && readiness.ready ? 'border-positive/40 bg-positive/5' : 'border-bear/40 bg-bear/5'"
@@ -335,7 +335,7 @@ onMounted(load);
         </div>
       </div>
       <p class="text-[11px] text-muted mt-1 leading-relaxed max-w-4xl">
-        八条判据全部<strong class="text-gray-300">在真实库上现算</strong>（行数／台账流水／留痕摘要），不读源码也不做主观判断：
+        九条判据全部<strong class="text-gray-300">在真实库上现算</strong>（行数／台账流水／留痕摘要），不读源码也不做主观判断：
         任一项 fail 即判定「不具备动态测试条件」。源码级不变量（回测与实盘共用同一排序键、每笔买入必过闸门）
         由 <span class="font-num">_smoke/verify-v0941.mjs</span> 断言，不在本页自证。
       </p>

@@ -3,6 +3,7 @@ import { Notification } from 'electron';
 import log from 'electron-log';
 import { strategyService } from './strategyService';
 import { signalJournalService } from './signalJournalService';
+import { paperDailyService } from './paperDailyService';
 import {
   DEFAULT_SCHEDULER,
   normalizeScheduler,
@@ -75,6 +76,25 @@ export const schedulerService = {
     if (cfg.autoFreeze) {
       signalJournalService.autoFreezeTick(signals, res.dataDate);
       log.info(`[scheduler] 已按 autoFreeze 开关冻结本次信号（asOf=${res.dataDate ?? '—'}）`);
+    }
+
+    /**
+     * v0.9.42 动态测试日常化：选股之后立刻跑一遍每日流水线。
+     * 顺序不可颠倒 —— 流水线自己会重新以当日 asOf 选股（它需要的是**当日收盘后**的那一份），
+     * 但先把信号冻结掉，保证「软件当天真实给出的信号」先落盘，再谈下单。
+     * 流水线内部有幂等与新鲜度双闸：今天已经跑过就 skipped，数据陈旧就 blocked，绝不重复下单。
+     */
+    if (cfg.autoPaper) {
+      try {
+        const r = await paperDailyService.runOnce({ trigger: 'scheduler' });
+        if (cfg.notifyDesktop) paperDailyService.notify(r);
+        log.info(
+          `[scheduler] 日常化流水线：${r.skipped ? '跳过（当日已跑）' : r.ok ? '完成' : '未跑成'}`,
+        );
+      } catch (e) {
+        // 流水线失败不能拖垮定时选股本身
+        log.error('[scheduler] 日常化流水线异常', e);
+      }
     }
 
     if (cfg.notifyDesktop && typeof Notification !== 'undefined') {

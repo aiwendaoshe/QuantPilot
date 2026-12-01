@@ -18,6 +18,7 @@ import SignalJournal from '../views/SignalJournal.vue';
 import EntryCheck from '../views/EntryCheck.vue';
 import DecisionSupport from '../views/DecisionSupport.vue';
 import Orders from '../views/Orders.vue';
+import PaperDaily from '../views/PaperDaily.vue';
 
 const routes = [
   { path: '/', name: 'dashboard', component: Dashboard, meta: { title: '选股仪表盘' } },
@@ -36,6 +37,7 @@ const routes = [
   { path: '/entry-check', name: 'entry-check', component: EntryCheck, meta: { title: '入场前体检' } },
   { path: '/decision', name: 'decision', component: DecisionSupport, meta: { title: '前瞻与候选' } },
   { path: '/orders', name: 'orders', component: Orders, meta: { title: '模拟台账' } },
+  { path: '/paper-daily', name: 'paper-daily', component: PaperDaily, meta: { title: '动态测试日常化' } },
   { path: '/stock/:code', name: 'stock', component: StockDetail, meta: { title: '个股详情' } },
   { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置' } },
   // fullscreen：关于窗独占整窗（不渲染 App.vue 的 header 导航条）
