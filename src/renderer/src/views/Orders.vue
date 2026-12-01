@@ -148,16 +148,30 @@ const readyWarns = computed(() => readiness.value?.warns ?? []);
 /**
  * 现场验证：在真实池上跑一次小回测（120 只 × 最近 120 个交易日），
  * 用它的订单台账自校验结果去满足 R4。跑完把真实留痕写进 run_log —— 不是伪造通过。
+ *
+ * v0.9.43：结果按「配置指纹 + 数据版本 + 软件版本」三键缓存。
+ * 命中时不重算，直接复用库里那条**真的跑过**的留痕（秒出）；force=true 才强制重算。
+ * ★ 缓存命中也照样刷新自检报告 —— 复用旧结果不等于跳过判据，判据每次都是现算的。
  */
-async function probe(): Promise<void> {
+async function probe(force = false): Promise<void> {
   error.value = '';
   notice.value = '';
   probing.value = true;
+  const t0 = Date.now();
   try {
-    readiness.value = await quantApi().invoke(IPC.AUDIT_READINESS_PROBE);
-    notice.value = readiness.value.ready
-      ? '现场验证完成：台账事件重放自校验通过，八项判据全部合格'
-      : `现场验证完成，但仍有 ${readiness.value.blockers.length} 项阻断（见下方）`;
+    readiness.value = await quantApi().invoke(
+      IPC.AUDIT_READINESS_PROBE,
+      force ? { force: true } : undefined,
+    );
+    const cost = ((Date.now() - t0) / 1000).toFixed(1);
+    const cachedAt = readiness.value.probeCache?.verifiedAt;
+    const head = readiness.value.probeHit === 'cache'
+      ? `命中缓存：同一组输入已于 ${cachedAt ? cachedAt.slice(0, 19).replace('T', ' ') : '—'} 验证过，本次未重算（${cost}s）`
+      : `现场重算完成（${cost}s）`;
+    const tail = readiness.value.ready
+      ? '台账事件重放自校验通过，九项判据全部合格'
+      : `但仍有 ${readiness.value.blockers.length} 项阻断（见下方）`;
+    notice.value = `${head}；${tail}`;
     await load();
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
@@ -318,6 +332,23 @@ onMounted(load);
         </h2>
         <div class="flex items-center gap-2 text-[11px] text-muted">
           <span v-if="readyWarns.length" class="text-warn">{{ readyWarns.length }} 项知情</span>
+          <!-- v0.9.43：先告诉用户「这次会不会快」，再让他点，别让他猜到 -->
+          <span
+            v-if="readiness && readiness.probeCache"
+            :class="readiness.probeCache.available ? 'text-accent' : 'text-muted'"
+            :title="readiness.probeCache.available
+              ? `三键命中：参数指纹 ${readiness.probeCache.configHash} / 数据 ${readiness.probeCache.dataVersion} / 版本 ${readiness.probeCache.appVersion}`
+              : `三键未命中（参数、数据版本、软件版本任一变化都会导致重算）：指纹 ${readiness.probeCache.configHash} / 数据 ${readiness.probeCache.dataVersion} / 版本 ${readiness.probeCache.appVersion}`"
+          >
+            {{ readiness.probeCache.available
+              ? `探针缓存可用（${readiness.probeCache.ageHours ?? 0}h 前验过）`
+              : '探针缓存为空（点一次约 30~60s）' }}
+          </span>
+          <span v-if="readiness && readiness.probeWarm === 'running'" class="text-positive">后台预跑中…</span>
+          <span v-else-if="readiness && readiness.probeWarm === 'done'" class="text-accent">后台已预跑</span>
+          <span v-if="readiness && readiness.probeHit" :class="readiness.probeHit === 'cache' ? 'text-accent' : 'text-positive'">
+            {{ readiness.probeHit === 'cache' ? '本次：缓存命中' : '本次：现算' }}
+          </span>
           <span
             v-if="readiness && readiness.probeVia"
             :class="readiness.probeVia === 'worker' ? 'text-positive' : 'text-warn'"
@@ -329,15 +360,28 @@ onMounted(load);
           </span>
           <span v-if="readiness">检查于 {{ readiness.checkedAt.slice(0, 19).replace('T', ' ') }}</span>
           <button class="btn" :disabled="busy || probing" @click="load">重新检查</button>
-          <button class="btn" :disabled="busy || probing" @click="probe">
-            {{ probing ? '现场验证中…' : '现场跑一次回测验证台账' }}
+          <button class="btn" :disabled="busy || probing" @click="probe(false)">
+            {{ probing ? '验证中…' : readiness?.probeCache?.available ? '现场验证（命中缓存·秒出）' : '现场跑一次回测验证台账' }}
+          </button>
+          <button
+            v-if="readiness?.probeCache?.available"
+            class="btn"
+            :disabled="busy || probing"
+            title="无视缓存，强制重跑一次（想复核缓存结论是否仍成立时用）"
+            @click="probe(true)"
+          >
+            强制重算
           </button>
         </div>
       </div>
       <p class="text-[11px] text-muted mt-1 leading-relaxed max-w-4xl">
         九条判据全部<strong class="text-gray-300">在真实库上现算</strong>（行数／台账流水／留痕摘要），不读源码也不做主观判断：
         任一项 fail 即判定「不具备动态测试条件」。源码级不变量（回测与实盘共用同一排序键、每笔买入必过闸门）
-        由 <span class="font-num">_smoke/verify-v0941.mjs</span> 断言，不在本页自证。
+        由 <span class="font-num">_smoke/verify-v0943.mjs</span> 断言，不在本页自证。
+        <br />
+        探针按<strong class="text-gray-300">配置指纹 + 数据版本 + 软件版本</strong>三键缓存：三键不变就不重跑
+        （缓存里存的是当时真的跑过的留痕，跑失败不留痕所以不会误命中）；三键任一变化自动重算。
+        软件启动约 20 秒后会在后台静默预跑一次，之后点「现场验证」即可秒出。
       </p>
       <ul v-if="readiness" class="mt-2 grid grid-cols-1 xl:grid-cols-2 gap-2">
         <li v-for="it in readiness.items" :key="it.id" class="border border-edgeSoft rounded px-2 py-1.5 bg-panel/60">

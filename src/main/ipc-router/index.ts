@@ -226,7 +226,8 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // v0.9.40 动态测试就绪自检 R1–R9（只读本机库，不联网不下单）
   [IPC.AUDIT_READINESS]: () => readinessService.check(),
   // v0.9.40 现场探针：跑一次小回测，用真实台账自校验结果满足 R4（不改历史留痕、不写业绩）
-  [IPC.AUDIT_READINESS_PROBE]: () => readinessService.probe(),
+  // v0.9.43：三键（参数/数据版本/软件版本）缓存命中即秒出；req.force=true 强制重算
+  [IPC.AUDIT_READINESS_PROBE]: (_e, req) => readinessService.probe(req ?? undefined),
   // v0.9.39 计算留痕查询：只读，不改任何状态
   [IPC.AUDIT_RUN_LOGS]: (_e, req) => dataService.runLogs(req?.limit ?? 50, req?.kind),
   // v0.9.42 动态测试日常化：每日收盘 → 结算昨日单 → 评估退出 → 按当日数据选股建单 → 记当日净值

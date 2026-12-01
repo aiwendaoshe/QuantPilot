@@ -610,8 +610,12 @@ export interface IpcRequestMap {
   'order:place': PlaceFromSignalsInput;
   /** v0.9.42 动态测试就绪自检（R1–R9） */
   'audit:readiness': void;
-  /** v0.9.40 现场探针：真实池上跑一次小回测，用其台账自校验结果满足 R4 */
-  'audit:readinessProbe': void;
+  /**
+   * v0.9.40 现场探针：真实池上跑一次小回测，用其台账自校验结果满足 R4。
+   * v0.9.43 起按「配置指纹 + 数据版本 + 软件版本」三键缓存，命中即秒出；
+   * `force: true` 强制无视缓存重算（想复核缓存结论是否仍成立时用）。
+   */
+  'audit:readinessProbe': { force?: boolean } | void;
   /** v0.9.39 计算留痕查询（回测/样本外/稳健性/冻结各写一条） */
   'audit:runLogs': { limit?: number; kind?: RunKind };
   /** v0.9.42 动态测试日常化：每日收盘流水线（成交由日频限价规则判定，全部 paper） */

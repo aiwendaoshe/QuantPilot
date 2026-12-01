@@ -3,6 +3,7 @@ import path from 'node:path';
 import { registerIpcHandlers } from './ipc-router';
 import { dataService } from './services/dataService';
 import { schedulerService } from './services/schedulerService';
+import { readinessService } from './services/readinessService';
 import { initMenu } from './menu';
 import { initTray, onWindowClose, trayActive } from './tray';
 import { getAppInfo } from './appInfo';
@@ -65,6 +66,19 @@ if (!app.requestSingleInstanceLock()) {
     // 菜单/托盘都要操作主窗口，必须先建窗再注入
     initMenu(() => mainWindow);
     initTray(() => mainWindow);
+
+    /**
+     * v0.9.43 探针后台预跑：窗口亮起来约 20 秒后，静默把「动态测试就绪探针」跑掉。
+     *
+     * ★ 为什么值得这么干：探针是一次 120 只 × 120 日的完整小回测，代价 30~60 秒。
+     *   以前只有「用户点一下」才跑，于是每次点都要干等；而它跑完之后写进库的那条留痕，
+     *   在输入不变的前提下对下次点击是完全可复用的 —— 那就没道理让用户每次重等一遍。
+     * ★ 为什么延迟 20 秒：首屏要加载、数据状态要查、可能还在拉历史数据，
+     *   这时候插一个吃 CPU 的计算只会让软件「一打开就卡」。
+     * ★ 失败不弹窗、不阻断：预热失败的唯一后果是「用户点的时候要等 30~60 秒」，与没有这个功能时一样。
+     */
+    readinessService.warm();
+
     const info = getAppInfo();
     log.info(`[main] 启动完成 · ${info.name} ${info.version} · 版权所有 ${info.copyright}`);
 

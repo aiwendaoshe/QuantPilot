@@ -1164,6 +1164,38 @@ export const dataService = {
     return row ?? null;
   },
 
+  /**
+   * 探针缓存查询（v0.9.43）：按「配置指纹 + 数据版本 + 软件版本」三键，
+   * 取同一组输入下最近一条**成功**的就绪探针留痕。
+   *
+   * ★ 为什么三键都要比：
+   *   config_hash 已含「策略参数 + 数据版本 + 选择模式」，但它**不含 appVersion** ——
+   *   回测引擎的行为会随版本变（成交建模、费用口径、排序键都改过），
+   *   拿旧版本的探针结论给新版本背书，等于用上个月的体检报告证明今天健康。
+   * ★ 为什么查 kind='readinessProbe' 而不是 LIKE '%probe%'：
+   *   字符串匹配会把 summary 里任何含 probe 字样的记录误当命中，且索引失效。
+   * ★ 失败不留痕 → 查不到 → 不会误命中。这条链是「缓存不说谎」的根基。
+   */
+  probeCacheFind(input: { configHash: string; dataVersion: string; appVersion: string }): RunLogRow | null {
+    if (!input.configHash) return null;
+    try {
+      const row = getDb()
+        .prepare(
+          `SELECT id AS id, kind AS kind, created_at AS createdAt, config_hash AS configHash,
+                  config_json AS configJson, data_version AS dataVersion, app_version AS appVersion,
+                  strategy_id AS strategyId, summary_json AS summaryJson
+             FROM run_log
+            WHERE kind='readinessProbe' AND config_hash=? AND data_version=? AND app_version=?
+            ORDER BY id DESC LIMIT 1`,
+        )
+        .get(input.configHash, input.dataVersion, input.appVersion) as RunLogRow | undefined;
+      return row ?? null;
+    } catch (e) {
+      log.warn(`[dataService] 探针缓存查询失败（按未命中处理）：${String(e)}`);
+      return null;
+    }
+  },
+
   // ---- v0.9.39 模拟台账（paper，不连券商）----------------------------------
 
   /** 建单：订单行 + submit 事件同一事务写入（保证「有单必有流水」） */

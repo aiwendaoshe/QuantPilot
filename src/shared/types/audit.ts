@@ -68,8 +68,22 @@ export interface PoolInfo {
   note: string;
 }
 
-/** 计算类型：区分回测 / 样本外 / 参数敏感度 / 信号冻结 / 每日日常化（v0.9.42） */
-export type RunKind = 'backtest' | 'walkforward' | 'paramRobustness' | 'journal' | 'screening' | 'paperDaily';
+/**
+ * 计算类型：区分回测 / 样本外 / 参数敏感度 / 信号冻结 / 每日日常化 / 就绪探针。
+ *
+ * ★ v0.9.43 把「就绪探针」从 backtest 里拆成独立 kind，一举两得：
+ *   ① 探针留痕能被自己的缓存按 kind 精确命中（不必靠 summary_json 里的 probe:true 做 LIKE 匹配，那种匹配又脏又易碎）；
+ *   ② 「用户自己跑的回测」与「软件为自检跑的回测」在留痕里不再是同一种东西 —— 混在一起时，
+ *      「最近一次回测」到底是谁跑的，只能靠翻 JSON 才知道。
+ */
+export type RunKind =
+  | 'backtest'
+  | 'walkforward'
+  | 'paramRobustness'
+  | 'journal'
+  | 'screening'
+  | 'paperDaily'
+  | 'readinessProbe';
 
 /** run_log 一行（即一次可复现的计算留痕） */
 export interface RunLogRow {
@@ -105,6 +119,39 @@ export interface ReadinessItem {
   evidence: string;
 }
 
+/**
+ * 探针缓存状态（v0.9.43）
+ *
+ * 探针本身是「跑一次 120 只 × 120 日的完整小回测」，代价 30~60 秒。
+ * 但它的**输入**只有三样：策略参数、数据版本、软件版本 —— 三者都没变，
+ * 重跑一次的结果必然相同，重跑就只是让用户白等。
+ *
+ * 于是把这三样做成缓存键，命中就直接复用库里的真实留痕。
+ * ★ 缓存里存的是「当时真的跑过」这件事，不是伪造的通过结论：
+ *   跑失败不写留痕 → 失败永远命中不了 → 不会出现「缓存说通过、其实没跑过」。
+ */
+export interface ProbeCacheInfo {
+  /** 三键是否命中（= 库里已有同一组输入的真实探针留痕） */
+  available: boolean;
+  /** 命中时那条留痕的时间；未命中为 null */
+  verifiedAt: string | null;
+  /** 距今天然小时数（未命中为 null）；用来在界面上说清「这个结论有多旧」 */
+  ageHours: number | null;
+  /** 当前输入的配置指纹（16 位 sha1） */
+  configHash: string;
+  /** 当前数据版本串（bars:日期/根数|pool:上限） */
+  dataVersion: string;
+  appVersion: string;
+  /** 命中时：那条留痕当时跑在哪个线程 */
+  via: 'worker' | 'main' | null;
+  /** 命中时：那次跑的订单数 / 事件重放自校验结果 */
+  orders: number;
+  replayConsistent: boolean | null;
+}
+
+/** 后台预跑状态（v0.9.43）：让「已经在后台算了」成为可见事实，而不是突然变快说不清原因 */
+export type ProbeWarmState = 'idle' | 'running' | 'done' | 'failed';
+
 export interface ReadinessReport {
   checkedAt: string;
   /** 是否具备进入动态测试的条件（= 无任何 fail） */
@@ -120,5 +167,11 @@ export interface ReadinessReport {
    * `null` = 本次会话还没跑过探针。
    */
   probeVia?: 'worker' | 'main' | null;
+  /** v0.9.43：本次探针结果从哪来 —— `cache` 命中旧留痕（秒出）/ `fresh` 现场重算 / `null` 本次没跑 */
+  probeHit?: 'cache' | 'fresh' | null;
+  /** v0.9.43：缓存三键的现状（每次自检都现算，供界面提前告知「点下去会快」） */
+  probeCache?: ProbeCacheInfo | null;
+  /** v0.9.43：后台预热状态 */
+  probeWarm?: ProbeWarmState;
   note: string;
 }

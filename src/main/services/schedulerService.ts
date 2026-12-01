@@ -4,6 +4,7 @@ import log from 'electron-log';
 import { strategyService } from './strategyService';
 import { signalJournalService } from './signalJournalService';
 import { paperDailyService } from './paperDailyService';
+import { readinessService } from './readinessService';
 import {
   DEFAULT_SCHEDULER,
   normalizeScheduler,
@@ -96,6 +97,15 @@ export const schedulerService = {
         log.error('[scheduler] 日常化流水线异常', e);
       }
     }
+
+    /**
+     * v0.9.43 顺手把探针缓存焐热。
+     * 定时选股跑完后，当日的策略参数与数据版本都已落定 —— 这正是探针输入最"新"的时刻。
+     * 用 recheck 是为了让「本次会话早先已经 done」的状态也能被重新评估：
+     * 数据版本一变缓存键就变，warm 内部会自己判断该不该真跑，不必在这里重复一遍判据。
+     * 延迟 5 秒，避免和刚结束的选股抢 CPU。
+     */
+    readinessService.warm({ delayMs: 5_000, recheck: true });
 
     if (cfg.notifyDesktop && typeof Notification !== 'undefined') {
       const top1 = signals[0];

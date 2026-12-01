@@ -9,7 +9,13 @@ import { runBacktest } from '../../../strategy/backtest';
 import { MaBullish } from '../../../strategy/MaBullish';
 import { getAppInfo } from '../appInfo';
 import type { BacktestResult } from '../../shared/types/backtest';
-import type { ReadinessItem, ReadinessReport } from '../../shared/types/audit';
+import type {
+  ConfigSnapshot,
+  ProbeCacheInfo,
+  ProbeWarmState,
+  ReadinessItem,
+  ReadinessReport,
+} from '../../shared/types/audit';
 
 /**
  * 动态测试就绪自检（v0.9.40）
@@ -35,6 +41,32 @@ const FRESH_DAYS_WARN = 14;
  * 否则「已经不卡了」和「其实还在主进程卡着」从界面上看不出区别。
  */
 let lastProbeVia: 'worker' | 'main' | null = null;
+
+/**
+ * v0.9.43 探针缓存与后台预跑的三个模块级状态。
+ *
+ * ★ 为什么要放在模块级而不是随报告走：
+ *   一次探针可能是「用户在界面上点出来的」，也可能是「启动 20 秒后后台自己跑的」。
+ *   后者的进度必须能被前者的渲染进程读到 —— 于是它只能是进程级的共享状态。
+ */
+/** 本次探针结果从哪来：cache=命中旧留痕（秒出）/ fresh=现场重算 */
+let lastProbeHit: 'cache' | 'fresh' | null = null;
+/** 后台预跑进度；`done` 表示「同一组输入的留痕已在库里」 */
+let probeWarm: ProbeWarmState = 'idle';
+/** 排期中的预跑定时器（同一时刻只允许一个排期） */
+let warmTimer: ReturnType<typeof setTimeout> | null = null;
+/** 在途探针：后台预跑与用户点击撞车时复用同一个 Promise，绝不并起两个 Worker */
+let inflight: Promise<ReadinessReport> | null = null;
+
+/** 留痕摘要解析（库里存的是 stableStringify 过的 JSON，坏数据按空对象处理，不抛） */
+function parseSummary(json: string): Record<string, unknown> {
+  try {
+    const o = JSON.parse(json) as unknown;
+    return o && typeof o === 'object' && !Array.isArray(o) ? (o as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
 
 function daysBetween(a: string, b: string): number {
   const ta = Date.parse(`${a}T00:00:00Z`);
@@ -116,7 +148,14 @@ function probePool(): { ok: boolean; detail: string; pointInTime: boolean; bucke
   }
 }
 
-function check(): ReadinessReport {
+/**
+ * 九条判据现算一次。
+ *
+ * `precomputedKey`：probe 路径已经算过的三键，传进来避免 getStatus() 被重复执行
+ * （那个 COUNT(*) 在本机是 744ms 级别的开销，见 probeCacheInfo 的注释）。
+ * 从 IPC 直接调 check() 时不需要传，函数自己算。
+ */
+function check(precomputedKey?: ProbeKey): ReadinessReport {
   const items: ReadinessItem[] = [];
   const add = (it: ReadinessItem): void => {
     items.push(it);
@@ -173,26 +212,28 @@ function check(): ReadinessReport {
     });
   }
 
-  /* R4 最近一次回测的订单台账可复算（事件重放能还原每张订单） */
+  /* R4 最近一次回测/探针的订单台账可复算（事件重放能还原每张订单） */
   {
-    const logs = dataService.runLogs(20, 'backtest');
-    const latest = logs[0];
-    let summary: Record<string, unknown> = {};
-    try {
-      summary = latest ? (JSON.parse(latest.summaryJson) as Record<string, unknown>) : {};
-    } catch {
-      summary = {};
-    }
+    /**
+     * v0.9.43：探针已拆出独立 kind='readinessProbe'，R4 必须两类都看。
+     * 否则出现荒唐情形：探针刚跑通、留痕清清楚楚，R4 却因「只读 backtest」而判 fail。
+     * 取两类里**最新**的那一条 —— R4 问的是「最近一次台账自校验过没过」，不是「谁跑的」。
+     */
+    const bt = dataService.runLogs(20, 'backtest');
+    const pb = dataService.runLogs(20, 'readinessProbe');
+    const latest = [...bt, ...pb].sort((a, b) => b.id - a.id)[0];
+    const summary = latest ? parseSummary(latest.summaryJson) : {};
     const rc = summary['replayConsistent'];
     const ok = Boolean(latest) && rc === true;
+    const source = latest?.kind === 'readinessProbe' ? '就绪探针' : '回测';
     add({
       id: 'R4',
       title: '回测内部台账可复算（事件重放自校验）',
       status: ok ? 'pass' : 'fail',
       detail: latest
-        ? `最近一次回测留痕：${latest.createdAt}，订单 ${String(summary['orders'] ?? '?')} 张 / 事件 ${String(summary['orderEvents'] ?? '?')} 条，replayConsistent=${String(rc)}`
-        : '库里还没有任何回测留痕（请先跑一次回测，让台账自校验结果落库）',
-      evidence: 'run_log 中 kind=backtest 的最新一条 summary.replayConsistent 必须为 true',
+        ? `最近一次台账自校验来自${source}：${latest.createdAt}，订单 ${String(summary['orders'] ?? '?')} 张 / 事件 ${String(summary['orderEvents'] ?? '?')} 条，replayConsistent=${String(rc)}`
+        : '库里还没有任何回测或探针留痕（请先跑一次回测，或点「现场跑一次回测验证台账」）',
+      evidence: 'run_log 中 kind∈{backtest,readinessProbe} 的最新一条 summary.replayConsistent 必须为 true',
     });
   }
 
@@ -304,9 +345,14 @@ function check(): ReadinessReport {
     blockers,
     warns,
     probeVia: lastProbeVia,
+    probeHit: lastProbeHit,
+    probeCache: probeCacheInfo(precomputedKey),
+    probeWarm,
     note:
       '判定规则：任一项 fail 即「不具备动态测试条件」，warn 不阻断但需知情。'
       + '本自检只读本机库，不联网、不下单、不产生买卖建议。'
+      + '探针结果按「配置指纹 + 数据版本 + 软件版本」三键缓存：三键任一变化都会自动重算，'
+      + '缓存里存的是「当时真的跑过」的留痕，跑失败不留痕所以不会误命中。'
       + '源码级不变量（回测与实盘共用同一排序键、每笔买入前必过闸门）由 _smoke/verify-readiness-v0940.mjs 断言，'
       + '不在本页重复「自证」。',
   };
@@ -314,19 +360,106 @@ function check(): ReadinessReport {
   return report;
 }
 
-export const readinessService = { check, probe };
-
 /** 探针固定口径（主进程兜底与 Worker 两条路径共用，杜绝「换线程就换算法」） */
 const PROBE_POOL_LIMIT = 120;
 const PROBE_WINDOW_DAYS = 120;
+/** 后台预跑默认延迟：先让窗口亮起来、首屏加载完，再吃 CPU（用户此刻多半在看别的页） */
+const WARM_DELAY_MS = 20_000;
 
-interface ProbeMeta {
-  appVersion: string;
+interface ProbeKey {
+  configHash: string;
   dataVersion: string;
+  appVersion: string;
+}
+
+/**
+ * 探针的完整输入快照（v0.9.43）。
+ *
+ * ★ 这个函数是「缓存键」与「实际计算」的**唯一共同来源**。
+ *   以前 hash 在主进程兜底路径里现算一遍、在 Worker 里又按 payload 重建一遍，
+ *   两处只要有一处参数漂移，算出的 hash 就和留痕对不上 —— 表现是缓存永远不命中，
+ *   而「永远不命中」不会报错，只会让人觉得「缓存没生效」于是被忽略掉。
+ *   抽成一个函数后，这条漂移路径从设计上就不存在了。
+ */
+function buildProbeSnapshot(): { snapshot: ConfigSnapshot; snapshotKey: ProbeKey } {
+  const st = dataService.getStatus();
+  const strat = new MaBullish();
+  const appVersion = getAppInfo().version;
+  const dataVersion = dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit });
+  const snapshot = buildConfigSnapshot({
+    configs: [{ id: 'maBullish', enabled: true, params: strat.getConfig().params }],
+    strategyId: 'maBullish',
+    dataVersion,
+    appVersion,
+    selectionMode: 'topN',
+  });
+  return { snapshot, snapshotKey: { configHash: snapshot.hash, dataVersion, appVersion } };
+}
+
+interface CachedProbe {
+  row: { id: number; createdAt: string; summaryJson: string };
+  summary: Record<string, unknown>;
+}
+
+/** 查缓存（纯查询，不计算） */
+function lookupCache(key: ProbeKey): CachedProbe | null {
+  try {
+    const row = dataService.probeCacheFind(key);
+    if (!row) return null;
+    return { row: { id: row.id, createdAt: row.createdAt, summaryJson: row.summaryJson }, summary: parseSummary(row.summaryJson) };
+  } catch (e) {
+    log.warn(`[readiness] 探针缓存查询异常（按未命中处理）：${e instanceof Error ? e.message : String(e)}`);
+    return null;
+  }
+}
+
+/**
+ * 三键的现状（供界面在用户点下去之前就告诉他「这次会快/会慢」）。
+ *
+ * ★ `precomputedKey` 不是可选的性能小技巧，是**必须**的：
+ *   buildProbeSnapshot() 内部要调 dataService.getStatus()，而 getStatus 会对 daily 表做
+ *   `COUNT(*)`（本机 390 万行实测 744ms）。一次探针若把它算三遍，光算键就烧掉 2.2 秒 ——
+ *   缓存省下的时间会被自己吃掉，变成「加了缓存但还是慢」这种最难查的假优化。
+ *   所以 probe 路径把算好的 key 传进来，只算一次。
+ */
+function probeCacheInfo(precomputedKey?: ProbeKey): ProbeCacheInfo | null {
+  try {
+    const snapshotKey = precomputedKey ?? buildProbeSnapshot().snapshotKey;
+    const hit = lookupCache(snapshotKey);
+    if (!hit) {
+      return {
+        available: false,
+        verifiedAt: null,
+        ageHours: null,
+        ...snapshotKey,
+        via: null,
+        orders: 0,
+        replayConsistent: null,
+      };
+    }
+    const t = Date.parse(hit.row.createdAt);
+    const ageHours = Number.isFinite(t)
+      ? Math.round(((Date.now() - t) / 3600000) * 10) / 10
+      : null;
+    const via = hit.summary['probeVia'];
+    const rc = hit.summary['replayConsistent'];
+    return {
+      available: true,
+      verifiedAt: hit.row.createdAt,
+      ageHours,
+      ...snapshotKey,
+      via: via === 'worker' || via === 'main' ? via : null,
+      orders: Number(hit.summary['orders']) || 0,
+      replayConsistent: typeof rc === 'boolean' ? rc : null,
+    };
+  } catch (e) {
+    log.warn(`[readiness] 探针缓存状态读取失败：${e instanceof Error ? e.message : String(e)}`);
+    return null;
+  }
 }
 
 /** 主进程兜底路径：与 Worker 内 handleReadinessProbe 同一口径，仅在 Worker 不可用/超时/报错时使用 */
-function runProbeInMain(meta: ProbeMeta): BacktestResult | null {
+function runProbeInMain(snapshot: ConfigSnapshot): BacktestResult | null {
   const db = dataService.limitUpScanDb();
   const loaded = loadBacktestPoolWithInfo(db as never, PROBE_POOL_LIMIT);
   const dates = [...new Set(loaded.pool.flatMap((s) => s.bars.map((b) => b.date)))].sort();
@@ -350,38 +483,73 @@ function runProbeInMain(meta: ProbeMeta): BacktestResult | null {
     maxPositions: 6,
     maxVolumePct: 0.05,
   };
-  const configSnapshot = buildConfigSnapshot({
-    configs: [{ id: 'maBullish', enabled: true, params: strat.getConfig().params }],
-    strategyId: 'maBullish',
-    dataVersion: meta.dataVersion,
-    appVersion: meta.appVersion,
-    selectionMode: 'topN',
-  });
   return runBacktest(strat, loaded.pool, options, { startDate, endDate }, {
-    configSnapshot,
+    configSnapshot: snapshot,
     poolInfo: loaded.info,
   });
 }
 
 /**
- * 现场探针（v0.9.40 起，v0.9.41 下放 Worker）：在真实池上跑**一次小而完整的回测**，
+ * 现场探针（v0.9.40 起，v0.9.41 下放 Worker，v0.9.43 加缓存）：在真实池上跑**一次小而完整的回测**，
  * 用它的订单台账自校验结果去满足 R4，然后重新自检。
  *
  * 为什么要有这一步：R4 的判据是「事件重放能还原每张订单」。如果只让用户「自己去跑一次回测」，
  * 自检就会长期停在 fail，等于把举证责任推回去。这里主动跑一次，跑完把**真实留痕**写进 run_log，
  * R4 才有资格转 pass。**跑失败就如实失败，绝不为了让自检变绿写假留痕。**
  *
- * v0.9.41 的改进：优先交给 Worker 计算线程（不再阻塞主进程 30~60 秒）；
- * Worker 不可用 / 超时 / 报错时回退主进程同步计算，功能不因线程失联而不可用 ——
- * 但回退这件事会写进留痕（`probeVia`），不让「偷偷在主进程跑了」变成不可见事实。
+ * v0.9.41：优先交给 Worker 计算线程（不再阻塞主进程 30~60 秒）；
+ * Worker 不可用 / 超时 / 报错时回退主进程同步计算 —— 但回退会写进留痕（`probeVia`），
+ * 不让「偷偷在主进程跑了」成为不可见事实。
+ *
+ * v0.9.43：探针的输入只有三样（策略参数 / 数据版本 / 软件版本），三样都没变时重跑，
+ * 结果必然与上次相同 —— 那 30~60 秒纯属白等。于是把三样做成缓存键，命中直接复用库里
+ * 那条**真的跑过**的留痕。`force:true` 可强制重算（想复核缓存是否还成立时用）。
+ *
+ * ★ 缓存的诚实边界：
+ *   ① 跑失败不写留痕 → 失败永远命中不了 → 不存在「缓存说通过、其实从没跑过」；
+ *   ② 留痕里 replayConsistent 若为 false，那也是**真的跑出来 false**，缓存它只是更快的诚实失败；
+ *   ③ appVersion 进缓存键：引擎行为随版本变，旧版本的结论不给新版本背书。
  */
-async function probe(): Promise<ReadinessReport> {
+async function probe(opts?: { force?: boolean }): Promise<ReadinessReport> {
+  // 在途复用：后台预跑与用户点击撞车时共用同一份结果，绝不并起两个 Worker 抢 CPU
+  if (inflight) {
+    log.info('[readiness] 探针已有计算在途，复用同一份在途结果（不重复起 Worker）');
+    return inflight;
+  }
+  const p = probeInner(opts).finally(() => {
+    inflight = null;
+  });
+  inflight = p;
+  return p;
+}
+
+async function probeInner(opts?: { force?: boolean }): Promise<ReadinessReport> {
+  lastProbeHit = null;
+  /**
+   * 三键只算一次，后续所有 check() 复用它。
+   * 放在 try 外面是为了让 catch 之后的兜底 check() 也能用上 —— 否则异常路径又要多算一次 getStatus()。
+   */
+  let key: ProbeKey | undefined;
   try {
-    const st = dataService.getStatus();
-    const meta: ProbeMeta = {
-      dataVersion: dataVersionOf({ barTo: st.barTo, barCount: st.barCount, poolLimit: st.poolLimit }),
-      appVersion: getAppInfo().version,
-    };
+    const { snapshot, snapshotKey } = buildProbeSnapshot();
+    key = snapshotKey;
+
+    if (opts?.force !== true) {
+      const hit = lookupCache(snapshotKey);
+      if (hit) {
+        lastProbeHit = 'cache';
+        const via = hit.summary['probeVia'];
+        lastProbeVia = via === 'worker' || via === 'main' ? via : null;
+        log.info(
+          `[readiness] probe 命中缓存（留痕 #${hit.row.id} @ ${hit.row.createdAt}），跳过重算 —— `
+          + `同一组「参数 + 数据版本 ${snapshotKey.dataVersion} + 软件版本 ${snapshotKey.appVersion}」已验过`,
+        );
+        return check(snapshotKey);
+      }
+      log.info('[readiness] probe 未命中缓存（该输入组合首次验证，或软件版本/数据已变），开始现算');
+    } else {
+      log.info('[readiness] probe 强制重算（忽略缓存）');
+    }
 
     let out: BacktestResult | null = null;
     lastProbeVia = null;
@@ -391,8 +559,8 @@ async function probe(): Promise<ReadinessReport> {
       dbPath: dataService.dbPath(),
       limit: PROBE_POOL_LIMIT,
       recentDays: PROBE_WINDOW_DAYS,
-      appVersion: meta.appVersion,
-      dataVersion: meta.dataVersion,
+      appVersion: snapshotKey.appVersion,
+      dataVersion: snapshotKey.dataVersion,
     });
     if (res && res.ok === true && res.kind === 'readinessProbe') {
       out = res.result;
@@ -401,12 +569,25 @@ async function probe(): Promise<ReadinessReport> {
 
     if (!out) {
       log.warn('[readiness] probe 在 Worker 侧未取到结果，回退主进程同步计算（会短暂阻塞窗口事件）');
-      out = runProbeInMain(meta);
+      out = runProbeInMain(snapshot);
       lastProbeVia = 'main';
     }
-    if (!out) return check();
+    if (!out) return check(key);
 
-    persistRunLog('backtest', out.configSnapshot, 'maBullish', {
+    /**
+     * ★ 留痕一律用**本地算出的 snapshot** 写，不用 out.configSnapshot。
+     *   原因：缓存键是我这边算出来的 hash，如果留痕里存的是另一份 hash（Worker 侧重建的），
+     *   下次查缓存永远对不上 → 缓存静默失效。这里宁可保证「键自洽」，
+     *   同时把「Worker 侧算出了一份不同的 hash」当作异常大声报出来（这才是真问题）。
+     */
+    if (out.configSnapshot && out.configSnapshot.hash !== snapshot.hash) {
+      log.warn(
+        `[readiness] ⚠ Worker 侧配置指纹与本进程不一致（worker=${out.configSnapshot.hash} / main=${snapshot.hash}），`
+        + '留痕按本进程口径写入；出现此日志说明两侧参数来源已漂移，需排查。',
+      );
+    }
+
+    persistRunLog('readinessProbe', snapshot, 'maBullish', {
       startDate: out.startDate,
       endDate: out.endDate,
       totalTrades: out.totalTrades,
@@ -427,9 +608,12 @@ async function probe(): Promise<ReadinessReport> {
       poolPointInTime: out.poolInfo?.pointInTime ?? null,
       poolStrata: out.poolInfo?.strata ?? null,
       probe: true,
-      /** v0.9.41：本次探针跑在哪个线程（worker = 不阻塞主进程；main = 兜底路径） */
+      /** 本次探针跑在哪个线程（worker = 不阻塞主进程；main = 兜底路径） */
       probeVia: lastProbeVia,
+      /** v0.9.43：缓存键三元组，方便事后核对「这条留痕对应哪组输入」 */
+      cacheKey: snapshotKey,
     });
+    lastProbeHit = 'fresh';
     log.info(
       `[readiness] probe 完成（${lastProbeVia}）：区间 ${out.startDate}~${out.endDate} / `
       + `订单 ${out.orderBook?.orders.length ?? 0} 张 / 自校验 ${out.orderBook?.replayConsistent ? '通过' : '未通过'}`,
@@ -437,5 +621,69 @@ async function probe(): Promise<ReadinessReport> {
   } catch (e) {
     log.warn('[readiness] probe 失败（如实记录，不伪造通过）:', e instanceof Error ? e.message : String(e));
   }
-  return check();
+  return check(key);
 }
+
+/**
+ * 后台预跑（v0.9.43）：在用户还没点「现场验证」之前，就把探针跑掉。
+ *
+ * 三条设计约束：
+ *  ① **不抢首屏**：默认延迟 20 秒，等窗口亮、首屏请求都发完了才开始；
+ *  ② **不重复劳动**：同一组输入的留痕已在库里就直接跳过，连 Worker 都不起；
+ *  ③ **不钉住进程**：定时器 unref，托盘退出时不该被一个预热任务拖住。
+ *
+ * 触发时机：应用启动后（main.ts）、定时选股跑完（数据可能刚更新，键变了自然会重算）。
+ * 失败只记日志 —— 预热失败的唯一后果是「用户点的时候要等 30~60 秒」，与没有这个功能时一样。
+ */
+function warm(opts?: { delayMs?: number; recheck?: boolean }): { scheduled: boolean; state: ProbeWarmState } {
+  if (!opts?.recheck && (probeWarm === 'running' || probeWarm === 'done')) {
+    return { scheduled: false, state: probeWarm };
+  }
+  if (warmTimer) return { scheduled: false, state: probeWarm };
+  if (inflight && !opts?.recheck) return { scheduled: false, state: probeWarm };
+
+  const delay = Math.max(0, opts?.delayMs ?? WARM_DELAY_MS);
+  log.info(`[readiness] 后台预跑已排期：${delay}ms 后开始（若缓存已可用则直接跳过）`);
+  warmTimer = setTimeout(() => {
+    warmTimer = null;
+    void (async () => {
+      probeWarm = 'running';
+      try {
+        /**
+         * ★ 这里**不**自己做缓存预检，直接交给 probe()。
+         *   理由：probe() 本来就要查缓存，预检等于把同一件事做两遍 ——
+         *   而「查缓存」需要先算三键，三键要调 getStatus()（本机 744ms）。
+         *   多一次预检就是白烧 744ms。命中与否由 probe 自己判定，这里只读结论。
+         */
+        await probe({ force: false });
+        probeWarm = 'done';
+        const hit = lastProbeHit;
+        log.info(
+          hit === 'cache'
+            ? '[readiness] 后台预跑结束：缓存已可用（本次未真跑，只做了一次键查询）'
+            : '[readiness] 后台预跑完成（结果已留痕，用户点「现场验证」将秒出）',
+        );
+      } catch (e) {
+        probeWarm = 'failed';
+        log.warn('[readiness] 后台预跑失败（不影响使用，点击时仍会现算）:', e instanceof Error ? e.message : String(e));
+      }
+    })();
+  }, delay);
+  // 让定时器不阻止进程退出：托盘场景下窗口全关但进程可能还在，预热任务不该成为退出阻碍
+  const t = warmTimer as unknown as { unref?: () => void };
+  t.unref?.();
+  return { scheduled: true, state: probeWarm };
+}
+
+/** 预热与在途状态（IPC 只读查询，供界面显示「后台正在算」而不是干等） */
+function state(): { warm: ProbeWarmState; inflight: boolean; pendingWarm: boolean; via: 'worker' | 'main' | null; hit: 'cache' | 'fresh' | null } {
+  return {
+    warm: probeWarm,
+    inflight: inflight !== null,
+    pendingWarm: warmTimer !== null,
+    via: lastProbeVia,
+    hit: lastProbeHit,
+  };
+}
+
+export const readinessService = { check, probe, warm, state };
