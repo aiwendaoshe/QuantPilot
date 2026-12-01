@@ -47,6 +47,7 @@ onUnmounted(() => offNavigate?.());
         <RouterLink to="/paramrobustness" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">参数稳健性</RouterLink>
         <RouterLink to="/health" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">健康度</RouterLink>
         <RouterLink to="/journal" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">信号复盘</RouterLink>
+        <RouterLink to="/entry-check" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">入场体检</RouterLink>
         <RouterLink to="/settings" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">设置</RouterLink>
         <RouterLink to="/stock/sh.600000" class="px-3 py-1.5 rounded-lg hover:bg-panel2" active-class="bg-panel2 text-accent">个股</RouterLink>
       </nav>

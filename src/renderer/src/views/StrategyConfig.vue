@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useStockStore } from '../stores/stockStore';
-import type { StrategyConfig, ParamValue } from '@shared/types/strategy';
+import type { StrategyConfig, ParamValue, ParamField } from '@shared/types/strategy';
 import type { SignalType } from '@shared/types/signal';
+import { formatParamIssues, validateAllConfigs } from '@shared/strategyParamRules';
 
 const store = useStockStore();
 
@@ -87,6 +88,11 @@ onMounted(async () => {
 
 async function save(): Promise<void> {
   if (saveState.value === 'saving') return; // 防连点重复写盘
+  if (configIssues.value.length) {
+    saveError.value = `参数不合法：${configIssueText.value}`;
+    saveState.value = 'error';
+    return;
+  }
   saveState.value = 'saving';
   saveError.value = '';
   try {
@@ -111,6 +117,49 @@ function setParam(id: string, key: string, value: ParamValue): void {
   if (!draft[id]) draft[id] = { enabled: true, params: {} as Record<string, ParamValue> };
   draft[id].params[key] = value;
 }
+
+/** 配置页只渲染「当前版本真正生效」的参数；死参数保留在存储里兼容旧配置，但不再误导用户去调 */
+function effectiveFields(fields: ParamField[] | undefined): ParamField[] {
+  return (fields ?? []).filter((f) => f.effective !== false);
+}
+
+/**
+ * 显示值转换：percent 存小数/显示百分数；yi 存元/显示亿元。
+ * 注意存储与算法永远用原始值，这里只影响输入框里的数字。
+ */
+function displayValue(raw: ParamValue | undefined, field: ParamField): number | string {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return '';
+  if (field.display === 'percent') return Math.round(n * 1000) / 10;
+  if (field.display === 'yi') return Math.round(n / 1e6) / 100;
+  return n;
+}
+
+/** 输入值反向转回存储值；空输入返回 NaN，交给校验层拦下，杜绝 Number('')===0 静默生效 */
+function parseInput(raw: string, field: ParamField): ParamValue {
+  if (raw.trim() === '') return Number.NaN;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return Number.NaN;
+  if (field.display === 'percent') return Math.round((n / 100) * 1e6) / 1e6;
+  if (field.display === 'yi') return Math.round(n * 1e8);
+  return n;
+}
+
+/** 显示步长同步换算，避免百分比字段还按 0.01 步进 */
+function displayStep(field: ParamField): number {
+  if (field.display === 'percent') return Math.max(0.1, Math.round((field.step ?? 0.01) * 1000) / 10);
+  if (field.display === 'yi') return Math.max(0.01, Math.round((field.step ?? 1e7) / 1e8) / 100);
+  return field.step ?? 1;
+}
+
+/** 前端实时校验：与主进程共用同一套纯函数，保存前就把矛盾参数拦下 */
+const configIssues = computed(() =>
+  validateAllConfigs(
+    draftConfigs(),
+    store.strategies.map((s) => ({ id: s.id, name: s.name, type: s.type, description: s.description, defaultParams: s.defaultParams, paramSchema: s.paramSchema })),
+  ),
+);
+const configIssueText = computed(() => formatParamIssues(configIssues.value));
 
 /**
  * 应用组合预设：一键切换各策略启用开关（不动参数），立即落库生效。
@@ -143,7 +192,9 @@ async function applyPreset(id: string): Promise<void> {
     <div class="flex items-center justify-between mb-4">
       <div>
         <h1 class="text-xl font-bold">策略配置</h1>
-        <p class="text-xs text-gray-500 mt-0.5">调整各策略阈值 / 窗口期，保存后下次选股与回测自动生效。</p>
+        <p class="text-xs text-gray-500 mt-0.5">
+          调整各策略阈值 / 窗口期，保存后下次选股与回测自动生效。参数只是<b class="text-gray-400">技术形态的事后定义</b>，不是收益预测。
+        </p>
       </div>
       <div class="flex flex-col items-end gap-1">
         <button
@@ -169,6 +220,24 @@ async function applyPreset(id: string): Promise<void> {
         <span v-if="saveState === 'saved'" class="text-[11px] text-bull">已写入本地配置，下次选股/回测/个股信号立即生效</span>
         <span v-if="saveState === 'error'" class="text-[11px] text-bear">保存失败：{{ saveError }}</span>
       </div>
+    </div>
+
+    <!-- v0.9.35 诚实护栏：配置页此前是唯一没有免责声明的页面 -->
+    <div class="mb-4 rounded-xl border border-amber-500/40 bg-amber-500/5 px-4 py-3 text-[11px] text-gray-400 leading-relaxed">
+      <div class="text-amber-400 font-semibold mb-1">⚠ 参数口径与边界（请先读）</div>
+      <ul class="list-disc pl-5 space-y-0.5">
+        <li>这些阈值是<b class="text-gray-300">事后定义的技术形态规则</b>，不是「能选出会涨股票」的公式；<b class="text-gray-300">不预测未来走势，不构成投资建议</b>。</li>
+        <li>在同一批历史行情上把参数调到「好看」＝数据窥探 / 参数过拟合，样本外几乎必然失效；三组预设只用于观察结论是否随配置漂移，不是最优参数。</li>
+        <li>持仓天数不在此页设置，由<b class="text-gray-300">回测页</b>控制；标注「数据占位」的参数当前版本不参与选股，已从本页隐藏。</li>
+        <li>评分是统一的 <b class="text-gray-300">7 因子技术形态完备度（0–100）</b>，不是收益率、胜率或买入信号。</li>
+      </ul>
+    </div>
+
+    <div
+      v-if="configIssues.length"
+      class="mb-4 rounded-lg border border-bear/50 bg-bear/10 px-3 py-2 text-xs text-bear"
+    >
+      参数校验未通过（已阻止保存）：{{ configIssueText }}
     </div>
 
     <!-- 组合预设：一键切换启用开关（不动参数） -->
@@ -236,16 +305,23 @@ async function applyPreset(id: string): Promise<void> {
         </div>
 
         <div class="grid grid-cols-2 gap-x-4 gap-y-2">
-          <div v-for="f in item.meta.paramSchema" :key="f.key" class="flex flex-col gap-1">
-            <span class="text-[11px] text-gray-500">{{ f.label }}</span>
+          <div v-for="f in effectiveFields(item.meta.paramSchema)" :key="f.key" class="flex flex-col gap-1">
+            <span class="text-[11px] text-gray-500 flex items-center gap-1">
+              {{ f.label }}
+              <span
+                v-if="f.help"
+                :title="f.help"
+                class="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full border border-gray-600 text-[9px] text-gray-400 cursor-help shrink-0"
+              >?</span>
+            </span>
             <input
               v-if="f.type === 'number'"
               type="number"
-              :min="f.min"
-              :max="f.max"
-              :step="f.step ?? 1"
-              :value="(item.cfg.params[f.key] as number)"
-              @input="setParam(item.meta.id, f.key, Number(($event.target as HTMLInputElement).value))"
+              :min="f.display === 'percent' ? (f.min ?? 0) * 100 : f.display === 'yi' ? (f.min ?? 0) / 1e8 : f.min"
+              :max="f.display === 'percent' ? (f.max ?? 0) * 100 : f.display === 'yi' ? (f.max ?? 0) / 1e8 : f.max"
+              :step="displayStep(f)"
+              :value="displayValue(item.cfg.params[f.key], f)"
+              @input="setParam(item.meta.id, f.key, parseInput(($event.target as HTMLInputElement).value, f))"
               class="bg-panel border border-edge rounded px-2 py-1 text-sm text-gray-200 focus:border-accent outline-none"
             />
             <select

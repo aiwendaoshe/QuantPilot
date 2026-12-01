@@ -2,7 +2,7 @@ import type { DailyBar, StockMeta } from '../src/shared/types/stock';
 import type { Signal } from '../src/shared/types/signal';
 import type { StrategyMeta } from '../src/shared/types/strategy';
 import { StrategyBase } from './StrategyBase';
-import { maSeries, sma, lastDefined, slopeUp } from './indicators';
+import { maSeries, lastDefined, slopeUp, volumeRatio } from './indicators';
 import { computeBreakdown, weightedScore } from './scoring';
 
 /**
@@ -22,21 +22,21 @@ export class MaVolume extends StrategyBase {
       maMid: 10,
       maLong: 20,
       maXL: 60,
-      volMult: 1.6,
+      volMult: 1.5,
       holdDays: 16,
       // 移动止盈（数据占位，出场逻辑后续实现）：收盘跌破 trailHalfMa 减半仓，跌破 trailClearMa 清仓
       trailHalfMa: 10,
       trailClearMa: 20,
     },
     paramSchema: [
-      { key: 'maShort', label: '短期均线', type: 'number', default: 5, min: 3, max: 20, step: 1 },
-      { key: 'maMid', label: '中期均线', type: 'number', default: 10, min: 5, max: 30, step: 1 },
-      { key: 'maLong', label: '长期均线', type: 'number', default: 20, min: 10, max: 60, step: 1 },
-      { key: 'maXL', label: '超长均线', type: 'number', default: 60, min: 30, max: 120, step: 1 },
-      { key: 'volMult', label: '量能倍数', type: 'number', default: 1.6, min: 1, max: 3, step: 0.1 },
-      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 16, min: 1, max: 30, step: 1 },
-      { key: 'trailHalfMa', label: '止盈减半仓MA', type: 'number', default: 10, min: 5, max: 60, step: 1 },
-      { key: 'trailClearMa', label: '清仓MA', type: 'number', default: 20, min: 10, max: 120, step: 1 },
+      { key: 'maShort', label: '短期均线', type: 'number', default: 5, min: 3, max: 20, step: 1, help: 'SMA 交易日数，默认 5＝一周；须严格小于中期均线，否则多头排列不成立。' },
+      { key: 'maMid', label: '中期均线', type: 'number', default: 10, min: 5, max: 30, step: 1, help: 'SMA 交易日数，默认 10≈两周，位于短期与长期均线之间。' },
+      { key: 'maLong', label: '长期均线', type: 'number', default: 20, min: 10, max: 60, step: 1, help: 'SMA 交易日数，默认 20≈一月；同时要求收盘价站上该线。' },
+      { key: 'maXL', label: '超长均线', type: 'number', default: 60, min: 30, max: 120, step: 1, help: 'SMA 交易日数，默认 60≈一季；K 线不足 maXL+1 根不出信号。' },
+      { key: 'volMult', label: '量能倍数(倍)', type: 'number', default: 1.5, min: 1, max: 3, step: 0.1, help: '今日成交量 ÷ 前 5 日均量（不含当日），≥ 该值才算放量突破。全策略统一口径 1.5，经验阈值而非最优解。' },
+      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 16, min: 1, max: 30, step: 1, effective: false, help: '数据占位：持仓天数由回测页控制，本项不参与选股。' },
+      { key: 'trailHalfMa', label: '止盈减半仓MA', type: 'number', default: 10, min: 5, max: 60, step: 1, effective: false, help: '数据占位：卖出逻辑未实现，本项不参与选股。' },
+      { key: 'trailClearMa', label: '清仓MA', type: 'number', default: 20, min: 10, max: 120, step: 1, effective: false, help: '数据占位：卖出逻辑未实现，本项不参与选股。' },
     ],
   };
 
@@ -60,9 +60,9 @@ export class MaVolume extends StrategyBase {
       Number(slopeUp(maM)) +
       Number(slopeUp(maL)) +
       Number(slopeUp(maX));
-    const volMa5 = lastDefined(sma(bars.map((b) => b.volume), 5)) ?? 0;
+    // v0.9.35 口径统一：分母为前 5 日均量（不含当日），与 TrendFollower / 7因子评分一致
     const last = bars[n - 1];
-    const volRatio = volMa5 > 0 ? last.volume / volMa5 : 0;
+    const volRatio = volumeRatio(bars, 5);
     if (!(bull && volRatio >= p('volMult', 1.5) && last.close > l)) return null;
 
     const breakdown = computeBreakdown(bars, { patternBonus: 15, sectorChangePct: meta.sectorChangePct });

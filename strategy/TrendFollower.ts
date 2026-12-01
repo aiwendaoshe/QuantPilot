@@ -24,7 +24,7 @@ export class TrendFollower extends StrategyBase {
       maMid: 10,
       maLong: 20,
       maXL: 60,
-      volMult: 1.4,
+      volMult: 1.5,
       adxMin: 30,
       holdDays: 18,
       // 移动止盈（数据占位，出场逻辑后续实现）：收盘跌破 trailHalfMa 减半仓，跌破 trailClearMa 清仓
@@ -32,15 +32,15 @@ export class TrendFollower extends StrategyBase {
       trailClearMa: 20,
     },
     paramSchema: [
-      { key: 'maShort', label: '短期均线', type: 'number', default: 5, min: 3, max: 20, step: 1 },
-      { key: 'maMid', label: '中期均线', type: 'number', default: 10, min: 5, max: 30, step: 1 },
-      { key: 'maLong', label: '长期均线', type: 'number', default: 20, min: 10, max: 60, step: 1 },
-      { key: 'maXL', label: '超长均线', type: 'number', default: 60, min: 30, max: 120, step: 1 },
-      { key: 'volMult', label: '量能倍数', type: 'number', default: 1.2, min: 1, max: 3, step: 0.1 },
-      { key: 'adxMin', label: 'ADX 阈值', type: 'number', default: 30, min: 15, max: 50, step: 1 },
-      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 18, min: 1, max: 60, step: 1 },
-      { key: 'trailHalfMa', label: '止盈减半仓MA', type: 'number', default: 10, min: 5, max: 60, step: 1 },
-      { key: 'trailClearMa', label: '清仓MA', type: 'number', default: 20, min: 10, max: 120, step: 1 },
+      { key: 'maShort', label: '短期均线', type: 'number', default: 5, min: 3, max: 20, step: 1, help: 'SMA 交易日数，默认 5；日线多头排列判定的最快线。' },
+      { key: 'maMid', label: '中期均线', type: 'number', default: 10, min: 5, max: 30, step: 1, help: 'SMA 交易日数，默认 10；须严格大于短期均线。' },
+      { key: 'maLong', label: '长期均线', type: 'number', default: 20, min: 10, max: 60, step: 1, help: 'SMA 交易日数，默认 20；同时要求收盘价站上该线且该线向上。' },
+      { key: 'maXL', label: '超长均线', type: 'number', default: 60, min: 30, max: 120, step: 1, help: 'SMA 交易日数，默认 60；K 线不足 maXL+1 根不出信号。' },
+      { key: 'volMult', label: '量能倍数(倍)', type: 'number', default: 1.5, min: 1, max: 3, step: 0.1, help: '今日成交量 ÷ 前 5 日均量（不含当日），≥ 该值才确认放量。全策略统一口径 1.5。' },
+      { key: 'adxMin', label: 'ADX 趋势门槛', type: 'number', default: 30, min: 15, max: 50, step: 1, help: 'DMI 周期固定 14；ADX 大于该值且 +DI>-DI 才通过动量过滤。默认 30 属强趋势门槛，过滤更严但信号更少。' },
+      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 18, min: 1, max: 60, step: 1, effective: false, help: '数据占位：持仓天数由回测页控制，本项不参与选股。' },
+      { key: 'trailHalfMa', label: '止盈减半仓MA', type: 'number', default: 10, min: 5, max: 60, step: 1, effective: false, help: '数据占位：卖出逻辑未实现，本项不参与选股。' },
+      { key: 'trailClearMa', label: '清仓MA', type: 'number', default: 20, min: 10, max: 120, step: 1, effective: false, help: '数据占位：卖出逻辑未实现，本项不参与选股。' },
     ],
   };
 
@@ -78,7 +78,7 @@ export class TrendFollower extends StrategyBase {
 
     const lastBar = bars[n - 1];
     const volRatio = volumeRatio(bars, 5);
-    if (volRatio < this.getParam<number>('volMult', 1.2)) return null;
+    if (volRatio < this.getParam<number>('volMult', 1.5)) return null;
 
     // 价格位置：站上 MA20 且 MA20 向上
     const maL = maSeries(bars, this.getParam<number>('maLong', 20));
@@ -91,7 +91,7 @@ export class TrendFollower extends StrategyBase {
     const minusDI = lastDefined(d.minusDI);
     const adx = lastDefined(d.adx);
     if (plusDI === null || minusDI === null || adx === null) return null;
-    if (!(plusDI > minusDI && adx > this.getParam<number>('adxMin', 25))) return null;
+    if (!(plusDI > minusDI && adx > this.getParam<number>('adxMin', 30))) return null;
 
     // 多周期共振：周线（必选）+ 月线（数据足够时）
     const weekly = this.timeFrameAligned(resampleCalendar(bars, 'week'));

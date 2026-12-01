@@ -49,10 +49,17 @@ export abstract class StrategyBase {
     return this._config;
   }
 
-  /** 读取参数（带默认值兜底，类型安全），公开供回测器等外部调用 */
+  /**
+   * 读取参数（类型安全），公开供回测器等外部调用。
+   * ★ 真源唯一：meta.defaultParams。调用点的字面量兜底只作为类型占位，
+   *   绝不参与取值 —— 历史上 1.2/1.4/1.5/1.6 多套兜底并存导致「界面显示一套、
+   *   算法实际跑另一套」。新代码传 fallback 仅为满足旧签名，值应等于默认参数。
+   */
   getParam<T extends ParamValue>(key: string, fallback: T): T {
     const v = this.ensureConfig().params[key];
-    return (v as T) ?? fallback;
+    if (v !== undefined && v !== null) return v as T;
+    const d = this.meta.defaultParams[key];
+    return (d !== undefined && d !== null ? d : fallback) as T;
   }
 
   getConfig(): StrategyConfig {

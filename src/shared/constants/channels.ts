@@ -47,6 +47,10 @@ export const IPC = {
   JOURNAL_BACKFILL_RECENT: 'journal:backfillRecent',
   /** v0.9.34 配置快照对比（同一批历史日 × 三组预设配置，replay 诊断、纯内存不落库、非配置推荐） */
   JOURNAL_COMPARE_CONFIGS: 'journal:compareConfigs',
+  /** v0.9.35 入场前体检（形态完备度 + 风险事实，非买卖建议） */
+  ENTRY_CHECK: 'entry:check',
+  /** v0.9.35 历史同类样本对照（样本内/外分开，事后统计非预测） */
+  ENTRY_HISTORY: 'entry:history',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

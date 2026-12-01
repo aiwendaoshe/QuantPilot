@@ -3,11 +3,11 @@ import type { Signal } from '../src/shared/types/signal';
 import type { StrategyMeta } from '../src/shared/types/strategy';
 import { StrategyBase } from './StrategyBase';
 import { highest, pctChange } from './indicators';
-import { computeBreakdown } from './scoring';
+import { computeBreakdown, weightedScore } from './scoring';
 
 /**
  * 策略 D：海龟突破（TurtleBreakout）
- * 20 日新高 + 成交额过亿 + 阳线防诱多；按涨幅排序输出（评分直接映射涨幅）。
+ * 20 日新高 + 成交额过亿 + 阳线防诱多；评分用统一 7 因子形态完备度（v0.9.35，不再直接映射涨幅）。
  * 参考 Sequoia-X 的突破思路。
  */
 export class TurtleBreakout extends StrategyBase {
@@ -16,7 +16,7 @@ export class TurtleBreakout extends StrategyBase {
     id: 'turtleBreakout',
     name: '海龟突破',
     type: 'breakout',
-    description: '20 日新高 + 成交额过亿 + 阳线防诱多，按涨幅降序输出。',
+    description: '20 日新高 + 成交额过亿 + 阳线防诱多，按统一形态完备度评分排序（非收益预测）。',
     defaultParams: {
       breakoutDays: 20,
       minAmount: 1e8,
@@ -27,12 +27,12 @@ export class TurtleBreakout extends StrategyBase {
       trailClearMa: 20,
     },
     paramSchema: [
-      { key: 'breakoutDays', label: '突破周期(日)', type: 'number', default: 20, min: 10, max: 60, step: 1 },
-      { key: 'minAmount', label: '最小成交额(元)', type: 'number', default: 1e8, min: 5e7, max: 5e8, step: 1e7 },
-      { key: 'bodyMin', label: '阳线实体最小', type: 'number', default: 0.03, min: 0.003, max: 0.05, step: 0.001 },
-      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 12, min: 1, max: 30, step: 1 },
-      { key: 'adxFilter', label: 'ADX 过滤阈值', type: 'number', default: 25, min: 15, max: 50, step: 1 },
-      { key: 'trailClearMa', label: '清仓MA', type: 'number', default: 20, min: 10, max: 120, step: 1 },
+      { key: 'breakoutDays', label: '突破周期(日)', type: 'number', default: 20, min: 10, max: 60, step: 1, help: '今日最高价须 ≥ 前 breakoutDays 日最高价，默认 20≈一月新高；周期越长突破越稀有。' },
+      { key: 'minAmount', label: '最小成交额(亿元)', type: 'number', default: 1e8, min: 5e7, max: 5e8, step: 1e7, display: 'yi', help: '今日成交额门槛，默认 1 亿元；用于过滤流动性不足的小票。单位是亿元，存储仍为元。' },
+      { key: 'bodyMin', label: '阳线实体最小(%)', type: 'number', default: 0.03, min: 0.003, max: 0.05, step: 0.001, display: 'percent', help: '(收盘-开盘)/开盘 须大于该值且为阳线，默认 3%；防「高开低走但收新高」的诱多形态。' },
+      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 12, min: 1, max: 30, step: 1, effective: false, help: '数据占位：持仓天数由回测页控制，本项不参与选股。' },
+      { key: 'adxFilter', label: 'ADX 过滤阈值', type: 'number', default: 25, min: 15, max: 50, step: 1, effective: false, help: '数据占位：本策略没有实现 ADX 过滤，调整无效。' },
+      { key: 'trailClearMa', label: '清仓MA', type: 'number', default: 20, min: 10, max: 120, step: 1, effective: false, help: '数据占位：卖出逻辑未实现，本项不参与选股。' },
     ],
   };
 
@@ -56,9 +56,7 @@ export class TurtleBreakout extends StrategyBase {
     if (!(last.close > last.open && body > bodyMin)) return null; // 阳线防诱多
 
     const pct = pctChange(last.close, last.preClose);
-    // 按涨幅排序：评分直接反映涨幅，便于 screener 排序
-    const score = Math.min(100, Math.round(50 + pct * 200));
-
+    // v0.9.35 评分量纲统一：7 因子形态完备度，不再用涨幅×200（涨幅大≠形态好，且量纲与他策略不一致）
     const breakdown = computeBreakdown(bars, { patternBonus: 20, sectorChangePct: meta.sectorChangePct });
     return {
       code: meta.code,
@@ -66,7 +64,7 @@ export class TurtleBreakout extends StrategyBase {
       date: last.date,
       strategyId: this.id,
       type: 'breakout',
-      score,
+      score: weightedScore(breakdown),
       price: last.close,
       reason: `海龟突破·${bd}日新高·成交额${(last.amount / 1e8).toFixed(2)}亿·涨幅${(pct * 100).toFixed(1)}%`,
       extra: { priorHigh, amount: last.amount, pct },
@@ -75,8 +73,7 @@ export class TurtleBreakout extends StrategyBase {
   }
 
   score(bars: DailyBar[]): number {
-    const last = bars[bars.length - 1];
-    const pct = pctChange(last.close, last.preClose);
-    return Math.min(100, Math.round(50 + pct * 200));
+    // v0.9.35：形态完备度，非涨幅映射、非收益预测
+    return weightedScore(computeBreakdown(bars, { patternBonus: 20 }));
   }
 }

@@ -13,6 +13,11 @@ import type { StrategyBase } from '../../../strategy/StrategyBase';
 import { computeLimitUpPool } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
 import type { StrategyConfig, StrategyMeta } from '@shared/types/strategy';
+import {
+  formatParamIssues,
+  sanitizeConfig,
+  validateAllConfigs,
+} from '@shared/strategyParamRules';
 import type { Signal, SignalMark, StrategyId } from '@shared/types/signal';
 import type { BacktestOptions, BacktestResult } from '@shared/types/backtest';
 import type { LimitUpPoolResult, ScreenResult, ScreenScope, SentimentResult } from '@shared/types/ipc';
@@ -164,16 +169,23 @@ export const strategyService = {
    */
   saveConfig(req: { configs: StrategyConfig[] }): { ok: boolean; count: number } {
     const incoming = Array.isArray(req?.configs) ? req.configs : [];
-    const known = new Set(baseStrategies().map((s) => s.id));
+    const strategies = baseStrategies();
+    const metas = strategies.map((s) => s.meta);
+    const known = new Set(strategies.map((s) => s.id));
     for (const c of incoming) {
       if (!known.has(c.id)) throw new Error(`未知策略 id：${String(c.id)}`);
       if (typeof c.enabled !== 'boolean') throw new Error(`策略 ${c.id} 的 enabled 必须是布尔值`);
       if (!c.params || typeof c.params !== 'object') throw new Error(`策略 ${c.id} 缺少 params`);
     }
+    // v0.9.35 参数治理：保存前校验范围/交叉约束，并清掉死参数与未知键。
+    // 校验通过只说明「配置定义自洽」，不代表能选出会涨的股票。
+    const issues = validateAllConfigs(incoming, metas);
+    if (issues.length) throw new Error(`策略参数不合法：${formatParamIssues(issues)}`);
     // 全量覆盖写入：草稿里没出现的策略一律回落为默认配置，避免旧值残留在 store 里
-    const all = baseStrategies().map((s) => {
+    const all = strategies.map((s) => {
       const hit = incoming.find((c) => c.id === s.id);
-      return hit ? { id: s.id, enabled: hit.enabled, params: { ...hit.params } } : s.getConfig();
+      const meta = metas.find((m) => m.id === s.id)!;
+      return hit ? sanitizeConfig({ id: s.id, enabled: hit.enabled, params: hit.params }, meta) : s.getConfig();
     });
     store.set('configs', all);
     // 立刻把新配置灌进内存实例，保证后续的选股/回测/详情同一次请求内一致

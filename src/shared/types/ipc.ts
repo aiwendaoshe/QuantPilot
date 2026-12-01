@@ -6,6 +6,11 @@ import type { StrategyHealthResult } from './strategyHealth';
 import type { ParamRobustnessConfig, ParamRobustnessResult } from './paramRobustness';
 import type { StrategyId } from './signal';
 import type { StockDetail } from './stock';
+import type {
+  EntryCheckResult,
+  EntryPlan,
+  HistoryComparison,
+} from './entryCheck';
 import type { SchedulerConfig } from './scheduler';
 import type {
   SignalJournalReview,
@@ -516,6 +521,15 @@ export interface IpcRequestMap {
   'journal:review': { horizon?: number; source?: JournalSourceFilter };
   /** v0.9.28 清空日志：必须显式二次确认 */
   'journal:clear': { confirm: boolean };
+  /** v0.9.35 入场前体检：只截至选定交易日，输出形态完备度与风险事实，非买卖建议 */
+  'entry:check': {
+    code: string;
+    /** 可选：截至哪一日（YYYY-MM-DD）；留空取库内最新交易日 */
+    asOf?: string;
+    plan?: EntryPlan;
+  };
+  /** v0.9.35 历史同类样本对照：样本内/外分开，事后统计非预测 */
+  'entry:history': { strategyId: StrategyId; horizon?: number; source?: JournalSourceFilter };
   /** v0.9.29 收盘自动冻结状态（只读内存态，非预测） */
   'journal:autoFreezeStatus': void;
   /** v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐） */
@@ -821,6 +835,8 @@ export interface IpcResponseMap {
   'journal:replay': SnapshotResult;
   'journal:review': SignalJournalReview;
   'journal:clear': JournalClearResult;
+  'entry:check': EntryCheckResult | null;
+  'entry:history': HistoryComparison;
   'journal:autoFreezeStatus': AutoFreezeStatus;
   'journal:windowSensitivity': WindowSensitivity;
   'journal:exportCsv': JournalExportResult;

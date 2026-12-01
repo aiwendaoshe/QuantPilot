@@ -26,10 +26,10 @@ export class UptrendLimitDown extends StrategyBase {
       minAmount: 5e7,
     },
     paramSchema: [
-      { key: 'limitPct', label: '跌停幅度阈值(0=自动板块)', type: 'number', default: 0, min: 0, max: 0.21, step: 0.005 },
-      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 6, min: 1, max: 30, step: 1 },
-      { key: 'volRatio', label: '跌停前量比', type: 'number', default: 0.8, min: 0.3, max: 2, step: 0.1 },
-      { key: 'minAmount', label: '最小成交额(元)', type: 'number', default: 5e7, min: 1e7, max: 5e8, step: 1e7 },
+      { key: 'limitPct', label: '跌停幅度阈值(%)', type: 'number', default: 0, min: 0, max: 0.30, step: 0.005, display: 'percent', help: '0＝按板块自动判定（ST 5% / 主板 10% / 创业科创 20% / 北交所 30%），推荐保持 0。' },
+      { key: 'holdDays', label: '最长持仓(日)', type: 'number', default: 6, min: 1, max: 30, step: 1, effective: false, help: '数据占位：持仓天数由回测页控制，本项不参与选股。' },
+      { key: 'volRatio', label: '跌停前量比', type: 'number', default: 0.8, min: 0.3, max: 2, step: 0.1, effective: false, help: '数据占位：跌停前量比过滤尚未接入，本项不参与选股。' },
+      { key: 'minAmount', label: '最小成交额(亿元)', type: 'number', default: 5e7, min: 1e7, max: 5e8, step: 1e7, display: 'yi', effective: false, help: '数据占位：成交额过滤尚未接入，本项不参与选股。' },
     ],
   };
 

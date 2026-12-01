@@ -12,6 +12,7 @@ import { walkForwardService } from '../services/walkForwardService';
 import { paramRobustnessService } from '../services/paramRobustnessService';
 import { strategyHealthService } from '../services/strategyHealthService';
 import { signalJournalService } from '../services/signalJournalService';
+import { entryCheckService } from '../services/entryCheckService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -160,6 +161,9 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.JOURNAL_BACKFILL_RECENT]: (_e, req) => signalJournalService.backfillRecent(req),
   // v0.9.34 配置快照对比（同一批历史日 × 三组预设配置；Worker-only、纯内存不落库、非配置推荐）
   [IPC.JOURNAL_COMPARE_CONFIGS]: (_e, req) => signalJournalService.compareConfigs(req),
+  // v0.9.35 入场前体检 / 历史同类样本对照：均为事后诊断与统计，非买卖建议
+  [IPC.ENTRY_CHECK]: (_e, req) => entryCheckService.check(req),
+  [IPC.ENTRY_HISTORY]: (_e, req) => entryCheckService.history(req),
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
