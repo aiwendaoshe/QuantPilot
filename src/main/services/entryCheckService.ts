@@ -1,13 +1,15 @@
 import log from 'electron-log';
+import { writeFileSync } from 'node:fs';
 import type { StrategyId } from '../../shared/types/signal';
 import type { JournalSourceFilter } from '../../shared/types/signalJournal';
-import type { EntryPlan, EntryCheckResult, HistoryComparison } from '../../shared/types/entryCheck';
+import type { EntryPlan, EntryCheckResult, HistoryComparison, EntryExportResult } from '../../shared/types/entryCheck';
 import { DEFAULT_ENTRY_PLAN } from '../../shared/types/entryCheck';
 import type { IpcRequestMap } from '../../shared/types/ipc';
 import { dataService } from './dataService';
 import { checkEntry } from '../../../strategy/entryCheck';
 import { computeReview } from '../../../strategy/journalFacts';
 import { buildHistoryComparison } from '../../../strategy/historyComparison';
+import { buildEntryCheckCsv, buildHistoryComparisonCsv } from '../../../strategy/entryCsv';
 
 /**
  * 入场体检编排层（v0.9.35）：自己不算数学、不写 SQL。
@@ -19,6 +21,7 @@ import { buildHistoryComparison } from '../../../strategy/historyComparison';
  */
 type CheckReq = IpcRequestMap['entry:check'];
 type HistoryReq = IpcRequestMap['entry:history'];
+type ExportReq = IpcRequestMap['entry:exportCsv'];
 
 function clampInt(v: number | undefined, fallback: number, min: number, max: number): number {
   const n = Number(v);
@@ -66,4 +69,40 @@ function history(req: HistoryReq | undefined): HistoryComparison {
   return buildHistoryComparison(review, strategyId);
 }
 
-export const entryCheckService = { check, history };
+/**
+ * v0.9.36 本地 CSV 导出：按 kind 用同一入口重算结果，再渲染写盘。
+ * ★ 不接收渲染层传来的结果对象——否则免责文案可被前端篡改后导出成裸数字表。
+ *   缓存/口径零漂移，文件自带完整口径、免责公式注入防护由 csvCell 承担。
+ */
+function exportCsv(req: ExportReq | undefined): EntryExportResult {
+  const filePath = String(req?.filePath ?? '').trim();
+  if (!filePath) return { ok: false, canceled: false, path: null, bytes: 0, rows: 0, error: '缺少保存路径' };
+  try {
+    let text: string;
+    let rows: number;
+    if (req?.kind === 'check') {
+      const result = check({ code: req.code ?? '', asOf: req.asOf, plan: req.plan });
+      if (!result) return { ok: false, canceled: false, path: null, bytes: 0, rows: 0, error: '未找到该股票或指定交易日的 K 线数据' };
+      text = buildEntryCheckCsv(result);
+      rows = result.riskFlags.length + 8; // 摘要口径行数 + 风险项，仅作导出规模提示
+    } else if (req?.kind === 'history') {
+      const strategyId = String(req?.strategyId ?? '') as StrategyId;
+      if (!strategyId) return { ok: false, canceled: false, path: null, bytes: 0, rows: 0, error: '缺少策略 id' };
+      const historyResult = history({ strategyId, horizon: req.horizon, source: req.source });
+      text = buildHistoryComparisonCsv(historyResult);
+      rows = historyResult.cohorts.length + historyResult.monthlyCohorts.length;
+    } else {
+      return { ok: false, canceled: false, path: null, bytes: 0, rows: 0, error: '未知导出类型' };
+    }
+    const buf = Buffer.from(`\uFEFF${text}`, 'utf8'); // UTF-8 BOM：Excel / WPS 打开中文不乱码
+    writeFileSync(filePath, buf);
+    log.info(`[entryCheck] CSV 已导出：${filePath}（${rows} 行 / ${buf.length} 字节，非投资建议）`);
+    return { ok: true, canceled: false, path: filePath, bytes: buf.length, rows, error: null };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    log.warn('[entryCheck] CSV 导出失败:', msg);
+    return { ok: false, canceled: false, path: null, bytes: 0, rows: 0, error: `导出失败：${msg}` };
+  }
+}
+
+export const entryCheckService = { check, history, exportCsv };

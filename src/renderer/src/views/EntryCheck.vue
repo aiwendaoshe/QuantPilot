@@ -23,6 +23,8 @@ const result = ref<EntryCheckResult | null>(null);
 const history = ref<HistoryComparison | null>(null);
 const error = ref('');
 const busy = ref(false);
+const exporting = ref('');
+const exported = ref('');
 
 const levelColor: Record<string, string> = {
   high: 'text-bull',
@@ -83,6 +85,28 @@ async function runHistory(): Promise<void> {
     history.value = null;
   } finally {
     busy.value = false;
+  }
+}
+
+/** v0.9.36 导出 CSV：只传重算参数，不把界面结果对象回传（防止免责文案被篡改） */
+async function exportCsv(kind: 'check' | 'history'): Promise<void> {
+  exporting.value = kind;
+  error.value = '';
+  try {
+    const req = kind === 'check'
+      ? { kind, code: code.value.trim(), asOf: asOf.value.trim() || undefined, plan: { ...plan } }
+      : { kind, strategyId: strategyId.value, horizon: horizon.value };
+    const res = await quantApi().invoke(IPC.ENTRY_EXPORT_CSV, req);
+    if (res.canceled) return;
+    if (!res.ok) {
+      error.value = res.error ?? '导出失败';
+      return;
+    }
+    exported.value = `已导出：${res.path}（${res.bytes} 字节）`;
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    exporting.value = '';
   }
 }
 
@@ -169,11 +193,19 @@ onMounted(async () => {
           </div>
 
           <div>
-            <div class="text-xs text-gray-400 mb-1">风险事实（{{ result.riskFlags.length }} 条）</div>
-            <div v-if="!result.riskFlags.length" class="text-[11px] text-gray-500">本地数据未触发任何风险提示项；不代表没有风险。</div>
-            <div v-for="f in result.riskFlags" :key="f.code" class="mb-1 rounded-lg border px-2 py-1.5 text-[11px]" :class="riskColor[f.level]">
+            <div class="text-xs text-gray-400 mb-1">风险事实（{{ result.riskFlags.filter(f => !f.coverage).length }} 条）</div>
+            <div v-if="!result.riskFlags.filter(f => !f.coverage).length" class="text-[11px] text-gray-500">本地数据未触发任何风险提示项；不代表没有风险。</div>
+            <div v-for="f in result.riskFlags.filter(f => !f.coverage)" :key="f.code" class="mb-1 rounded-lg border px-2 py-1.5 text-[11px]" :class="riskColor[f.level]">
               <div class="font-semibold">{{ f.label }} <span class="opacity-70">· {{ f.level }}</span></div>
               <div class="opacity-80 leading-relaxed">{{ f.detail }}</div>
+            </div>
+          </div>
+
+          <div v-if="result.riskFlags.some(f => f.coverage)">
+            <div class="text-xs text-gray-400 mb-1">数据覆盖声明（本地无数据，未核验 ≠ 无风险）</div>
+            <div v-for="f in result.riskFlags.filter(f => f.coverage)" :key="f.code" class="mb-1 rounded-lg border border-edge bg-panel px-2 py-1.5 text-[11px] text-gray-500">
+              <div class="font-semibold text-gray-400">{{ f.label }}</div>
+              <div class="leading-relaxed mt-0.5">{{ f.detail }}</div>
             </div>
           </div>
 
@@ -189,6 +221,11 @@ onMounted(async () => {
               <li v-for="(n, i) in result.notes" :key="i">{{ n }}</li>
             </ul>
           </details>
+          <button
+            @click="exportCsv('check')"
+            :disabled="exporting !== ''"
+            class="self-start px-3 py-1 rounded-lg text-[11px] border border-edge text-gray-400 hover:border-accent hover:text-accent disabled:opacity-60"
+          >{{ exporting === 'check' ? '导出中…' : '导出体检 CSV（本地）' }}</button>
         </div>
       </div>
 
@@ -235,16 +272,49 @@ onMounted(async () => {
               </tr>
             </tbody>
           </table>
+          <div v-if="history.monthlyCohorts.length">
+            <div class="text-xs text-gray-400 mb-1">自然月分布漂移观察（replay 事后统计，非按月择时）</div>
+            <div class="max-h-48 overflow-y-auto">
+              <table class="w-full text-[11px]">
+                <thead class="text-gray-500">
+                  <tr class="border-b border-edge">
+                    <th class="text-left py-1">月份</th>
+                    <th class="text-right">样本</th>
+                    <th class="text-right">平均超额</th>
+                    <th class="text-right">正超额占比</th>
+                    <th class="text-right">P25 / P50 / P75</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="c in history.monthlyCohorts" :key="c.month ?? c.label" class="border-b border-edge/50 text-gray-300">
+                    <td class="py-1.5">{{ c.month }}</td>
+                    <td class="text-right" :class="c.sampleCount < 5 ? 'text-gray-500' : ''">{{ c.sampleCount }}</td>
+                    <td class="text-right" :class="c.avgExcess !== null && c.avgExcess > 0 ? 'text-bull' : 'text-bear'">{{ pct(c.avgExcess, 2) }}</td>
+                    <td class="text-right">{{ pct(c.positiveShare) }}</td>
+                    <td class="text-right">{{ pct(c.excessP25) }} / {{ pct(c.excessP50) }} / {{ pct(c.excessP75) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
           <div class="text-[11px] text-gray-500 leading-relaxed">
             <div v-for="(c, i) in history.caveats" :key="i">· {{ c }}</div>
           </div>
           <div class="text-[10px] text-gray-500 leading-relaxed">{{ history.disclaimer }}</div>
+          <button
+            @click="exportCsv('history')"
+            :disabled="exporting !== ''"
+            class="self-start px-3 py-1 rounded-lg text-[11px] border border-edge text-gray-400 hover:border-accent hover:text-accent disabled:opacity-60"
+          >{{ exporting === 'history' ? '导出中…' : '导出历史对照 CSV（本地）' }}</button>
         </div>
       </div>
     </div>
 
     <div v-if="error" class="mt-3 rounded-lg border border-bear/40 bg-bear/10 px-3 py-2 text-xs text-bear">
       {{ error }}
+    </div>
+    <div v-if="exported" class="mt-3 rounded-lg border border-edge bg-panel2 px-3 py-2 text-xs text-gray-400">
+      ✅ {{ exported }}
     </div>
   </div>
 </template>

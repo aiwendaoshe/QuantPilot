@@ -164,6 +164,26 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // v0.9.35 入场前体检 / 历史同类样本对照：均为事后诊断与统计，非买卖建议
   [IPC.ENTRY_CHECK]: (_e, req) => entryCheckService.check(req),
   [IPC.ENTRY_HISTORY]: (_e, req) => entryCheckService.history(req),
+  // v0.9.36 体检 / 历史对照本地 CSV 导出：弹保存框后由服务层重算并写盘（自带口径免责、防公式注入）
+  [IPC.ENTRY_EXPORT_CSV]: async (_e, req) => {
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const isCheck = req?.kind === 'check';
+    const suggested = `QuantPilot-${isCheck ? `入场体检-${req?.code ?? ''}` : `历史对照-${req?.strategyId ?? ''}`}-${new Date().toISOString().slice(0, 10)}.csv`;
+    const res = win
+      ? await dialog.showSaveDialog(win, {
+          title: isCheck ? '导出入场体检（CSV）' : '导出历史同类样本对照（CSV）',
+          defaultPath: path.join(app.getPath('documents'), suggested),
+          filters: [{ name: 'CSV 文件', extensions: ['csv'] }],
+        })
+      : await dialog.showSaveDialog({
+          title: isCheck ? '导出入场体检（CSV）' : '导出历史同类样本对照（CSV）',
+          defaultPath: suggested,
+        });
+    if (res.canceled || !res.filePath) {
+      return { ok: false, canceled: true, path: null, bytes: 0, rows: 0, error: null };
+    }
+    return entryCheckService.exportCsv({ ...req, filePath: res.filePath });
+  },
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];

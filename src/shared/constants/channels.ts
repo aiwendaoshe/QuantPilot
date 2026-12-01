@@ -51,6 +51,8 @@ export const IPC = {
   ENTRY_CHECK: 'entry:check',
   /** v0.9.35 历史同类样本对照（样本内/外分开，事后统计非预测） */
   ENTRY_HISTORY: 'entry:history',
+  /** v0.9.36 体检 / 历史对照导出本地 CSV（自带口径免责、防公式注入、仅本地写盘） */
+  ENTRY_EXPORT_CSV: 'entry:exportCsv',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

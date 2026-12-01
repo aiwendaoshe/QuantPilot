@@ -10,6 +10,7 @@ import type {
   EntryCheckResult,
   EntryPlan,
   HistoryComparison,
+  EntryExportResult,
 } from './entryCheck';
 import type { SchedulerConfig } from './scheduler';
 import type {
@@ -530,6 +531,20 @@ export interface IpcRequestMap {
   };
   /** v0.9.35 历史同类样本对照：样本内/外分开，事后统计非预测 */
   'entry:history': { strategyId: StrategyId; horizon?: number; source?: JournalSourceFilter };
+  /** v0.9.36 导出本地 CSV：服务层按同一口径重算后写盘，绝不信任渲染层传来的结果对象 */
+  'entry:exportCsv': {
+    kind: 'check' | 'history';
+    /** 由主进程保存对话框选定后补全；渲染层不传 */
+    filePath?: string;
+    /** kind=check 的重算参数 */
+    code?: string;
+    asOf?: string;
+    plan?: EntryPlan;
+    /** kind=history 的重算参数 */
+    strategyId?: StrategyId;
+    horizon?: number;
+    source?: JournalSourceFilter;
+  };
   /** v0.9.29 收盘自动冻结状态（只读内存态，非预测） */
   'journal:autoFreezeStatus': void;
   /** v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐） */
@@ -837,6 +852,7 @@ export interface IpcResponseMap {
   'journal:clear': JournalClearResult;
   'entry:check': EntryCheckResult | null;
   'entry:history': HistoryComparison;
+  'entry:exportCsv': EntryExportResult;
   'journal:autoFreezeStatus': AutoFreezeStatus;
   'journal:windowSensitivity': WindowSensitivity;
   'journal:exportCsv': JournalExportResult;

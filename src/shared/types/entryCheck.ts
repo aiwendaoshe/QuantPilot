@@ -31,6 +31,12 @@ export interface RiskFlag {
   label: string;
   level: RiskLevel;
   detail: string;
+  /**
+   * v0.9.36：true = 数据覆盖声明，不是体检出的风险。
+   * 用于诚实告知「本地无此数据、无法核验，请自行到交易所/行情软件核对」，
+   * 与真正由本地 K 线算出的风险事实分开呈现，绝不能把「没数据」伪装成「没风险」。
+   */
+  coverage?: boolean;
 }
 
 /** 形态完备度分档，措辞刻意避开「适合/推荐/可以买」 */
@@ -60,7 +66,9 @@ export interface EntryCheckResult {
 /** 历史同类样本对照（样本内/外分开，绝不合并成单一胜率） */
 export interface HistoryCohort {
   label: string;
-  split: 'in-sample' | 'out-of-sample' | 'unknown';
+  split: 'in-sample' | 'out-of-sample' | 'monthly' | 'unknown';
+  /** v0.9.36：仅 monthly 分段填 'YYYY-MM'，其余为 null */
+  month: string | null;
   sampleCount: number;
   /** 平均超额收益（小数），仅历史统计，不代表本次 */
   avgExcess: number | null;
@@ -76,8 +84,20 @@ export interface HistoryCohort {
 export interface HistoryComparison {
   strategyId: string;
   cohorts: HistoryCohort[];
+  /** v0.9.36：按 asOf 自然月分组的分布观察（恒为 replay 历史统计，不是择时） */
+  monthlyCohorts: HistoryCohort[];
   totalSamples: number;
   caveats: string[];
   disclaimer: string;
   generatedAt: string;
+}
+
+/** v0.9.36 本地 CSV 导出结果（与 JournalExportResult 同构，语义独立） */
+export interface EntryExportResult {
+  ok: boolean;
+  canceled: boolean;
+  path: string | null;
+  bytes: number;
+  rows: number;
+  error: string | null;
 }

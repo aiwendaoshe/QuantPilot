@@ -10,6 +10,8 @@ import {
   annualizedVolatility,
   limitUpRatio,
   isOneWordLimitUpStrict,
+  countLimitUpStrict,
+  highest,
   lastDefined,
   maSeries,
   volumeRatio,
@@ -100,6 +102,53 @@ export function checkEntry(
     add('insufficientHistory', '历史数据不足', 'warn', `仅 ${n} 根日 K，MA60 与部分长周期形态无法可靠计算，7 因子评分可能失真。`);
   }
 
+  // ---- v0.9.36 新增：以下 3 项均为本地日 K 可验证的事实，不涉及预测 ----
+
+  // 8) 向上跳空缺口：今日最低价 > 昨日最高价，缺口是否被回补属于未来，只陈述缺口存在
+  if (n >= 2 && last.low > bars[n - 2]!.high) {
+    const gapPct = ((last.low - bars[n - 2]!.high) / bars[n - 2]!.high) * 100;
+    add(
+      'gapUp',
+      '存在向上跳空缺口',
+      'info',
+      `今日最低价 ${last.low.toFixed(2)} 高于昨日最高价 ${bars[n - 2]!.high.toFixed(2)}，缺口约 ${gapPct.toFixed(2)}%；` +
+        '缺口日后是否回补属于未来，软件不做推断。',
+    );
+  }
+
+  // 9) 20 日新高位置：只陈述「当前价是否处于近 20 日高点」，不是「还会创新高」
+  const high20 = lastDefined(highest(bars.map((b) => b.close), 20));
+  if (high20 !== null && last.close >= high20) {
+    add('at20DayHigh', '处于近 20 日收盘高点', 'info', `当前收盘价 ${last.close.toFixed(2)} 处于近 20 日最高收盘位；这是位置事实，不代表会继续上行。`);
+  }
+
+  // 10) 近 20 日涨停频率（不含当日）：计数用逐 bar 日期算阈值，只陈述投机温度
+  const limitUps20 = countLimitUpStrict(bars, Math.max(0, n - 21), n - 2, (b) => limitUpRatio(meta.code, meta.name, b.date));
+  if (limitUps20 >= 3) {
+    add('frequentLimitUp', '近期涨停较频繁', 'warn', `近 20 个交易日（不含当日）出现 ${limitUps20} 次涨停；波动与回撤风险通常更高，只陈述计数事实。`);
+  }
+
+  // ---- v0.9.36 数据覆盖声明：本地无这些字段，绝不伪造，明确告知用户自行核对 ----
+  // 这些是 info 级 coverage 项，不是「体检通过」，恰恰是提醒：本软件在这些维度覆盖不了。
+  flags.push({
+    code: 'coverageUnlockCalendar',
+    label: '限售解禁：本地数据未覆盖',
+    level: 'info',
+    coverage: true,
+    detail:
+      '本地日 K 与股票基础表不含限售股解禁日期 / 数量 / 比例字段，软件无法核验近期是否临近大额解禁。' +
+      '请自行到交易所公告或行情软件的「解禁日历」核对；本项不是「无解禁风险」，只是本软件算不了。',
+  });
+  flags.push({
+    code: 'coverageIndexRelative',
+    label: '指数背离：本地数据未覆盖',
+    level: 'info',
+    coverage: true,
+    detail:
+      '本地未存储宽基指数（沪深 300 / 上证指数等）日线序列，无法计算个股相对指数的背离；' +
+      '7 因子中的「相对强度」仅为个股价格派生代理，不是指数对照。请自行用行情软件比对强弱。',
+  });
+
   const stop = Number.isFinite(plan.stopLossPct) ? Math.max(0, plan.stopLossPct) : 0;
   const pos = Number.isFinite(plan.positionPct) ? Math.max(0, plan.positionPct) : 0;
 
@@ -117,6 +166,7 @@ export function checkEntry(
     notes: [
       '形态完备度与选股页评分同口径（7 因子加权，0-100），仅描述技术形态，不是收益率或胜率。',
       '风险红线只使用本地日级 K 线与股票名称可验证的事实；无分时、无逐笔、无资金流真值。',
+      '解禁日历与指数背离因本地无相应数据，只作「数据覆盖声明」提示（coverage 项），未核验不等于无风险，请自行到交易所 / 行情软件核对。',
       '止损 / 仓位 / 持有天数由您自设；软件不替您决定风险偏好，也不保证止损一定能成交。',
       '体检只截至所选交易日，不对之后的价格做任何推断。',
     ],
