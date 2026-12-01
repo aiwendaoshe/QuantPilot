@@ -20,6 +20,7 @@ const ICONS: Record<IconName, string[]> = {
   ranking: ['M4 20h16', 'M6.5 20v-6h3v6', 'M11 20V6h3v14', 'M15.5 20v-9h3v9'],
   watchlist: ['M12 3l2.9 6 6.6 1-4.8 4.6 1.2 6.5L12 18.2 5.9 21l1.2-6.5L2.3 10l6.6-1z'],
   entry: ['M12 3v11', 'M7.5 10.5L12 15l4.5-4.5', 'M4 20h16', 'M9 3h6'],
+  decision: ['M4 19h16', 'M6 15l4-4 3 2 5-7', 'M17 6h3v3', 'M4 4v15'],
   stock: ['M3 17l5-6 4 3 5-7 4 3', 'M3 21h18'],
   strategy: ['M4 6h16', 'M4 12h16', 'M4 18h16', 'M8 4v4', 'M16 10v4', 'M10 16v4'],
   backtest: ['M4 4v16h16', 'M7 15l4-5 3 2 5-6'],

@@ -16,6 +16,7 @@ import ParamRobustness from '../views/ParamRobustness.vue';
 import StrategyHealth from '../views/StrategyHealth.vue';
 import SignalJournal from '../views/SignalJournal.vue';
 import EntryCheck from '../views/EntryCheck.vue';
+import DecisionSupport from '../views/DecisionSupport.vue';
 
 const routes = [
   { path: '/', name: 'dashboard', component: Dashboard, meta: { title: '选股仪表盘' } },
@@ -32,6 +33,7 @@ const routes = [
   { path: '/health', name: 'health', component: StrategyHealth, meta: { title: '策略健康度总览' } },
   { path: '/journal', name: 'journal', component: SignalJournal, meta: { title: '信号日志与事后复盘' } },
   { path: '/entry-check', name: 'entry-check', component: EntryCheck, meta: { title: '入场前体检' } },
+  { path: '/decision', name: 'decision', component: DecisionSupport, meta: { title: '前瞻与候选' } },
   { path: '/stock/:code', name: 'stock', component: StockDetail, meta: { title: '个股详情' } },
   { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置' } },
   // fullscreen：关于窗独占整窗（不渲染 App.vue 的 header 导航条）

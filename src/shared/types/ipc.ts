@@ -12,6 +12,15 @@ import type {
   HistoryComparison,
   EntryExportResult,
 } from './entryCheck';
+import type {
+  Forecast,
+  ScreeningResult,
+  ScreeningRules,
+  DriftResult,
+  ExtDataStatus,
+  ExtSyncResult,
+  DecisionExportKind,
+} from './decision';
 import type { SchedulerConfig } from './scheduler';
 import type {
   SignalJournalReview,
@@ -545,6 +554,30 @@ export interface IpcRequestMap {
     horizon?: number;
     source?: JournalSourceFilter;
   };
+  /** v0.9.38 概率化前瞻：基于历史样本外统计的条件期望估计，非价格预言、非收益承诺 */
+  'decision:forecast': { strategyId: StrategyId; horizon?: number; source?: JournalSourceFilter };
+  /** v0.9.38 规则化候选清单：按主子自定义规则筛出的候选池，非买入指令 */
+  'decision:screen': { rules: ScreeningRules; plan?: EntryPlan; asOf?: string };
+  /** v0.9.38 按行业 / 规模分组的历史分布漂移（replay 事后切片，非择时） */
+  'decision:drift': { strategyId: StrategyId; horizon?: number; source?: JournalSourceFilter };
+  /** v0.9.38 多只股票批量体检（供批量 CSV 导出） */
+  'decision:batchCheck': { codes: string[]; asOf?: string; plan?: EntryPlan };
+  /** v0.9.38 决策支持四类结果导出本地 CSV（filePath 由保存对话框补全，渲染层不传） */
+  'decision:exportCsv': {
+    kind: DecisionExportKind;
+    filePath?: string;
+    codes?: string[];
+    asOf?: string;
+    plan?: EntryPlan;
+    rules?: ScreeningRules;
+    strategyId?: StrategyId;
+    horizon?: number;
+    source?: JournalSourceFilter;
+  };
+  /** v0.9.38 真实扩展数据同步（东财解禁 / 指数 / 市值；失败如实回传，绝不伪造） */
+  'ext:sync': { kind?: 'unlock' | 'index' | 'marketCap' | 'all' };
+  /** v0.9.38 真实扩展数据状态（数据可得性与覆盖声明） */
+  'ext:status': void;
   /** v0.9.29 收盘自动冻结状态（只读内存态，非预测） */
   'journal:autoFreezeStatus': void;
   /** v0.9.31 窗口长度敏感度：同一批信号按多个 horizon 各复盘一次（防挑好看的窗口，非推荐） */
@@ -853,6 +886,13 @@ export interface IpcResponseMap {
   'entry:check': EntryCheckResult | null;
   'entry:history': HistoryComparison;
   'entry:exportCsv': EntryExportResult;
+  'decision:forecast': Forecast;
+  'decision:screen': ScreeningResult;
+  'decision:drift': DriftResult;
+  'decision:batchCheck': EntryCheckResult[];
+  'decision:exportCsv': EntryExportResult;
+  'ext:sync': ExtSyncResult[];
+  'ext:status': ExtDataStatus;
   'journal:autoFreezeStatus': AutoFreezeStatus;
   'journal:windowSensitivity': WindowSensitivity;
   'journal:exportCsv': JournalExportResult;

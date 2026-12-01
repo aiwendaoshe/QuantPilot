@@ -53,6 +53,20 @@ export const IPC = {
   ENTRY_HISTORY: 'entry:history',
   /** v0.9.36 体检 / 历史对照导出本地 CSV（自带口径免责、防公式注入、仅本地写盘） */
   ENTRY_EXPORT_CSV: 'entry:exportCsv',
+  /** v0.9.38 决策支持：概率化前瞻（样本外统计估计，非价格预言） */
+  DECISION_FORECAST: 'decision:forecast',
+  /** v0.9.38 规则化候选清单（按用户自定义规则筛出，非买入指令） */
+  DECISION_SCREEN: 'decision:screen',
+  /** v0.9.38 按行业 / 规模分组的历史分布漂移（replay 事后切片） */
+  DECISION_DRIFT: 'decision:drift',
+  /** v0.9.38 多只股票批量体检（供批量 CSV） */
+  DECISION_BATCH_CHECK: 'decision:batchCheck',
+  /** v0.9.38 决策支持四类结果导出本地 CSV（服务层重算、自带免责、防公式注入） */
+  DECISION_EXPORT_CSV: 'decision:exportCsv',
+  /** v0.9.38 真实扩展数据同步（东财解禁 / 指数 / 市值，失败如实回传） */
+  EXT_SYNC: 'ext:sync',
+  /** v0.9.38 真实扩展数据状态（数据可得性与覆盖声明） */
+  EXT_STATUS: 'ext:status',
   STOCK_DETAIL: 'stock:detail',
   /** v0.9.21 筹码分布（本地 K 线估算） */
   STOCK_CHIP: 'stock:chip',

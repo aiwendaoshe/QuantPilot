@@ -120,6 +120,35 @@ CREATE TABLE IF NOT EXISTS signal_journal (
 );
 CREATE INDEX IF NOT EXISTS idx_journal_asof ON signal_journal(as_of);
 CREATE INDEX IF NOT EXISTS idx_journal_code ON signal_journal(code);
+-- v0.9.38 真实扩展数据（东财 datacenter / push2）。
+-- ★ 抓取失败一律留空并如实回传，绝不伪造解禁日、指数点位或市值。
+--   解禁 FREE_DATE 是事前公开日程，只作临近风险提示；指数严格 asOf 截断；
+--   市值 stock_mktcap 是抓取时当前快照，存在时点错配，绝不用于历史分组收益。
+CREATE TABLE IF NOT EXISTS unlock_calendar (
+  code TEXT NOT NULL,
+  free_date TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  lift_market_cap_wan REAL,
+  free_ratio REAL,
+  free_shares_type TEXT NOT NULL DEFAULT '',
+  eutime TEXT NOT NULL DEFAULT '',
+  captured_at TEXT NOT NULL,
+  PRIMARY KEY (code, free_date, free_shares_type)
+);
+CREATE INDEX IF NOT EXISTS idx_unlock_date ON unlock_calendar(free_date);
+CREATE TABLE IF NOT EXISTS index_daily (
+  index_code TEXT NOT NULL,
+  date TEXT NOT NULL,
+  open REAL, high REAL, low REAL, close REAL, volume REAL, amount REAL,
+  PRIMARY KEY (index_code, date)
+);
+CREATE TABLE IF NOT EXISTS stock_mktcap (
+  code TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  total_cap REAL,
+  float_cap REAL,
+  snapped_at TEXT NOT NULL
+);
 `;
 
 // Python 脚本路径：dev 取项目根（app.getAppPath()）；

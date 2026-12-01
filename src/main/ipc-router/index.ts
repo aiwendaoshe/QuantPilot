@@ -184,6 +184,33 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
     }
     return entryCheckService.exportCsv({ ...req, filePath: res.filePath });
   },
+  // v0.9.38 决策支持：概率化前瞻（样本外统计）/ 规则化候选清单 / 分组漂移 / 批量体检
+  [IPC.DECISION_FORECAST]: (_e, req) => entryCheckService.forecast(req),
+  [IPC.DECISION_SCREEN]: (_e, req) => entryCheckService.screen(req),
+  [IPC.DECISION_DRIFT]: (_e, req) => entryCheckService.drift(req),
+  [IPC.DECISION_BATCH_CHECK]: (_e, req) => entryCheckService.batchCheck(req),
+  // v0.9.38 决策支持四类结果导出本地 CSV（弹保存框 → 服务层按同一口径重算写盘，自带免责）
+  [IPC.DECISION_EXPORT_CSV]: async (_e, req) => {
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const label: Record<string, string> = {
+      'batch-check': '批量体检汇总', candidates: '候选清单', forecast: '概率化前瞻', drift: '分组漂移',
+    };
+    const suggested = `QuantPilot-${label[req?.kind ?? ''] ?? '决策支持'}-${new Date().toISOString().slice(0, 10)}.csv`;
+    const res = win
+      ? await dialog.showSaveDialog(win, {
+          title: '导出决策支持结果（CSV）',
+          defaultPath: path.join(app.getPath('documents'), suggested),
+          filters: [{ name: 'CSV 文件', extensions: ['csv'] }],
+        })
+      : await dialog.showSaveDialog({ title: '导出决策支持结果（CSV）', defaultPath: suggested });
+    if (res.canceled || !res.filePath) {
+      return { ok: false, canceled: true, path: null, bytes: 0, rows: 0, error: null };
+    }
+    return entryCheckService.exportDecisionCsv({ ...req, filePath: res.filePath });
+  },
+  // v0.9.38 真实扩展数据同步 / 状态（东财真实数据；失败如实回传，绝不伪造）
+  [IPC.EXT_SYNC]: (_e, req) => entryCheckService.extSync(req),
+  [IPC.EXT_STATUS]: () => entryCheckService.extStatus(),
   // v0.9.31 本地 CSV 导出：照 M5 Excel 先例弹保存框（路径由用户选），仅本地写盘、不联网
   [IPC.JOURNAL_EXPORT_CSV]: async (_e, req) => {
     const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
