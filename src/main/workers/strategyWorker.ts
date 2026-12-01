@@ -10,6 +10,7 @@ import { allStrategies } from '../../../strategy/registry';
 import { runBacktest } from '../../../strategy/backtest';
 import { buildConfigSnapshot } from '../../../strategy/configSnapshot';
 import { aggregateSignals } from '../../../strategy/aggregate';
+import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
 import { computeSentiment } from '../../../strategy/sentiment';
 import { computeResonanceRank } from '../../../strategy/resonance';
@@ -77,12 +78,41 @@ function sectorHeatMap(db: ReturnType<typeof openPoolDb>): Map<string, number> {
 /** 选股：优先在 Worker 线程计算（不阻塞主进程/渲染进程），
  * Worker 不可用或失败时回退主进程同步计算。
  */
-function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Signal[] {
+function handleScreener(
+  req: Extract<WorkerRequest, { kind: 'screener' }>,
+): { signals: Signal[]; filteredCount: number } {
   const strategies = allStrategies();
   for (const s of strategies) {
     const cfg = req.configs.find((c) => c.id === s.id);
     if (cfg) s.setConfig(cfg);
   }
+  /* ---- v0.9.44 口径过滤：在池扫描阶段就排除，而不是选完 TopN 再筛 ---- */
+  const exSt = req.filter?.excludeSt === true;
+  const exDelist = req.filter?.excludeDelisting === true;
+  let filteredCount = 0;
+  /**
+   * 该标的是否应在选股池阶段被排除。
+   * @param allBars 该股**未按 asOf 切片**的完整（最近 N 根）序列 ——
+   *   退市整理期窗口必须用「数据末尾」来定，用切片后的序列会把窗口判错：
+   *   回补历史日时切片末根 = asOf，与退市日相隔很远，窗口就永远判不出来。
+   */
+  const excludedBy = (
+    meta: { code: string; name: string; outDate?: string | null },
+    allBars: { date: string }[],
+    asOf?: string,
+  ): string | null => {
+    if (exSt && isRiskName(meta.name)) return 'ST/风险警示';
+    if (exDelist) {
+      const win = resolveDelistWindowOfBars(allBars as never, meta.outDate);
+      if (win) {
+        const cutoff = asOf || (allBars.length ? allBars[allBars.length - 1]!.date : '');
+        const inTail = Boolean(cutoff) && win.dates.includes(cutoff);
+        const afterTail = Boolean(cutoff) && cutoff > win.lastBarDate;
+        if (inTail || afterTail) return '退市整理期/已退市';
+      }
+    }
+    return null;
+  };
   // M2：板块当日涨幅热力图（实时选股专用；回测不注入，避免未来函数）
   // 审计修复（2026-11-29）：asOf 历史回看时也**禁用**真值注入——
   // sectors 表只存最新快照，用 T+N 的板块涨幅去评 T 日的 bar 是教科书式未来函数。
@@ -101,12 +131,18 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
   // 兜底/测试：主进程已传 pool，则直接就地算（不碰库）
   if (req.pool) {
     const signals: Signal[] = [];
-    for (const strat of strategies) {
-      if (!strat.getConfig().enabled) continue;
-      for (const series of req.pool) {
-        const asOf = req.asOf;
-        const bars = asOf ? series.bars.filter((b) => b.date <= asOf) : series.bars;
-        if (bars.length === 0) continue;
+    const filtered = new Set<string>();
+    for (const series of req.pool) {
+      const asOf = req.asOf;
+      // 排除判定按「每只票一次」做，不放进策略循环（否则 6 个策略各算一遍，纯浪费）
+      if (excludedBy(series.meta, series.bars, asOf)) {
+        filtered.add(series.meta.code);
+        continue;
+      }
+      const bars = asOf ? series.bars.filter((b) => b.date <= asOf) : series.bars;
+      if (bars.length === 0) continue;
+      for (const strat of strategies) {
+        if (!strat.getConfig().enabled) continue;
         const sig = strat.generateSignal(bars, withSector(series.meta));
         if (sig) {
           markSectorReal(sig, series.meta.code);
@@ -114,7 +150,7 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
         }
       }
     }
-    return aggregateSignals(signals).slice(0, req.topN);
+    return { signals: aggregateSignals(signals).slice(0, req.topN), filteredCount: filtered.size };
   }
 
   // 主路径：Worker 直连 SQLite 流式取池 + 流式算信号（内存仅驻留「当前一只」K 线）
@@ -124,11 +160,17 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
   const recent = req.recentBars ?? SCREEN_BARS;
   const asOf = req.asOf;
   const signals: Signal[] = [];
+  filteredCount = 0; // 池分支若未走到，这里重置一次，保证计数只反映本路径
   scanPool(
     db,
     { cap, asOf, order: 'desc', recentBars: recent },
     (meta, revBars) => {
       const bars = revBars.slice().reverse(); // 逆序取最近 N → 反转为升序
+      // 排除判定用**未切片**的 bars（见 excludedBy 注释）；asOf 由它自己判断落点
+      if (excludedBy(meta, bars, asOf)) {
+        filteredCount += 1;
+        return;
+      }
       const slice = asOf ? bars.filter((b) => b.date <= asOf) : bars;
       if (slice.length === 0) return;
       for (const strat of strategies) {
@@ -141,7 +183,7 @@ function handleScreener(req: Extract<WorkerRequest, { kind: 'screener' }>): Sign
       }
     },
   );
-  return aggregateSignals(signals).slice(0, req.topN);
+  return { signals: aggregateSignals(signals).slice(0, req.topN), filteredCount };
 }
 
 /**
@@ -498,7 +540,10 @@ function handle(req: WorkerRequest): WorkerResponse {
       return { kind: 'resonanceRank', id: req.id, ok: true, result: handleResonanceRank(req) };
     }
     if (req.kind === 'screener') {
-      return { kind: 'screener', id: req.id, ok: true, signals: handleScreener(req) };
+      {
+        const out = handleScreener(req);
+        return { kind: 'screener', id: req.id, ok: true, signals: out.signals, filteredCount: out.filteredCount };
+      }
     }
     if (req.kind === 'journalReplay') {
       return {

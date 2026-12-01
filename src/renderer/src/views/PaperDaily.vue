@@ -395,11 +395,31 @@ const detail = computed(() => {
                 @input="form.maxVolumePct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
               />
             </label>
+            <label class="text-[11px] text-muted">冲击系数（参与率√）
+              <input
+                :value="Math.round(form.impactCoef * 1000) / 10"
+                type="number" step="0.5" min="0" max="50" class="input w-full text-xs mt-0.5"
+                @input="form.impactCoef = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+              />
+            </label>
             <label class="text-[11px] text-muted flex items-end gap-1 pb-1">
               <input v-model="form.respectLimit" type="checkbox" @change="dirty = true" />
               遵守涨跌停
             </label>
+            <label class="text-[11px] text-muted flex items-end gap-1 pb-1" title="名称含 ST/*ST/退 的标的不进入候选">
+              <input v-model="form.excludeSt" type="checkbox" @change="dirty = true" />
+              排除 ST / 风险警示
+            </label>
+            <label class="text-[11px] text-muted flex items-end gap-1 pb-1" title="退市整理期内（15 个交易日）或已退市的标的不进入候选">
+              <input v-model="form.excludeDelist" type="checkbox" @change="dirty = true" />
+              排除退市整理期
+            </label>
           </div>
+          <p class="text-[11px] text-muted leading-relaxed">
+            冲击系数：成交价按「本单股数 / 当日成交量」的平方根劣化（系数 10 → 参与率 5% 时约贵 2.2%）。
+            调到 0 会让纸面净值变好，但那是<strong class="text-gray-300">成本被拿掉</strong>，不是策略变强。
+            排除项默认开启：ST 涨跌幅 5%、退市整理期 15 个交易日后强制摘牌，都与「持有 N 天」的假设冲突。
+          </p>
           <button class="btn btn-primary w-full" :disabled="busy || !dirty" @click="saveParams">保存参数</button>
         </div>
 

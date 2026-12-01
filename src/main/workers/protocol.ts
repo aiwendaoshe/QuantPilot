@@ -8,6 +8,7 @@ import type {
   LimitUpPoolResult,
   SentimentResult,
   ResonanceRankResult,
+  ScreenFilter,
 } from '../../shared/types/ipc';
 import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
 import type { ParamRobustnessConfig, ParamRobustnessResult } from '../../shared/types/paramRobustness';
@@ -37,6 +38,11 @@ export interface ScreenerPayload {
   /** 截止日期（含当日），缺省 = 序列末根 */
   asOf?: string;
   topN: number;
+  /**
+   * v0.9.44 口径过滤：排除 ST / 退市整理标的。
+   * 在**池扫描阶段**就过滤，而不是选完 TopN 再筛 —— 后者会让 `topN=5` 实际只出 2 只。
+   */
+  filter?: ScreenFilter;
   /** 兜底/测试用：主进程已读好的池 */
   pool?: StockSeries[];
 }
@@ -230,7 +236,7 @@ export type WorkerPayload =
 export type WorkerRequest = WorkerPayload & { id: number };
 
 export type WorkerResponse =
-  | { kind: 'screener'; id: number; ok: true; signals: Signal[] }
+  | { kind: 'screener'; id: number; ok: true; signals: Signal[]; filteredCount?: number }
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }
   | { kind: 'limitup'; id: number; ok: true; result: LimitUpPoolResult }
   | { kind: 'sentiment'; id: number; ok: true; result: SentimentResult }

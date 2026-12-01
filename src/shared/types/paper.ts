@@ -37,6 +37,22 @@ export interface PaperParams {
   limitBufferPct: number;
   /** 是否遵守涨跌停（日常化必须为 true；关掉只用于对照） */
   respectLimit: boolean;
+  /**
+   * 冲击成本系数（v0.9.44，默认 0.10）。
+   * 成交价按参与率（本单股数 / 当日成交量）平方根劣化：5% 参与率约 2.2%、1% 约 1%。
+   * 0 = 关闭（对照实验用）——关掉会让纸面净值变好，**那不是策略变强了，是成本被拿掉了**。
+   */
+  impactCoef: number;
+  /**
+   * 选股层排除风险警示股（ST / *ST，v0.9.44，默认 true）。
+   * 口径理由：ST 涨跌幅 5%、退市风险高、流动性差，与本策略「按动量追强势」的假设冲突。
+   */
+  excludeSt: boolean;
+  /**
+   * 选股层排除退市整理期标的（v0.9.44，默认 true）。
+   * 整理期连续跌停概率高、15 个交易日后强制摘牌，任何「持有 N 天等回归」的策略都不适用。
+   */
+  excludeDelist: boolean;
 }
 
 export const DEFAULT_PAPER_PARAMS: PaperParams = {
@@ -50,6 +66,9 @@ export const DEFAULT_PAPER_PARAMS: PaperParams = {
   holdDays: 8,
   limitBufferPct: 0.02,
   respectLimit: true,
+  impactCoef: 0.1,
+  excludeSt: true,
+  excludeDelist: true,
 };
 
 function num(v: unknown, fallback: number, min: number, max: number): number {
@@ -76,11 +95,34 @@ export function normalizePaperParams(input?: Partial<PaperParams> | null): Paper
     holdDays: Math.round(num(x.holdDays, d.holdDays, 1, 120)),
     limitBufferPct: num(x.limitBufferPct, d.limitBufferPct, 0, 0.2),
     respectLimit: typeof x.respectLimit === 'boolean' ? x.respectLimit : d.respectLimit,
+    impactCoef: num(x.impactCoef, d.impactCoef, 0, 0.5),
+    // 布尔项只认真正的 boolean：传 'false' 字符串不能悄悄变成 true
+    excludeSt: typeof x.excludeSt === 'boolean' ? x.excludeSt : d.excludeSt,
+    excludeDelist: typeof x.excludeDelist === 'boolean' ? x.excludeDelist : d.excludeDelist,
   };
 }
 
-/** 单笔结算结果（把「昨天挂的这张单今天到底成没成」写成一条可读记录） */
-export interface PaperSettlement {
+/**
+ * 退市口径上下文（v0.9.44）—— 结算与建单时按订单涉及的少数标的现算，不做全市场扫描。
+ *
+ * ★ 为什么要在结算时算：退市整理期**首日无涨跌幅限制**，那天不存在「一字跌停封死卖不掉」；
+ *   若仍按 ±10% 判封板，就会凭空造出一条卖不出去的假失败，而偏差方向恰好是「少亏」。
+ */
+export interface PaperDelistContext {
+  name: string;
+  /** 退市日（`''` = 在市或未知） */
+  outDate: string;
+  /** 该交易日是否落在退市整理期内 */
+  inWindow: boolean;
+  /** 该交易日是否**无涨跌幅限制**（整理期首日） */
+  noPriceLimit: boolean;
+  /** 名称是否为 ST / 退市整理标的 */
+  riskName: boolean;
+  /** 判定依据（写进留痕，事后能回答「凭什么这么判」） */
+  basis: string;
+}
+
+/** 单笔结算结果（把「昨天挂的这张单今天到底成没成」写成一条可读记录） */export interface PaperSettlement {
   orderId: number;
   code: string;
   name: string;

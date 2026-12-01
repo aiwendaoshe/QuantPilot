@@ -14,6 +14,12 @@ import type {
 } from '../src/shared/types/order';
 import type { StrategyBase } from './StrategyBase';
 import { limitUpRatio, isLimitUpStrict, isOneWordLimitUpStrict } from './indicators';
+import {
+  DEFAULT_DELIST_TAIL_DAYS,
+  isNoLimitDate,
+  resolveDelistWindowOfBars,
+} from './delistGuard';
+import { impactOf, DEFAULT_IMPACT_COEF } from './paperFill';
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, type RiskLimits, type RiskState } from '../src/shared/riskGate';
 import { rankScoreOf } from './scoring';
 import { applyEvent, rebuildFromEvents } from './orderMachine';
@@ -67,18 +73,10 @@ const STOP_EXTRA_SLIP = 0.002;
 /**
  * 退市整理期长度（交易日）。
  * 2020 年退市新规后，沪深主板 / 创业板 / 科创板的退市整理期均为 15 个交易日
- * （此前主板为 30 个）。这里默认 15 并允许 `options.delistTailDays` 覆盖；
- * 宁可少判也不多判 —— 把正常下跌误当整理期，会凭空给策略加上不存在的约束。
+ * （此前主板为 30 个）。常量与判定统一放在 strategy/delistGuard.ts，
+ * 让回测、paper 结算、选股层共用同一份口径 —— 三处各写一套必然分叉，且分叉不报错。
  */
-const DEFAULT_DELIST_TAIL_DAYS = 15;
-/** 退市整理期单日可卖出量 = 当日成交量 × 此比例（整理期流动性枯竭，真实成交远小于常态） */
 const DEFAULT_DELIST_VOLUME_FACTOR = 0.2;
-/**
- * 「数据末尾 ≈ 退市日」的最大容差（自然日）。
- * 只有数据确实结束在退市日附近，才敢把尾部 N 根当作退市整理期；
- * 数据被截断（例如只抓到 2024 年而退市日在 2025 年）时不宣称整理期 —— 不知道就不假设。
- */
-const DELIST_END_TOLERANCE_DAYS = 10;
 
 /** 卖出原因 */
 type ExitReason =
@@ -89,14 +87,6 @@ type ExitReason =
   | 'endOfRange'
   /** v0.9.41：退市整理期结束仍卖不掉，被迫按最后可得收盘价清算（最乐观假设） */
   | 'delistForced';
-
-/** 两个 ISO 日期之间的自然日差（绝对值无关方向时用 Math.abs） */
-function daysBetweenIso(a: string, b: string): number {
-  const ta = Date.parse(`${a}T00:00:00Z`);
-  const tb = Date.parse(`${b}T00:00:00Z`);
-  if (!Number.isFinite(ta) || !Number.isFinite(tb)) return Number.NaN;
-  return Math.round((tb - ta) / 86400000);
-}
 
 interface Position {
   entryDate: string;
@@ -147,6 +137,8 @@ export function runBacktest(
   /** code → 退市整理期的日期集合（仅「数据末根 ≈ 退市日」的标的会被收录） */
   const delistTail = new Map<string, Set<string>>();
   const delistOutDate = new Map<string, string>();
+  /** v0.9.44：code → 整理期**首日**（该日无涨跌幅限制） */
+  const delistFirstDay = new Map<string, string>();
 
   for (const s of pool) {
     const m = new Map<string, DailyBar>();
@@ -155,14 +147,12 @@ export function runBacktest(
     nameByCode.set(s.meta.code, s.meta.name);
     if (s.bars.length) lastBarDate.set(s.meta.code, s.bars[s.bars.length - 1].date);
 
-    const out = (s.meta.outDate ?? '').trim();
-    if (!out || s.bars.length === 0) continue;
-    const last = s.bars[s.bars.length - 1].date;
-    const gap = Math.abs(daysBetweenIso(last, out));
-    // 数据没跑到退市日附近（被截断 / 该股在区间之后才退市）→ 不宣称整理期
-    if (!Number.isFinite(gap) || gap > DELIST_END_TOLERANCE_DAYS) continue;
-    delistTail.set(s.meta.code, new Set(s.bars.slice(-delistTailDays).map((b) => b.date)));
-    delistOutDate.set(s.meta.code, out);
+    // v0.9.44：窗口判定统一走 delistGuard（与 paper 结算、选股层同一份口径）
+    const win = resolveDelistWindowOfBars(s.bars, s.meta.outDate, delistTailDays);
+    if (!win) continue;
+    delistTail.set(s.meta.code, new Set(win.dates));
+    delistOutDate.set(s.meta.code, win.outDate);
+    delistFirstDay.set(s.meta.code, win.firstDay);
   }
 
   /** 该股是否为「已退市且数据结束于退市日附近」的标的 */
@@ -186,6 +176,8 @@ export function runBacktest(
   const positionPct = Math.max(0, Math.min(1, Number(options.positionPct ?? riskLimits.maxSinglePct)));
   const maxPositions = Math.max(1, Math.floor(Number(options.maxPositions ?? riskLimits.maxPositions)));
   const maxVolumePct = Math.max(0, Math.min(1, Number(options.maxVolumePct ?? 0.05)));
+  /** v0.9.44：冲击成本系数（0 = 关闭） */
+  const impactCoef = Math.max(0, Number(options.impactCoef ?? DEFAULT_IMPACT_COEF));
 
   let cash = options.initialCapital;
   const positions = new Map<string, Position>();
@@ -294,12 +286,18 @@ export function runBacktest(
   const commission = (amount: number): number =>
     Math.max(amount * options.commissionRate, minCommission);
 
-  /** 该 bar 是否涨停封板（买不进）/ 跌停封死（卖不出） */
+  /**
+   * 该 bar 是否涨停封板（买不进）/ 跌停封死（卖不出）。
+   * v0.9.44：退市整理期**首日无涨跌幅限制**，不存在「板」这回事 ——
+   * 那天的一字形态是极端涨跌（常常 -50% 以上），但盘口是活的，不能判成「卖不掉」。
+   */
+  const noLimitAt = (code: string, date: string): boolean => isNoLimitDate(delistFirstDay.get(code), date);
   const isBuyBlocked = (code: string, bar: DailyBar): boolean =>
     respectLimit &&
+    !noLimitAt(code, bar.date) &&
     isLimitUpStrict(bar, limitUpRatio(code, nameByCode.get(code) ?? ''));
   const isSellBlocked = (code: string, bar: DailyBar): boolean => {
-    if (!respectLimit) return false;
+    if (!respectLimit || noLimitAt(code, bar.date)) return false;
     const ratio = limitUpRatio(code, nameByCode.get(code) ?? '');
     // 跌停封死：收盘=最低 且 跌幅到位（用 isLimitUpStrict 的对称式判断跌停）
     const limitPrice = Math.round(bar.preClose * (1 - ratio) * 100) / 100;
@@ -366,7 +364,11 @@ export function runBacktest(
   ): void => {
     const sellQty = Math.min(Math.max(0, Math.floor(qty)), pos.qty);
     if (sellQty <= 0) return;
-    const gross = sellQty * exitPrice;
+    // ★ v0.9.44 冲击成本：卖出参与率越高，成交价越差（只向不利方向）。
+    //   成交量缺失时不施加 —— 没有分母就不编数字。
+    const sellImpact = impactOf(sellQty, barByDate.get(code)?.get(date)?.volume, impactCoef);
+    const px = Math.max(1e-6, exitPrice * (1 - sellImpact));
+    const gross = sellQty * px;
     const fee = commission(gross);
     const stamp = gross * stampTax; // 印花税仅卖出收取
     const net = gross - fee - stamp;
@@ -380,7 +382,7 @@ export function runBacktest(
     if (emitOrders) {
       const so = openOrder(code, 'sell', sellQty, date, `卖出委托：${reason}`);
       if (advanceOrder(so, 'accept', 0, null, date, '撮合受理')) {
-        advanceOrder(so, 'fill', sellQty, exitPrice, date, reason);
+        advanceOrder(so, 'fill', sellQty, px, date, reason);
       }
       sellOrderId = so.id;
     }
@@ -391,7 +393,7 @@ export function runBacktest(
       entryPrice: pos.entryPrice,
       qty: sellQty,
       exitDate: date,
-      exitPrice,
+      exitPrice: px,
       // 收益率与资金结算同一口径：净收益 / 含佣金买入成本
       pnlPct: buyCost > 0 ? netPnl / buyCost : 0,
       netPnl,
@@ -479,15 +481,28 @@ export function runBacktest(
         }
         // 容量信息缺失（volume=0）时如实计数，不假装有约束也没假装没有
         if (!(bm.volume > 0)) capacityUnknown++;
-        const qty = Math.min(qtyByBudget, gate.maxQty);
+        let qty = Math.min(qtyByBudget, gate.maxQty);
         if (qty > 0 && qty < qtyByBudget && qtyByBudget > 0) capacityCapped++;
+        // ★ v0.9.44 冲击成本：成交价按参与率平方根劣化（买方更贵）。
+        //   注意「部分成交的价格劣化」是自动成立的：参与率按**实际成交股数**算，
+        //   被容量截断到一半时只承担一半的冲击，不是一刀切。
+        let buyPx = price;
+        const recalc = (): void => {
+          buyPx = price * (1 + impactOf(qty, bm.volume, impactCoef));
+        };
+        recalc();
+        // 价格被自己推高后可能超出可用现金（预算原本按未劣化价算）→ 逐手回退并重算参与率
+        while (qty >= LOT_SIZE && qty * buyPx + commission(qty * buyPx) > cash + 1e-6) {
+          qty -= LOT_SIZE;
+          recalc();
+        }
         if (qty >= LOT_SIZE) {
-          cash -= qty * price + commission(qty * price); // 佣金（买入无印花税）
-          positions.set(pb.code, { entryDate: date, entryPrice: price, qty, buyOrderId: orderRec?.id });
+          cash -= qty * buyPx + commission(qty * buyPx); // 佣金（买入无印花税）
+          positions.set(pb.code, { entryDate: date, entryPrice: buyPx, qty, buyOrderId: orderRec?.id });
           if (orderRec) {
             advanceOrder(orderRec, 'accept', 0, null, date, '撮合受理');
             if (qty < qtyByBudget) {
-              advanceOrder(orderRec, 'partialFill', qty, price, date, gate.reason);
+              advanceOrder(orderRec, 'partialFill', qty, buyPx, date, gate.reason);
               advanceOrder(
                 orderRec,
                 'cancel',
@@ -497,7 +512,7 @@ export function runBacktest(
                 `剩余 ${qtyByBudget - qty} 股未成交（容量/额度约束，如实撤单而非假装全成）`,
               );
             } else {
-              advanceOrder(orderRec, 'fill', qty, price, date, '全部成交');
+              advanceOrder(orderRec, 'fill', qty, buyPx, date, '全部成交');
             }
           }
         } else if (orderRec) {
@@ -849,13 +864,20 @@ function buildResult(
   // 审计修复：夏普减无风险利率（默认 2%/年）
   const rfDaily = (options.riskFreeRate ?? 0.02) / 252;
   const sharpe = std > 0 ? ((mean - rfDaily) / std) * Math.sqrt(252) : 0;
+  /** v0.9.44：冲击成本系数（notes 里要如实写明「开没开、开多少」） */
+  const impactCoef = Math.max(0, Number(options.impactCoef ?? DEFAULT_IMPACT_COEF));
 
   const notes: string[] = [
     options.tPlusOne ? 'T+1：信号次日开盘成交，买入当日不可卖出' : '⚠️ 非 T+1 模式：当日收盘信号当日成交，属乐观假设、不可实盘复现',
     options.respectLimitUpDown !== false
-      ? '涨跌停建模：涨停封板不可买入、跌停封死顺延卖出（按 ST5%/主板10%/创业科创20%/北交所30% 区分）'
+      ? '涨跌停建模：涨停封板不可买入、跌停封死顺延卖出（按 ST5%/主板10%/创业科创20%/北交所30% 区分；'
+        + '退市整理期首日无涨跌幅限制，该日不判封板）'
       : '⚠️ 未建模涨跌停（可能出现无法成交的僵尸成交）',
     `交易成本：佣金万 ${(options.commissionRate * 10000).toFixed(1)}（最低 ${options.minCommission ?? DEFAULT_MIN_COMMISSION} 元）+ 卖出印花税千 ${((options.stampTaxRate ?? DEFAULT_STAMP_TAX) * 1000).toFixed(0)} + 双边滑点`,
+    impactCoef > 0
+      ? `冲击成本（v0.9.44）：成交价按参与率平方根劣化，系数 ${impactCoef}（参与率 5% → 约 2.2%、1% → 约 1%）；`
+        + '成交量缺失的交易日不施加冲击（没有分母就不编数字）'
+      : '⚠️ 未建模冲击成本：按此口径成交价一分不差，等于假设自己的单子对市场没有影响',
     '止损价为日线理想成交假设（已加额外滑点惩罚）；qfq 前复权序列随除权重绘，历史绝对价位非当时实盘价',
   ];
   if (m.selectionMode === 'topN') {
@@ -889,7 +911,8 @@ function buildResult(
           ? '100% = 只做披露、不折价；真实退市后转老三板残值通常远低于此，'
             + '想看保守情形请把 delistRecoveryRate 调到 0~0.3'
           : '已按此比例折价计算，这是你显式声明的假设，不是日 K 里的真实数字')
-        + '）',
+        + '）；'
+        + '整理期首日无涨跌幅限制（该日不适用「跌停封死卖不掉」，盘中临时停牌未建模）',
     );
   } else {
     notes.push(

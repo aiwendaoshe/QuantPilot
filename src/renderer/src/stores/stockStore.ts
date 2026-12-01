@@ -50,6 +50,8 @@ export interface ScreenMeta {
   computedAt: string | null;
   /** 结果依赖的数据日期（库内最后一根 K 线日期） */
   dataDate: string | null;
+  /** v0.9.44：被「排除 ST / 退市整理」口径挡掉的标的数（0 或 undefined = 没挡掉） */
+  filteredCount?: number;
 }
 
 interface StockState {
@@ -201,6 +203,7 @@ export const useStockStore = defineStore('stock', {
           cached: res.cached,
           computedAt: res.computedAt,
           dataDate: res.dataDate,
+          filteredCount: res.filteredCount,
         };
       } finally {
         this.loading = false;

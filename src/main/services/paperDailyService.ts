@@ -283,7 +283,9 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         positionValue: null,
         dayPnl: null,
         blockers,
-        detail: { trigger, params },
+        // v0.9.44：notes 必须落库 —— 「这天为什么只买了 0 只」要在**重启之后**还能从
+        // 运行记录里读回来，而不是只在当次返回的对象里活一次。
+        detail: { trigger, params, notes },
       });
     } catch {
       /* 记录失败不影响「如实返回 blocked」 */
@@ -327,6 +329,19 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
   try {
     /* ================= Step 1：结算昨天及以前挂出的单 ================= */
     const pendingOrders = dataService.orderOpenBefore(tradeDate);
+    /**
+     * v0.9.44 退市口径上下文：只对本次真正结算的订单标的一次性算好。
+     * 用它回答两件事 —— ① 该日是否「无涨跌幅限制」（整理期首日，不能判一字跌停封死）；
+     * ② 该标的是不是 ST / 整理期（建仓前的第二道拦截，第一道在选股层）。
+     */
+    const delistCtx = (() => {
+      try {
+        return dataService.delistContextOf(pendingOrders.map((o) => o.code), tradeDate);
+      } catch (e) {
+        notes.push(`退市口径查询失败（本轮不做无涨跌幅/ST 判定）：${e instanceof Error ? e.message : String(e)}`);
+        return new Map<string, import('@shared/types/paper').PaperDelistContext>();
+      }
+    })();
     for (const o of pendingOrders) {
       const remaining = Math.max(0, Number(o.orderQty) - Number(o.filledQty));
       const limit = Number(o.limitPrice) || 0;
@@ -337,6 +352,7 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
       }
 
       const bar = bars.get(o.code) ?? null;
+      const dctx = delistCtx.get(o.code);
       const d = evaluateFill({
         side: o.side,
         code: o.code,
@@ -345,7 +361,17 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         qty: remaining,
         bar,
         respectLimit: params.respectLimit,
+        // v0.9.44：整理期首日无涨跌幅限制 → 不判封板；成交量用于算参与率 → 冲击成本
+        noPriceLimit: dctx?.noPriceLimit === true,
+        volume: bar ? bar.volume : null,
+        impactCoef: params.impactCoef,
       });
+      if (dctx?.noPriceLimit) {
+        notes.push(
+          `${o.name}(${o.code}) ${tradeDate} 为退市整理期首日（无涨跌幅限制），`
+          + '不按封板判定；该日盘中临时停牌未建模',
+        );
+      }
 
       const at = atCloseOf(tradeDate);
       const core = {
@@ -547,10 +573,25 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
 
     /* ================= Step 3：按当日数据选股 → 过闸门 → 挂买单 ================= */
     // ★ asOf=tradeDate：选股只看到 tradeDate 及以前的数据（无未来函数）
-    const screen = await strategyService.runScreener({ date: tradeDate }, params.topN);
+    // ★ v0.9.44：把 ST / 退市整理标的的排除口径**显式传下去**，而不是靠选股层默认值 ——
+    //   默认值会随版本变，而「这一天的纸面净值是按什么口径选出来的」必须钉死在参数里。
+    const screen = await strategyService.runScreener(
+      {
+        date: tradeDate,
+        filter: { excludeSt: params.excludeSt, excludeDelisting: params.excludeDelist },
+      },
+      params.topN,
+    );
     // ★ 选股缓存只存一份，跑完历史日期后必须作废，否则仪表盘会把历史日的结果当成最新结果展示
     strategyService.invalidateScreenCache('paperDaily');
     const signals = screen.signals ?? [];
+    if (typeof screen.filteredCount === 'number' && screen.filteredCount > 0) {
+      notes.push(
+        `选股层已排除 ${screen.filteredCount} 只风险标的（`
+        + `${params.excludeSt ? 'ST/风险警示' : '未排除 ST'}、`
+        + `${params.excludeDelist ? '退市整理期' : '未排除退市整理'}）`,
+      );
+    }
 
     const acc2 = accountOf(params, bars, tradeDate);
     const limits = limitsOf(params);
@@ -568,9 +609,19 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
     let reservedValue = acc2.pendingBuyValue;
     let reservedCount = acc2.pendingCount;
     let cashLeft = acc2.cash;
-    const candidateNames = namesOf(signals.slice(0, params.topN).map((s) => s.code));
+    const topSignals = signals.slice(0, params.topN);
+    const candidateNames = namesOf(topSignals.map((s) => s.code));
+    /** v0.9.44：候选标的的退市口径（建仓前的第二道拦截，与选股层同一份判定） */
+    const candCtx = (() => {
+      try {
+        return dataService.delistContextOf(topSignals.map((s) => s.code), tradeDate);
+      } catch {
+        return new Map<string, import('@shared/types/paper').PaperDelistContext>();
+      }
+    })();
+    let riskBlockedCandidates = 0;
 
-    for (const sig of signals.slice(0, params.topN)) {
+    for (const sig of topSignals) {
       const code = sig.code;
       const name = sig.name || candidateNames.get(code) || code;
       const push = (ok: boolean, orderId: number, qty: number, price: number, reason: string): void => {
@@ -589,6 +640,23 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
       if (!bar || !(bar.close > 0)) {
         push(false, 0, 0, 0, '当日无 K 线（停牌/未上市），不建单也不猜价');
         continue;
+      }
+
+      /* v0.9.44 第二道拦截：选股层已排除 ST / 退市整理，这里再判一次。
+         为什么要有第二道：signals 可能来自缓存（旧口径算的），也可能参数被中途改动；
+         而「买进一只 15 天后强制摘牌的票」这种错误的代价，比多一次判断大得多。 */
+      const dc = candCtx.get(code);
+      if (dc) {
+        if (params.excludeSt && dc.riskName) {
+          riskBlockedCandidates += 1;
+          push(false, 0, 0, 0, `${name} 属风险警示股（名称含 ST/退），按当前口径排除建仓`);
+          continue;
+        }
+        if (params.excludeDelist && (dc.inWindow || (dc.outDate && dc.outDate <= tradeDate))) {
+          riskBlockedCandidates += 1;
+          push(false, 0, 0, 0, `${name} 处于退市整理期或已退市（${dc.basis}），按当前口径排除建仓`);
+          continue;
+        }
       }
 
       const limit = limitPriceOf(bar.close, 'buy', params.limitBufferPct);
@@ -647,6 +715,12 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
     }
 
     /* ================= Step 4：记账（当日收盘快照） ================= */
+    if (riskBlockedCandidates > 0) {
+      notes.push(
+        `建单前第二道拦截：${riskBlockedCandidates} 只候选因 ST/退市整理口径被拒（选股层已拦一次，`
+        + '这里是防「缓存里的旧口径结果」和「参数中途被改」的兜底）',
+      );
+    }
     const finalAcc = accountOf(params, bars, tradeDate);
     const baseline = prevEqRow ? prevEqRow.equity : params.initialCapital;
     const dayPnl = round2(finalAcc.equity - baseline);
@@ -687,6 +761,8 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         trigger,
         backfill,
         params,
+        // v0.9.44：把 notes 一并留痕（选股层排除了几只、有没有整理期首日、第二道拦截拒了几只）
+        notes,
         settlements,
         exitOrders,
         entryOrders,
@@ -763,7 +839,7 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         positionValue: null,
         dayPnl: null,
         blockers: [msg],
-        detail: { trigger, params },
+        detail: { trigger, params, notes },
       });
     } catch {
       /* 记录失败就不再折腾 */

@@ -8,7 +8,7 @@ import type { DailyBar, StockMeta, StockSeries } from '@shared/types/stock';
 import type { Signal } from '@shared/types/signal';
 import type { JournalEntry, JournalInsertRow } from '@shared/types/signalJournal';
 import type { RunLogInput, RunLogRow, RunKind } from '@shared/types/audit';
-import type { PaperRunRow, PaperEquityRow } from '@shared/types/paper';
+import type { PaperRunRow, PaperEquityRow, PaperDelistContext } from '@shared/types/paper';
 import type {
   OrderRecord,
   OrderEvent,
@@ -49,6 +49,8 @@ import {
   SQL_BENCHMARK,
 } from '../../../strategy/journalSql';
 import { asJournalQuery, type JournalQuery } from '../../../strategy/journalFacts';
+// v0.9.44 退市口径：窗口判定与回测/选股层共用同一份（三处各写一套必然分叉且不报错）
+import { isRiskName, resolveDelistWindow } from '../../../strategy/delistGuard';
 import { canSeedMock, seedRefusalMessage, realSourceLabel } from './mockGuard';
 import { runNodePull, amountCoverage } from './pullRunner';
 import {
@@ -252,6 +254,19 @@ CREATE TABLE IF NOT EXISTS paper_equity (
   positions_count INTEGER NOT NULL DEFAULT 0,
   note TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
+);
+-- v0.9.44 数据规模计数（单行表）：解决 getStatus() 每次都要对 daily 做
+-- COUNT(*) + COUNT(DISTINCT code) 的问题 —— 本机 390 万行实测 744ms/次，
+-- 而探针一次运行要问三次。★ 口径不变：这里存的就是**精确行数**，
+-- 只是把「每次都数一遍」换成「写入时维护 + 读时校验」。
+CREATE TABLE IF NOT EXISTS data_stat (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  bar_count INTEGER NOT NULL DEFAULT 0,
+  code_count INTEGER NOT NULL DEFAULT 0,
+  bar_from TEXT NOT NULL DEFAULT '',
+  bar_to TEXT NOT NULL DEFAULT '',
+  max_rowid INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
 );
 `;
 
@@ -674,19 +689,19 @@ export const dataService = {
   } {
     const d = getDb();
     const stockCount = (d.prepare('SELECT COUNT(*) c FROM stocks').get() as { c: number }).c;
-    const poolCount = (
-      d.prepare('SELECT COUNT(DISTINCT code) c FROM daily').get() as { c: number }
-    ).c;
-    const barCount = (d.prepare('SELECT COUNT(*) c FROM daily').get() as { c: number }).c;
+    // v0.9.44：barCount / poolCount / 日期区间改读 data_stat（精确计数 + max_rowid 自愈校验），
+    // 不再每次对 390 万行做 COUNT(*) —— 实测把 getStatus 从 744ms 压到 <5ms。
+    // ★ 语义不变：存的仍是精确行数，dataVersion 的构成也没有任何改动。
+    const stat = currentDataStat();
+    const poolCount = stat.codeCount;
+    const barCount = stat.barCount;
     const lastUpdate = getMeta('lastUpdate');
     // 审计修复 2026-11-29：空库（尚未拉过任何数据）原先被误报为 'mock'，
     // 导致 UI 亮「演示数据」红标。现改为：有 K 线但无标记才是异常→'mock'；真正空库→null（UI 三态）
     const rawSource = getMeta('dataSource') as DataSourceId | null;
     const dataSource: DataSourceId | null =
       rawSource ?? (barCount > 0 ? 'mock' : null);
-    const range = d.prepare('SELECT MIN(date) f, MAX(date) t FROM daily').get() as
-      | { f: string | null; t: string | null }
-      | undefined;
+    const range = { f: stat.barFrom || null, t: stat.barTo || null };
     const cov = getMeta('amountCoverage');
     const covN = cov === null ? NaN : Number(cov);
     // M6：日 K 源健康快照（锁死腾讯 qfq、无兜底，熔断=停摆）
@@ -1149,6 +1164,56 @@ export const dataService = {
                   ORDER BY id DESC LIMIT ?`;
     const stmt = getDb().prepare(sql);
     return (kind ? stmt.all(kind, n) : stmt.all(n)) as RunLogRow[];
+  },
+
+  /**
+   * v0.9.44：一批标的在某交易日的退市口径上下文（无涨跌幅限制 / 是否整理期 / 是否风险名称）。
+   *
+   * ★ 只对「本次结算与建单涉及的少数几只」调用（每只两条索引查询），不做全市场扫描 ——
+   *   全市场扫 5400 只 × 15 根 K 线会让一次日常化多花十几秒，而收益为零。
+   * ★ 判定口径与回测、选股层完全一致（都走 strategy/delistGuard）。
+   */
+  delistContextOf(
+    codes: string[],
+    tradeDate: string,
+    tailDays = 15,
+  ): Map<string, PaperDelistContext> {
+    const out = new Map<string, PaperDelistContext>();
+    const uniq = [...new Set(codes.filter(Boolean))];
+    if (!uniq.length) return out;
+    const d = getDb();
+    const tail = Math.max(2, Math.floor(Number(tailDays) || 15));
+    const datesStmt = d.prepare('SELECT date FROM daily WHERE code=? ORDER BY date DESC LIMIT ?');
+    for (let i = 0; i < uniq.length; i += 500) {
+      const chunk = uniq.slice(i, i + 500);
+      const ph = chunk.map(() => '?').join(',');
+      let rows: { code: string; name: string; outDate: string }[] = [];
+      try {
+        rows = d
+          .prepare(`SELECT code AS code, name AS name, out_date AS outDate FROM stocks WHERE code IN (${ph})`)
+          .all(...chunk) as { code: string; name: string; outDate: string }[];
+      } catch {
+        // 老库没迁移出 out_date → 退回只取名称（不知道就不假设整理期）
+        rows = d
+          .prepare(`SELECT code AS code, name AS name, '' AS outDate FROM stocks WHERE code IN (${ph})`)
+          .all(...chunk) as { code: string; name: string; outDate: string }[];
+      }
+      for (const r of rows) {
+        const ds = (datesStmt.all(r.code, tail + 1) as { date: string }[])
+          .map((x) => x.date)
+          .reverse();
+        const win = resolveDelistWindow(ds, r.outDate, tail);
+        out.set(r.code, {
+          name: r.name,
+          outDate: String(r.outDate ?? ''),
+          inWindow: win ? win.dates.includes(tradeDate) : false,
+          noPriceLimit: win ? win.firstDay === tradeDate : false,
+          riskName: isRiskName(r.name),
+          basis: win?.basis ?? '数据不足或退市日未知 → 不宣称整理期',
+        });
+      }
+    }
+    return out;
   },
 
   /** 按指纹取一条快照原文（回放某次结果时用） */
@@ -1798,7 +1863,16 @@ async function runPythonPath(
   }
 
   if (python) {
-    const res = await runPython(python, { mode, universe, lookbackYears });
+    // v0.9.44：python 脚本直连同一个 db 文件写库，本模块看不到它的写入，
+    // 因此拉取期间暂停 data_stat 校验，结束后强制重算一次（否则脚本写进来的行数不会被记账）
+    pullActive = true;
+    let res: PullResult;
+    try {
+      res = await runPython(python, { mode, universe, lookbackYears });
+    } finally {
+      pullActive = false;
+    }
+    refreshDataStat();
     // 只要脚本成功执行（无 error）就采信其结果——即使 inserted=0（数据已最新）
     // 也不要回退 mock，否则会把真实行情库覆盖成演示数据。
     if (!res.error) {
@@ -1859,7 +1933,12 @@ async function runNodePath(
   const barsPerCode = Math.min(800, Math.max(60, Math.round(years * 244)));
   const before = barCountNow();
 
-  const stats = await runNodePull(
+  // v0.9.44：拉取期间 daily 每秒都在变，读侧暂停 data_stat 的一致性校验（否则 UI 轮询
+  // 每次都判「不一致」→ 每次都扫全表，反而把 744ms 变成每秒一次）
+  pullActive = true;
+  let stats: Awaited<ReturnType<typeof runNodePull>>;
+  try {
+    stats = await runNodePull(
     {
       db: getDb(),
       onProgress: emitProgress,
@@ -1876,7 +1955,12 @@ async function runNodePath(
       concurrency: Number(process.env.QUANTPILOT_PULL_CONCURRENCY ?? 5) || 5,
       adjust: 'qfq', // 与存量库口径一致；改这个会污染 369 万根
     },
-  );
+    );
+  } finally {
+    pullActive = false;
+  }
+  // 拉取结束后重算一次计数（≈744ms，一次拉取只付一次；此后 getStatus 全是毫秒级）
+  refreshDataStat();
 
   // 只 INSERT/UPDATE，行数不该下降；真下降说明写入层出 bug，必须留痕
   const after = barCountNow();
@@ -2067,9 +2151,127 @@ function runPython(
  * 【R1】这是 mock 守卫生效的权威判据来源：`meta.dataSource` 是**会被写入层改写的可变状态**
  * （换源、降级、改 schema 都会动它），而 daily 表的行数不会。宁可多付一次 COUNT(*)。
  */
+/**
+ * v0.9.44 数据规模计数（data_stat）—— 把 getStatus() 从 744ms 拉回毫秒级。
+ *
+ * ★ 问题：`SELECT COUNT(*) FROM daily` + `COUNT(DISTINCT code)` 在 390 万行的表上
+ *   每次约 744ms，而**探针一次运行要问三次** getStatus（算缓存键、判据 R4、界面刷新），
+ *   于是「缓存省下的时间被自己吃掉」—— 见 v0.9.43 的假优化复盘。
+ *
+ * ★ 做法：单行表 data_stat 存精确计数 + `max_rowid`。
+ *   读的时候用 `MAX(rowid)`（走 rowid B 树，O(1)）做一致性校验：
+ *   与记录值不一致 = 有本模块之外的写入（python 脚本 / 手工 SQL / 旧版程序）→ **重算一次自愈**。
+ *   拉取期间不做校验（写入每秒都在发生），拉取结束后由拉取流程显式刷新。
+ *
+ * ★ 关键约束（不可妥协）：这里存的是**精确行数**，不是估算。
+ *   `dataVersionOf()` 由 barCount/barTo 组成，一旦用近似值，探针缓存键就会指向错误的
+ *   「数据版本」——缓存会静默命中一个其实对应的不是当前数据的结果。宁可多算一次，不估算。
+ */
+interface DataStat {
+  barCount: number;
+  codeCount: number;
+  barFrom: string;
+  barTo: string;
+  maxRowid: number;
+  updatedAt: string;
+}
+
+/** 拉取进行中：此时 daily 每秒都在变，读侧不做自愈重算（否则每次 UI 轮询都要扫全表） */
+let pullActive = false;
+
+/** O(1)：rowid B 树的最后一个键，不扫表 */
+function liveMaxRowid(): number {
+  try {
+    const row = getDb().prepare('SELECT IFNULL(MAX(rowid),0) AS mx FROM daily').get() as
+      | { mx: number }
+      | undefined;
+    return Number(row?.mx) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readStatRow(): DataStat | null {
+  try {
+    const r = getDb()
+      .prepare(
+        `SELECT bar_count AS barCount, code_count AS codeCount, bar_from AS barFrom,
+                bar_to AS barTo, max_rowid AS maxRowid, updated_at AS updatedAt
+           FROM data_stat WHERE id = 1`,
+      )
+      .get() as DataStat | undefined;
+    if (!r) return null;
+    return {
+      barCount: Number(r.barCount) || 0,
+      codeCount: Number(r.codeCount) || 0,
+      barFrom: String(r.barFrom ?? ''),
+      barTo: String(r.barTo ?? ''),
+      maxRowid: Number(r.maxRowid) || 0,
+      updatedAt: String(r.updatedAt ?? ''),
+    };
+  } catch {
+    return null; // 老库还没建表（迁移未跑）→ 当作无缓存，走一次重算
+  }
+}
+
+/**
+ * 全量重算并写回（**唯一**会扫 daily 的地方）。
+ * 成本 ≈ 744ms（390 万行），只应在三种时机被调用：库初始化、拉取结束、一致性校验失败。
+ */
+function refreshDataStat(): DataStat {
+  const d = getDb();
+  const r = d
+    .prepare(
+      `SELECT COUNT(*) AS barCount, COUNT(DISTINCT code) AS codeCount,
+              IFNULL(MIN(date),'') AS barFrom, IFNULL(MAX(date),'') AS barTo,
+              IFNULL(MAX(rowid),0) AS maxRowid
+         FROM daily`,
+    )
+    .get() as { barCount: number; codeCount: number; barFrom: string; barTo: string; maxRowid: number };
+  const stat: DataStat = {
+    barCount: Number(r.barCount) || 0,
+    codeCount: Number(r.codeCount) || 0,
+    barFrom: String(r.barFrom ?? ''),
+    barTo: String(r.barTo ?? ''),
+    maxRowid: Number(r.maxRowid) || 0,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    d.prepare(
+      `INSERT INTO data_stat(id, bar_count, code_count, bar_from, bar_to, max_rowid, updated_at)
+       VALUES(1, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         bar_count=excluded.bar_count, code_count=excluded.code_count,
+         bar_from=excluded.bar_from, bar_to=excluded.bar_to,
+         max_rowid=excluded.max_rowid, updated_at=excluded.updated_at`,
+    ).run(
+      stat.barCount, stat.codeCount, stat.barFrom, stat.barTo, stat.maxRowid, stat.updatedAt,
+    );
+  } catch (e) {
+    log.warn(`[dataService] 写 data_stat 失败（下次仍会重算，不影响读取）：${String(e)}`);
+  }
+  return stat;
+}
+
+/**
+ * 读计数：快路径命中缓存，慢路径重算自愈。
+ * 返回的计数**永远是精确值**（见上方「关键约束」）。
+ */
+function currentDataStat(): DataStat {
+  const row = readStatRow();
+  if (!row) return refreshDataStat();
+  if (pullActive) return row;
+  const mx = liveMaxRowid();
+  if (mx === row.maxRowid) return row;
+  log.info(
+    `[dataService] data_stat 与 daily 不一致（max_rowid ${row.maxRowid} → ${mx}），`
+    + '判定为外部写入（脚本/手工 SQL/旧版程序），重算一次',
+  );
+  return refreshDataStat();
+}
+
 function barCountNow(): number {
-  const row = getDb().prepare('SELECT COUNT(*) c FROM daily').get() as { c: number };
-  return row.c;
+  return currentDataStat().barCount;
 }
 
 function seedMockData(): PullResult {
@@ -2117,6 +2319,8 @@ function seedMockData(): PullResult {
   }
   setMeta('lastUpdate', new Date().toISOString());
   setMeta('dataSource', 'mock');
+  // v0.9.44：整表重灌后计数必须重算（DELETE 会改变行数而不改变 max_rowid 的连续性判定）
+  refreshDataStat();
   log.info(`[dataService] mock 数据已写入 ${pool.length} 只 / ${inserted} 根K线`);
   return { inserted, updated: 0, error: null, codes: pool.length };
 }

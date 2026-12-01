@@ -176,6 +176,10 @@ function doFillMissing(): void {
         <p class="text-xs text-gray-500 mt-0.5">
           <template v-if="screenStamp">结果基于 <b class="text-gray-300">{{ screenStamp }}</b></template>
           <template v-else>收盘后运行全部启用策略，按综合评分降序排列，点击卡片查看个股详情。</template>
+          <!-- v0.9.44：口径排除了多少只要说出来，否则「今天怎么只选出 2 只」无法解释 -->
+          <span v-if="store.screenMeta && store.screenMeta.filteredCount" class="text-warn">
+            （已按口径排除 {{ store.screenMeta.filteredCount }} 只 ST / 退市整理标的）
+          </span>
         </p>
       </div>
       <div class="flex items-center gap-2">

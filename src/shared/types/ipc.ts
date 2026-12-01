@@ -123,6 +123,23 @@ export interface ScreenResult {
   dataDate: string | null;
   /** 本次指纹；排查「为什么命中 / 为什么没命中」时看它 */
   key: string;
+  /**
+   * v0.9.44：选股池里被「排除 ST / 退市整理」口径挡掉的标的数。
+   * 如实回报，是因为「今天为什么只选出 2 只」必须能回答 —— 是信号少，还是被口径挡了。
+   */
+  filteredCount?: number;
+}
+
+/**
+ * 选股口径过滤（v0.9.44）。
+ * 默认**两项都开**：ST 涨跌幅 5% 且退市风险高，退市整理期 15 个交易日后强制摘牌，
+ * 两者都与「按动量持有 N 天」的策略假设冲突。可以关，但关掉就是显式放宽口径。
+ */
+export interface ScreenFilter {
+  /** 排除风险警示股（名称含 ST / *ST） */
+  excludeSt?: boolean;
+  /** 排除退市整理期 / 已退市标的 */
+  excludeDelisting?: boolean;
 }
 
 /** 应用信息（关于页 / 关于窗口用） */
@@ -513,7 +530,7 @@ export interface IpcRequestMap {
   'strategy:listPresets': void;
   // force=true 强制重算（「重新选股」按钮）；缺省 = 让主进程按指纹决定要不要真跑
   // scope='watchlist' 时只扫自选池（M4）；缺省/'all' = 全市场
-  'screener:run': { date?: string; force?: boolean; scope?: ScreenScope };
+  'screener:run': { date?: string; force?: boolean; scope?: ScreenScope; filter?: ScreenFilter };
   'backtest:run': {
     strategyId: StrategyId;
     startDate: string;

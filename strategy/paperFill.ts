@@ -20,8 +20,20 @@ import { limitUpRatio, isLimitDownStrict, isOneWordLimitUpStrict } from './indic
  *   ⑥ 滑点只向**不利方向**且**不越限价**（限价单不会以优于限价的价格成交，也不会以差于限价的价格成交）。
  *
  * ★ 不建模的部分（如实写在这里，不许在界面上含糊）：
- *   · 冲击成本、盘口深度、部分成交（日频数据无法判断「排队排在第几位」）；
- *   · 大额单对成交价的推动 —— 容量只在建单前用「当日成交量 × 比例」做静态截断（见 riskGate）。
+ *   · 盘口深度与排队位置（日频数据无法判断「排队排在第几位」）；
+ *   · 一字板之外的部分成交（例如盘中封板前成交一半）——只按「全部成 / 全部不成」判定；
+ *   · 退市整理期首日盘中的临时停牌（涨跌 30%/60% 各停一次，日 K 看不出停牌次数）。
+ *
+ * ★ v0.9.44 新增（成交建模升级，两条都是在把纸面收益往下压）：
+ *   ⑦ **冲击成本**：成交价按参与率（本单股数 / 当日成交量）**平方根**劣化 ——
+ *      买方更贵、卖方更便宜，且绝不越限价。参与率 5% 时约 2.2%，0.1% 时约 0.3%。
+ *      成交量缺失（=0）时**不施加**冲击（没有分母就不能编数字），由调用方如实计数；
+ *   ⑧ **部分成交的价格劣化**：容量截断后「只买到了其中一部分」时，冲击按**实际成交股数**
+ *      算参与率，所以「买得越多越贵」这件事在部分成交上同样成立，不是一刀切。
+ *
+ * ★ v0.9.44 新增：**退市整理期首日无涨跌幅限制**（见 strategy/delistGuard.ts）。
+ *   该日不存在「一字跌停封死卖不掉」这回事 —— 真实盘里那天是全市场最活跃的日子之一。
+ *   把首日按 ±10% 判封板，会凭空制造一条卖不出去的假失败，且方向恰好是「少亏」。
  */
 
 /** A 股现行费用参数（2023-08-28 印花税减半后的口径） */
@@ -86,9 +98,50 @@ export interface EvaluateFillInput {
   respectLimit?: boolean;
   /** 滑点（只向不利方向，且不越限价），默认万 0.5 */
   slippage?: number;
+  /**
+   * v0.9.44：该日是否**无涨跌幅限制**（退市整理期首日）。
+   * 为 true 时不做任何「封板」判定 —— 那天有真实竞价，一字形态只是极端涨跌，不是封死。
+   */
+  noPriceLimit?: boolean;
+  /**
+   * v0.9.44：当日成交量（股），用于算参与率 → 冲击成本。
+   * 缺省或 ≤0 = 成交量未知 → **不施加冲击**（没有分母就不能编数字）。
+   */
+  volume?: number | null;
+  /** v0.9.44：冲击成本系数（默认 0.10，见 DEFAULT_IMPACT_COEF） */
+  impactCoef?: number;
 }
 
 export const DEFAULT_FILL_SLIPPAGE = 0.0005;
+
+/**
+ * 冲击成本系数。
+ *
+ * 模型：`冲击 = coef × sqrt(参与率)`，参与率 = 本单股数 / 当日成交量。
+ * 这是 Almgren 一类「平方根冲击」的简化版：参与率翻 4 倍，冲击翻 1 倍。
+ *
+ * 取 0.10 的依据（可被证伪的量级，不是精确标定）：
+ *   · 参与率 0.1%（小单）→ 0.32%，约等于半个买卖价差；
+ *   · 参与率 1%          → 1.00%；
+ *   · 参与率 5%（本项目容量上限）→ 2.24%。
+ * 真实冲击还取决于波动率与盘口厚度，日 K 拿不到这两样，所以只保留「越大越贵」这个方向
+ * 和可调系数 —— **宁可承认是近似，也不假装精确**。
+ */
+export const DEFAULT_IMPACT_COEF = 0.1;
+
+/**
+ * 冲击成本（比率，恒 ≥ 0）。参与率按**实际成交股数**算，因此部分成交也自动适用。
+ * 成交量未知（≤0）时返回 0：没有分母就宁可不动，也不拿常数糊上去。
+ */
+export function impactOf(qty: number, volume: number | null | undefined, coef = DEFAULT_IMPACT_COEF): number {
+  const q = Number(qty);
+  const v = Number(volume);
+  if (!Number.isFinite(q) || q <= 0) return 0;
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  const c = Number.isFinite(coef) && Number(coef) >= 0 ? Number(coef) : DEFAULT_IMPACT_COEF;
+  const participation = Math.min(1, q / v);
+  return c * Math.sqrt(participation);
+}
 
 function cancel(blocked: FillBlock, reason: string): FillDecision {
   return { action: 'cancel', qty: 0, price: 0, fee: 0, amount: 0, blocked, reason };
@@ -125,19 +178,33 @@ export function evaluateFill(input: EvaluateFillInput): FillDecision {
   }
 
   const respectLimit = input.respectLimit !== false;
+  const noLimit = input.noPriceLimit === true;
   const slip = Number.isFinite(input.slippage) && Number(input.slippage) >= 0
     ? Number(input.slippage)
     : DEFAULT_FILL_SLIPPAGE;
   const ratio = limitUpRatio(input.code, input.name ?? '', bar.date);
+  const vol = Number(input.volume ?? bar.volume);
+  const impactCoef = Number.isFinite(input.impactCoef) && Number(input.impactCoef) >= 0
+    ? Number(input.impactCoef)
+    : DEFAULT_IMPACT_COEF;
 
   const done = (rawPrice: number): FillDecision => {
+    // v0.9.44：参与率越高，成交价越差（买方上推、卖方下压）；成交量未知时不施加
+    const impact = impactOf(qty, vol, impactCoef);
     // 滑点只向不利方向、且绝不越限价（限价单的价格边界是硬约束）
-    const withSlip = side === 'buy' ? rawPrice * (1 + slip) : rawPrice * (1 - slip);
+    const adverse = side === 'buy' ? 1 + slip + impact : 1 - slip - impact;
+    const withSlip = rawPrice * adverse;
     const px = side === 'buy'
       ? Math.min(withSlip, limit)
       : Math.max(withSlip, limit);
     const price = Math.round(px * 1000) / 1000;
     const amount = Math.round(price * qty * 100) / 100;
+    // 冲击把价格顶到限价上时，如实说明「已顶格」，不假装拿到了更好的价
+    const hitLimit = side === 'buy' ? withSlip > limit + 1e-9 : withSlip < limit - 1e-9;
+    const impactNote = impact > 0
+      ? `｜冲击 ${(impact * 100).toFixed(3)}%（参与率 ${(Math.min(1, qty / vol) * 100).toFixed(3)}%）`
+        + (hitLimit ? '，已顶到限价' : '')
+      : '';
     return {
       action: 'fill',
       qty,
@@ -145,13 +212,14 @@ export function evaluateFill(input: EvaluateFillInput): FillDecision {
       fee: tradeFee(side, amount),
       amount,
       blocked: null,
-      reason: `以 ${price} 成交 ${qty} 股（金额 ${amount} 元，费用含在 fee）`,
+      reason: `以 ${price} 成交 ${qty} 股（金额 ${amount} 元，费用含在 fee）${impactNote}`,
     };
   };
 
   if (side === 'buy') {
     // ① 一字涨停：买不进。必须在「限价是否触及」之前判，否则限价 ≥ 涨停价时会误判成交
-    if (respectLimit && isOneWordLimitUpStrict(bar, ratio)) {
+    //    v0.9.44：无涨跌幅限制日不存在「涨停价」，这条不适用
+    if (respectLimit && !noLimit && isOneWordLimitUpStrict(bar, ratio)) {
       return cancel('limitUpSealed', `一字涨停（${(ratio * 100).toFixed(0)}% 封板），全天无买入机会`);
     }
     // ② 开盘即低于限价 → 按开盘价成交（跳空低开）
@@ -163,7 +231,9 @@ export function evaluateFill(input: EvaluateFillInput): FillDecision {
   }
 
   // 卖单
-  if (respectLimit && isOneWordLimitDownStrict(bar, ratio)) {
+  // v0.9.44：无涨跌幅限制日（退市整理期首日）不存在「跌停封死」——那天是真实竞价，
+  // 按 ±10% 判封板会凭空制造一条卖不出去的假失败，而方向恰好是「少亏」，属系统性乐观偏差。
+  if (respectLimit && !noLimit && isOneWordLimitDownStrict(bar, ratio)) {
     return cancel('limitDownSealed', `一字跌停（-${(ratio * 100).toFixed(0)}% 封死），全天无卖出机会`);
   }
   if (bar.open >= limit - 1e-9) return done(bar.open);

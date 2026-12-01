@@ -7,6 +7,8 @@ import { buildReport } from '@shared/reportCore';
 import { buildXlsx } from '../../../strategy/xlsx';
 import { writeFileSync } from 'node:fs';
 import { aggregateSignals } from '../../../strategy/aggregate';
+// v0.9.44 口径过滤：与 Worker、回测共用同一份退市/ST 判定
+import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 import { presetById, DEFAULT_PRESET_ID, STRATEGY_PRESETS } from '../../../strategy/presets';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
 import { SCREEN_BARS, loadBacktestPoolWithInfo } from '../../../strategy/dbPool';
@@ -21,7 +23,13 @@ import {
 } from '@shared/strategyParamRules';
 import type { Signal, SignalMark, StrategyId } from '@shared/types/signal';
 import type { BacktestOptions, BacktestResult } from '@shared/types/backtest';
-import type { LimitUpPoolResult, ScreenResult, ScreenScope, SentimentResult } from '@shared/types/ipc';
+import type {
+  LimitUpPoolResult,
+  ScreenFilter,
+  ScreenResult,
+  ScreenScope,
+  SentimentResult,
+} from '@shared/types/ipc';
 import type {
   StrategyCompareResult,
   StrategyCompareRow,
@@ -65,6 +73,8 @@ interface ScreenCacheEntry {
   signals: Signal[];
   computedAt: string;
   dataDate: string | null;
+  /** v0.9.44：被口径过滤（ST / 退市整理）挡掉的标的数；缓存命中时一并还原 */
+  filteredCount?: number;
 }
 
 let screenCache: ScreenCacheEntry | null = null;
@@ -74,7 +84,11 @@ let screenCache: ScreenCacheEntry | null = null;
  * 刻意不放 dbPath（随安装目录漂移，换目录就白算一次）、不放 provider（换源不改历史 K 线时结果一致）。
  * ⚠️ scope 必须在 key 里（M4）：'all' 与 'watchlist' 是两份不同结果，不区分就会互相命中缓存。
  */
-function screenKeyOf(date?: string, scope: ScreenScope = 'all'): string {
+function screenKeyOf(
+  date?: string,
+  scope: ScreenScope = 'all',
+  filter?: { excludeSt?: boolean; excludeDelisting?: boolean },
+): string {
   const st = dataService.getStatus();
   const enabled = buildStrategies()
     .filter((s) => s.getConfig().enabled)
@@ -96,6 +110,9 @@ function screenKeyOf(date?: string, scope: ScreenScope = 'all'): string {
         date ?? '',
         scope,
         watchSig,
+        // v0.9.44：口径过滤必须进 key —— 排除 ST 与不排除是**两份不同结果**，
+        // 不进 key 就会互相命中缓存，把「没排除」的结果当成「排除了」展示。
+        `${filter?.excludeSt === true ? 1 : 0}${filter?.excludeDelisting === true ? 1 : 0}`,
         enabled.join('|'),
       ].join('\x1f'),
     )
@@ -231,12 +248,21 @@ export const strategyService = {
    * Worker 不可用或失败时回退主进程同步计算。
    */
   async runScreener(
-    req: { date?: string; force?: boolean; scope?: ScreenScope } | undefined,
+    req: { date?: string; force?: boolean; scope?: ScreenScope; filter?: ScreenFilter } | undefined,
     topN = 20,
   ): Promise<ScreenResult> {
     const scope: ScreenScope = req?.scope ?? 'all';
+    /**
+     * v0.9.44 策略口径：默认**两项都排除**（ST / 退市整理）。
+     * 之所以给默认值而不是强制：这是「策略口径」选择，用户有权放宽；
+     * 但默认必须是安全的那一侧 —— 不排除 ST 会让纸面净值好看，代价是买一堆 5% 涨跌幅的退市候选。
+     */
+    const filter: Required<ScreenFilter> = {
+      excludeSt: req?.filter?.excludeSt !== false,
+      excludeDelisting: req?.filter?.excludeDelisting !== false,
+    };
     // 指纹必须含 scope：全市场 vs 自选池是**两份不同结果**，不进 key 会互相命中缓存显示错数据
-    const key = screenKeyOf(req?.date, scope);
+    const key = screenKeyOf(req?.date, scope, filter);
 
     // ① 并发锁放在缓存**之前**：连点「重新选股」时连缓存判定都别绕过去，直接复用进行中的任务
     if (screenTask) {
@@ -256,6 +282,7 @@ export const strategyService = {
         computedAt: hit.computedAt,
         dataDate: hit.dataDate,
         key,
+        filteredCount: hit.filteredCount,
       };
     }
 
@@ -263,11 +290,13 @@ export const strategyService = {
   // 结果依赖的数据日期：先取，计算过程中不会再写库
   const dataDate = dataService.getStatus().barTo ?? null;
   /** 算完即入缓存（内存 + meta 双级），并把「这结果是几号算的」如实带出去 */
-  const pack = (signals: Signal[], cached: boolean): ScreenResult => {
-    const entry: ScreenCacheEntry = { key, signals, computedAt: new Date().toISOString(), dataDate };
+  const pack = (signals: Signal[], cached: boolean, filteredCount = 0): ScreenResult => {
+    const entry: ScreenCacheEntry = {
+      key, signals, computedAt: new Date().toISOString(), dataDate, filteredCount,
+    };
     screenCache = entry;
     dataService.saveScreenCache(entry);
-    return { signals, cached, computedAt: entry.computedAt, dataDate, key };
+    return { signals, cached, computedAt: entry.computedAt, dataDate, key, filteredCount };
   };
   // 选股池跟随「数据范围」设置：只取每只最近 N 根 K 线，池子放大到上千只也不会吃爆内存。
   // 关键性能改造（PID-02）：不再在主进程读全池后结构化克隆给 Worker（5400×320≈173 万根，
@@ -288,11 +317,15 @@ export const strategyService = {
     configs,
     asOf: asOfDate,
     topN,
+    filter,
     ...(watchPool ? { pool: watchPool } : {}),
   });
   if (res && res.ok && res.kind === 'screener') {
-    log.info(`[strategyService] 选股(Worker) 完成：${res.signals.length} 只`);
-    return pack(res.signals, false);
+    log.info(
+      `[strategyService] 选股(Worker) 完成：${res.signals.length} 只`
+      + `（口径已排除 ${res.filteredCount ?? 0} 只 ST/退市整理标的）`,
+    );
+    return pack(res.signals, false, res.filteredCount ?? 0);
   }
   if (res && !res.ok) log.warn('[strategyService] Worker 选股失败，回退主进程:', res.error);
 
@@ -302,18 +335,38 @@ export const strategyService = {
   const asOf = asOfDate;
   const strategies = buildStrategies();
   const signals: Signal[] = [];
-  for (const strat of strategies) {
-    if (!strat.getConfig().enabled) continue;
-    for (const series of pool) {
-      const bars = asOf ? series.bars.filter((b) => b.date <= asOf) : series.bars;
-      if (bars.length === 0) continue;
+  // v0.9.44：兜底路径必须与 Worker 同一份口径，否则「Worker 挂了 → 结果里冒出 ST 股」这种
+  // 只在降级时才出现的差异，最难被发现。
+  let fallbackFiltered = 0;
+  for (const series of pool) {
+    if (filter.excludeSt && isRiskName(series.meta.name)) {
+      fallbackFiltered += 1;
+      continue;
+    }
+    if (filter.excludeDelisting) {
+      const win = resolveDelistWindowOfBars(series.bars, series.meta.outDate);
+      if (win) {
+        const cutoff = asOf || (series.bars.length ? series.bars[series.bars.length - 1]!.date : '');
+        if ((cutoff && win.dates.includes(cutoff)) || (cutoff && cutoff > win.lastBarDate)) {
+          fallbackFiltered += 1;
+          continue;
+        }
+      }
+    }
+    const bars = asOf ? series.bars.filter((b) => b.date <= asOf) : series.bars;
+    if (bars.length === 0) continue;
+    for (const strat of strategies) {
+      if (!strat.getConfig().enabled) continue;
       const sig = strat.generateSignal(bars, series.meta);
       if (sig) signals.push(sig);
     }
   }
       const out = aggregateSignals(signals).slice(0, topN);
-      log.info(`[strategyService] 选股(主进程) 完成：${out.length} 只（含同股多策略合并）`);
-      return pack(out, false);
+      log.info(
+        `[strategyService] 选股(主进程) 完成：${out.length} 只（含同股多策略合并）`
+        + `，口径排除 ${fallbackFiltered} 只`,
+      );
+      return pack(out, false, fallbackFiltered);
     })();
     try {
       return await screenTask;
