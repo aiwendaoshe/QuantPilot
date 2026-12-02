@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module';
 import type { Database, Statement } from 'better-sqlite3';
 import type { DailyBar, StockMeta, StockSeries } from '../src/shared/types/stock';
-import type { PoolInfo } from '../src/shared/types/audit';
+import type { PoolInfo, Stratum } from '../src/shared/types/audit';
 import type { FinancialRow } from '../src/shared/types/financial';
-import { isAliveAt, hasPointInTimeFacts, clampSeed, DEFAULT_POOL_SEED, stratifiedSample, marketBucketOf } from './universe';
+import { isAliveAt, hasPointInTimeFacts, clampSeed, DEFAULT_POOL_SEED, seededShuffle, stratifiedSample, marketBucketOf } from './universe';
 
 // 选股/回测取池的「数据库直读」层：Worker 线程直接连同一份 quantpilot.db，
 // 主进程只传 {dbPath, limit, recentBars}，彻底免去「主进程读全池 → 结构化克隆整池」
@@ -22,6 +22,18 @@ import { isAliveAt, hasPointInTimeFacts, clampSeed, DEFAULT_POOL_SEED, stratifie
 export const POOL_HARD_CAP = 5400;
 /** 回测池上限（回测要读全量历史，比选股池更重） */
 export const BACKTEST_POOL_CAP = 500;
+/**
+ * v0.9.47：退市样本**保底配额**（仅回测时点池启用）。
+ *
+ * 阶段二复测发现：120 只池按 2.25% 抽样率，107 只退市股期望只进 ~2.4 只，
+ * 实测抽到 1 只 —— 判据「完全不含 → FAIL」虽已满足，但「策略在退市样本上被检验」
+ * 只有 1 个样本，代表性脆弱且随种子波动。这里在分层抽样之外**预留固定名额**，
+ * 保证每次回测都有 ≥N 只退市样本入池。
+ *
+ * ⚠️ 这是**有意过采样**：全市场退市占比约 2%，8/120 ≈ 6.7%，会系统性拉低净值。
+ *    必须在 PoolInfo.note 与回测 notes 里明示，绝不能拿修复前后的净值直接比「策略变好/变差」。
+ */
+export const DEFAULT_DELIST_QUOTA = 8;
 /** 选股时每只股票取最近 N 根 K 线（策略最长需约 250 交易日样本） */
 export const SCREEN_BARS = 320;
 /** 单次 IN 查询的代码块大小（SQLite 绑定参数上限保守取值） */
@@ -141,12 +153,44 @@ export interface PickOptions {
   barsAsOf?: string;
   /** 抽样种子：缺省用固定默认值（保证同配置重跑同样本） */
   seed?: number;
+  /**
+   * v0.9.47：回测终点，仅在 intervalUniverse 下使用 —— 用于识别
+   * 「区间内才 IPO 的新股」与「起点在市、区间内退市」的样本。选股路径不传、行为不变。
+   */
+  endDate?: string;
+  /**
+   * v0.9.47：启用「区间全景」池语义。
+   *
+   * 旧语义（asOf 时点存活池）只保留「回测起点那一瞬间在市」的标的，会漏掉两类样本：
+   *   ① 回测区间内才 IPO 的新股（跑到那些日期时它们明明可交易）；
+   *   ② 靠 2.25% 随机抽样才能进池的退市股（代表性随种子波动，实测只抽到 1 只）。
+   * 区间全景 = 「回测区间内**任意**一个交易日可交易过的标的」，
+   * 并对退市样本设保底配额。K 线仍按 barsAsOf（终点）切右界，IPO 前无 bar 即为天然防未来函数。
+   */
+  intervalUniverse?: boolean;
+  /** v0.9.47：退市样本保底配额（0 = 关闭；缺省 DEFAULT_DELIST_QUOTA） */
+  delistQuota?: number;
 }
 
 /**
  * 选池：时点存活过滤 → 确定性洗牌 → 截断。
  * 返回 codes 与该池的口径说明（PoolInfo 直接进回测结果，让「样本从哪来」可被检查）。
  */
+/** 按最终 codes 重建分层明细（含保底配额补入的标的，避免 strata 只报「余量抽样」那一半） */
+function strataOf(universe: readonly string[], picked: readonly string[]): Stratum[] {
+  const u = new Map<string, number>();
+  for (const c of universe) {
+    const k = marketBucketOf(c);
+    u.set(k, (u.get(k) ?? 0) + 1);
+  }
+  const p = new Map<string, number>();
+  for (const c of picked) {
+    const k = marketBucketOf(c);
+    p.set(k, (p.get(k) ?? 0) + 1);
+  }
+  return [...u.keys()].sort().map((k) => ({ key: k, universe: u.get(k) ?? 0, picked: p.get(k) ?? 0 }));
+}
+
 export function pickPoolCodes(
   db: Pick<Database, 'prepare'>,
   opts: PickOptions,
@@ -158,28 +202,85 @@ export function pickPoolCodes(
   const cap = opts.cap > 0 ? opts.cap : alive.length;
   const seed = clampSeed(opts.seed);
 
-  // v0.9.40：按板块分层抽样（沪主板/沪科创/深主板/创业板/北交所按真实比例入样），
-  // 保证「样本代表全市场」可被检查 —— 纯随机在 500 只规模下会让某些层样本过薄。
-  const allCodes = alive.map((f) => f.code);
-  const { picked, strata } = stratifiedSample(allCodes, cap, marketBucketOf, seed);
-  const sampled = allCodes.length > cap;
-  const codes = picked.slice().sort();
-
-  // v0.9.46：池内「时点在市、之后退市」的样本数 —— 让幸存者偏差**可被检查**，而不是被宣称。
-  // alive 已经过 isAliveAt(f, asOf) 过滤，所以带 out_date 的必然是「asOf 时仍在市、之后退市」的标的；
-  // 未传 asOf（按当前在市过滤）时一律记 0，并把「未做时点过滤」写进 note，绝不假装有样本。
   const outByCode = new Map(facts.map((f) => [f.code, (f.outDate ?? '').trim()]));
-  const delistSampleCount = opts.asOf
-    ? codes.filter((c) => (outByCode.get(c) ?? '') !== '').length
-    : 0;
+  const ipoByCode = new Map(facts.map((f) => [f.code, (f.ipoDate ?? '').trim()]));
+  const asOf = (opts.asOf ?? '').trim();
+  const endDate = (opts.endDate ?? '').trim();
+  const barsAsOf = (opts.barsAsOf ?? '').trim();
+  // 只有「回测时点池」才启用区间全景；选股路径不传这些字段，行为与 v0.9.46 完全一致。
+  const interval = Boolean(opts.intervalUniverse && asOf && endDate);
 
+  let codes: string[];
+  let strata: Stratum[];
+  let poolUniverseSize: number;
+  let delistSampleCount = 0;
+  let delistQuota = 0;
+  let delistQuotaHit = 0;
+  let ipoSampleCount = 0;
+  let intervalNote = '';
+
+  if (!interval) {
+    // ---- 旧语义：asOf 时点存活池（或按当前在市），确定性分层抽样 ----
+    const allCodes = alive.map((f) => f.code);
+    const s = stratifiedSample(allCodes, cap, marketBucketOf, seed);
+    codes = s.picked.slice().sort();
+    strata = s.strata;
+    poolUniverseSize = allCodes.length;
+    // asOf 已过滤：带 out_date 的必然是「asOf 时仍在市、之后退市」；未传 asOf 一律记 0，不假装有样本。
+    delistSampleCount = asOf ? codes.filter((c) => (outByCode.get(c) ?? '') !== '').length : 0;
+  } else {
+    // ---- v0.9.47 区间全景：回测区间内任意交易日可交易过的标的，且退市样本有保底配额 ----
+    const aliveSet = new Set(alive.map((f) => f.code));
+    const ipoNew = facts.filter((f) => {
+      const ipo = (f.ipoDate ?? '').trim();
+      const out = (f.outDate ?? '').trim();
+      if (!ipo || ipo <= asOf || ipo > endDate) return false; // 起点前已上市 / 终点后才上市
+      if (out && out <= ipo) return false; // 上市即退市、事实异常，不纳入
+      return true;
+    });
+    const universeCodes = [...aliveSet];
+    for (const f of ipoNew) if (!aliveSet.has(f.code)) universeCodes.push(f.code);
+
+    // 退市样本保底：在分层抽样之外**预留名额**，不再靠 2.25% 抽样率碰运气。
+    // 候选 = 起点在市且「区间内退市」，正是幸存者偏差要检验的那批样本。
+    const delistCandidates = alive
+      .filter((f) => {
+        const out = (f.outDate ?? '').trim();
+        return out !== '' && out > asOf && out <= endDate;
+      })
+      .map((f) => f.code);
+    delistQuota = Math.max(0, Math.floor(opts.delistQuota ?? DEFAULT_DELIST_QUOTA));
+    const quotaCodes = seededShuffle(delistCandidates, (seed ^ 0x9e3779b9) >>> 0)
+      .slice(0, Math.min(delistQuota, delistCandidates.length));
+    delistQuotaHit = quotaCodes.length;
+    const quotaSet = new Set(quotaCodes);
+
+    // 余量按板块分层抽样，池大小严格 = cap（候选足够时）
+    const rest = universeCodes.filter((c) => !quotaSet.has(c));
+    const s = stratifiedSample(rest, Math.max(0, cap - quotaCodes.length), marketBucketOf, seed);
+    codes = [...quotaCodes, ...s.picked].sort();
+    strata = strataOf(universeCodes, codes);
+    poolUniverseSize = universeCodes.length;
+    delistSampleCount = codes.filter((c) => (outByCode.get(c) ?? '') > asOf).length;
+    ipoSampleCount = codes.filter((c) => {
+      const ipo = ipoByCode.get(c) ?? '';
+      return ipo !== '' && ipo > asOf && ipo <= endDate;
+    }).length;
+    intervalNote =
+      `；区间全景：纳入「${asOf} 之后、${endDate} 之前 IPO」新股 ${ipoSampleCount} 只；`
+      + `退市样本保底配额 ${delistQuota} 只（实补 ${delistQuotaHit} 只）—— `
+      + '⚠️ 属**有意过采样**（全市场退市占比约 2%，此处约 6.7%），会系统性拉低净值，'
+      + '不可与修复前/关闭配额的净值直接比「策略变好或变差」';
+  }
+
+  const sampled = poolUniverseSize > cap;
   const stratumNote = strata
     .filter((s) => s.universe > 0)
     .map((s) => `${s.key} ${s.picked}/${s.universe}`)
     .join('、');
   const pitNote = opts.asOf
     ? (pit
-      ? `已按 ${opts.asOf} 时点过滤上市状态；池内含已退市标的 ${delistSampleCount} 只（该日仍在市、之后退市）`
+      ? `已按 ${opts.asOf} 时点过滤上市状态；池内含已退市标的 ${delistSampleCount} 只（该日仍在市、之后退市）${intervalNote}`
       : 'stocks 表暂无上市/退市日期，时点过滤未生效')
     : '⚠️ 未做时点过滤（按当前在市取池）：回测路径禁止使用此口径，存在幸存者偏差';
 
@@ -192,6 +293,9 @@ export function pickPoolCodes(
     strata,
     delistSampleCount,
     asOf: opts.asOf ?? '',
+    barsAsOf: barsAsOf || undefined,
+    universeMode: interval ? 'interval' : 'asOf',
+    ...(interval ? { delistQuota, delistQuotaHit, ipoSampleCount } : {}),
     note: sampled
       ? `从 ${universeSize} 只中按板块分层、种子 ${seed} 抽取 ${codes.length} 只（层内洗牌，不按代码序截断）；分层：${stratumNote}；${pitNote}`
       : `全量 ${codes.length} 只（未截断）；分层：${stratumNote}；${pitNote}`,
@@ -284,11 +388,13 @@ export function loadScreeningPool(
 export function loadBacktestPoolWithInfo(
   db: Pick<Database, 'prepare'>,
   limit: number,
-  opts?: { asOf?: string; barsAsOf?: string; seed?: number },
+  opts?: Omit<PickOptions, 'cap'>,
 ): { pool: StockSeries[]; info: PoolInfo } {
   const cap = clampPool(limit, BACKTEST_POOL_CAP);
   const out: StockSeries[] = [];
-  const info = scanPool(db, { cap, asOf: opts?.asOf, barsAsOf: opts?.barsAsOf, seed: opts?.seed, order: 'asc' }, (meta, bars) => {
+  // v0.9.47：整包透传（endDate / intervalUniverse / delistQuota 一并下去），
+  // 不再逐字段手抄 —— 手抄式转发正是「新增字段忘了传」这类静默 bug 的温床。
+  const info = scanPool(db, { ...opts, cap, order: 'asc' }, (meta, bars) => {
     out.push({ meta, bars });
   });
   return { pool: out, info };
@@ -298,7 +404,7 @@ export function loadBacktestPoolWithInfo(
 export function loadBacktestPool(
   db: Pick<Database, 'prepare'>,
   limit: number,
-  opts?: { asOf?: string; barsAsOf?: string; seed?: number },
+  opts?: Omit<PickOptions, 'cap'>,
 ): StockSeries[] {
   return loadBacktestPoolWithInfo(db, limit, opts).pool;
 }
@@ -325,6 +431,8 @@ export interface BacktestPoolOptions {
   /** K 线右界（回测终点；空串时取库内末个交易日，等价于读全量历史） */
   endDate?: string;
   seed?: number;
+  /** v0.9.47：退市样本保底配额（0 = 关闭；缺省 DEFAULT_DELIST_QUOTA=8） */
+  delistQuota?: number;
 }
 
 /**
@@ -336,13 +444,16 @@ export interface BacktestPoolOptions {
  * `isAliveAt(f, undefined)` 直接按**当前** list_status 过滤，343 只退市股全被挡在池外。
  * 只看代码会以为已经修好，动态跑一次才会发现「能力在、调用没用上」。
  *
- * 这里做两件事：
+ * 这里做三件事：
  *  ① 强制按 `asOf`（回测起点）判定上市状态 —— 起点在市、区间内退市的样本**必须留在池里**；
- *  ② 把 K 线右界单独设为 `endDate`（回测终点），绝不用 asOf 去切 K 线。
+ *  ② 把 K 线右界单独设为 `endDate`（回测终点），绝不用 asOf 去切 K 线；
+ *  ③ v0.9.47：启用「区间全景」语义 —— 纳入区间内才 IPO 的新股，并对退市样本设保底配额，
+ *     把 v0.9.46 复测里「120 只只随机抽到 1 只退市股」的代表性缺口补上。
  *
- * ⚠️ 残余偏差（如实声明，不假装全修好）：按「起点时点」过滤会排除**回测区间内才 IPO** 的新股，
- *    也会排除「起点前就退市」的标的（后者本来就不该在池里）。前者属样本覆盖不足，
- *    在 PoolInfo.note 与回测 notes 里披露，不静默吞掉。
+ * ⚠️ 保底配额是**有意过采样**（8/120 ≈ 6.7% vs 全市场约 2%），会系统性拉低净值。
+ *    这是为了让策略真在退市样本上被检验，不是策略变差的证据；已在 PoolInfo.note /
+ *    回测 notes 里明示。IPO 新股在 ipo_date 之前没有 K 线，barsUpTo 为空即不产生信号，
+ *    天然不构成未来函数（测试 3 会逐只核对）。
  */
 export function loadBacktestPoolAt(
   db: Pick<Database, 'prepare'>,
@@ -355,7 +466,10 @@ export function loadBacktestPoolAt(
   return loadBacktestPoolWithInfo(db, limit, {
     asOf,
     barsAsOf: endDate,
+    endDate,
     seed: opts.seed,
+    intervalUniverse: true,
+    delistQuota: opts.delistQuota ?? DEFAULT_DELIST_QUOTA,
   });
 }
 

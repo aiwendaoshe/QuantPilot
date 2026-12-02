@@ -70,6 +70,16 @@ export interface PoolInfo {
   delistSampleCount?: number;
   /** v0.9.46：池的上市状态判定时点（空 = 按当前在市过滤，回测路径禁用） */
   asOf?: string;
+  /** v0.9.47：K 线右界（回测终点），与 asOf 严格分离；空 = 未设右界 */
+  barsAsOf?: string;
+  /** v0.9.47：池构造语义 —— asOf=起点时点存活池；interval=区间内任意时点可交易的全景池 */
+  universeMode?: 'asOf' | 'interval';
+  /** v0.9.47：退市样本保底配额（0 = 未启用；>0 属有意过采样，须在净值解读时折算） */
+  delistQuota?: number;
+  /** v0.9.47：实际由保底配额补入的退市样本数 */
+  delistQuotaHit?: number;
+  /** v0.9.47：池内「回测区间内才 IPO」的新股数 */
+  ipoSampleCount?: number;
 }
 
 /**
