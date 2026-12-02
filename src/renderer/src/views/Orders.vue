@@ -450,111 +450,44 @@ onMounted(async () => {
       </ul>
     </section>
 
-    <section class="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-4">
-      <div class="space-y-4">
-      <!-- 账户（由台账推导，唯一真相源） -->
-      <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm text-gray-200 font-medium">paper 账户</h2>
-          <span class="text-[11px] text-muted">由台账推导</span>
-        </div>
-        <div class="grid grid-cols-2 gap-2 text-[11px]">
-          <div class="bg-panel2 rounded px-2 py-1.5">
-            <div class="text-muted">现金</div>
-            <div class="font-num text-gray-200">{{ account ? account.cash.toFixed(0) : '—' }}</div>
-          </div>
-          <div class="bg-panel2 rounded px-2 py-1.5">
-            <div class="text-muted">持仓市值</div>
-            <div class="font-num text-gray-200">{{ account ? account.positionValue.toFixed(0) : '—' }}</div>
-          </div>
-          <div class="bg-panel2 rounded px-2 py-1.5">
-            <div class="text-muted">在途冻结</div>
-            <div class="font-num text-gray-200">{{ account ? account.pendingBuyValue.toFixed(0) : '—' }}</div>
-          </div>
-          <div class="bg-panel2 rounded px-2 py-1.5">
-            <div class="text-muted">权益</div>
-            <div class="font-num text-gray-200">{{ account ? account.equity.toFixed(0) : '—' }}</div>
-          </div>
-        </div>
-        <label class="block text-xs text-muted">初始资金（仅风控预算用）
-          <input v-model.number="capital" type="number" step="10000" min="10000" class="input mt-1" />
-        </label>
-        <p class="text-[11px] text-muted leading-relaxed">
-          持仓 {{ account ? account.positions.length : 0 }} 只 · 在途 {{ account ? account.pendingCount : 0 }} 笔。
-          不含佣金/印花税/滑点；未成交买单只记冻结额度不扣现金。
-        </p>
+    <!-- v0.9.60 账户概览：横排 KPI。原来把账户塞进左侧窄列，把右侧表格卡拉到同一高度，
+         表格下面必然空一大片 —— 那半页空白是布局造成的，不是数据少。 -->
+    <section class="grid grid-cols-2 md:grid-cols-5 gap-3">
+      <div class="border border-edge rounded-lg bg-panel px-3 py-2">
+        <p class="text-[11px] text-muted">现金</p>
+        <p class="font-num text-base text-gray-100 mt-0.5">{{ account ? account.cash.toFixed(0) : '—' }}</p>
       </div>
+      <div class="border border-edge rounded-lg bg-panel px-3 py-2">
+        <p class="text-[11px] text-muted">持仓市值</p>
+        <p class="font-num text-base text-gray-100 mt-0.5">{{ account ? account.positionValue.toFixed(0) : '—' }}</p>
+      </div>
+      <div class="border border-edge rounded-lg bg-panel px-3 py-2">
+        <p class="text-[11px] text-muted">在途冻结</p>
+        <p class="font-num text-base text-gray-100 mt-0.5">{{ account ? account.pendingBuyValue.toFixed(0) : '—' }}</p>
+      </div>
+      <div class="border border-edge rounded-lg bg-panel px-3 py-2">
+        <p class="text-[11px] text-muted">权益</p>
+        <p class="font-num text-base text-gray-100 mt-0.5">{{ account ? account.equity.toFixed(0) : '—' }}</p>
+        <p class="text-[10px] text-muted mt-0.5">持仓 {{ account ? account.positions.length : 0 }} 只 · 在途 {{ account ? account.pendingCount : 0 }} 笔</p>
+      </div>
+      <div class="border border-edge rounded-lg bg-panel px-3 py-2">
+        <p class="text-[11px] text-muted">初始资金（仅风控预算）</p>
+        <input v-model.number="capital" type="number" step="10000" min="10000" class="input mt-1 text-xs" />
+      </div>
+    </section>
 
-      <!-- 从候选批量建单（动态测试的每日动作） -->
-      <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
-        <h2 class="text-sm text-gray-200 font-medium">从候选建单（过闸门）</h2>
-        <textarea
-          v-model="pickText"
-          rows="3"
-          class="input font-num"
-          placeholder="粘贴代码，逗号/空格/换行分隔，如 sh.600000 sz.000001"
-        />
-        <div class="flex gap-2">
-          <button class="btn btn-primary flex-1" :disabled="placing || !pickText.trim()" @click="placeFromText">
-            按闸门建单
-          </button>
-          <button class="btn" :disabled="placing" @click="placeFromWatch(5)">取自选前 5</button>
-        </div>
-        <p class="text-[11px] text-muted leading-relaxed">
-          每笔都过单票/总仓位/持仓数/容量闸门；买入取 100 股整数倍；<strong class="text-gray-300">只到「已提交」，不假装成交</strong>。
-          被拦下的也留一张 rejected 单，事后能查「为什么会拦」。
-        </p>
-        <ul v-if="pickResults.length" class="space-y-1 max-h-[160px] overflow-auto">
-          <li v-for="r in pickResults" :key="r.code" class="text-[11px] leading-relaxed">
-            <span :class="r.ok ? 'text-positive' : 'text-warn'">{{ r.ok ? '✓' : '✗' }}</span>
-            <span class="font-num ml-1 text-gray-300">{{ r.code }}</span>
-            <span class="ml-1 text-muted">{{ r.qty > 0 ? `${r.qty} 股 @ ${r.price.toFixed(2)}` : '' }}</span>
-            <span class="ml-1 text-muted">{{ r.reason }}</span>
-          </li>
-        </ul>
-      </div>
+    <p class="text-[11px] text-muted leading-relaxed">
+      账户由台账推导（唯一真相源）：不含佣金/印花税/滑点；未成交买单只记冻结额度、不扣现金。
+    </p>
 
-      <!-- 建单 -->
-      <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
-        <h2 class="text-sm text-gray-200 font-medium">记录一笔（模拟）</h2>
-        <label class="block text-xs text-muted">代码
-          <input v-model="form.code" class="input mt-1" placeholder="sh.600000" />
-        </label>
-        <label class="block text-xs text-muted">名称（可空）
-          <input v-model="form.name" class="input mt-1" placeholder="浦发银行" />
-        </label>
-        <div class="grid grid-cols-2 gap-2">
-          <label class="block text-xs text-muted">方向
-            <select v-model="form.side" class="input mt-1">
-              <option value="buy">买入</option>
-              <option value="sell">卖出</option>
-            </select>
-          </label>
-          <label class="block text-xs text-muted">数量（股）
-            <input v-model.number="form.qty" type="number" step="100" min="100" class="input mt-1" />
-          </label>
-        </div>
-        <label class="flex items-center gap-2 text-xs text-muted">
-          <input v-model="form.fillNow" type="checkbox" />
-          建单即成交（事后补录真实成交）
-        </label>
-        <label v-if="form.fillNow" class="block text-xs text-muted">成交价（元）
-          <input v-model.number="form.price" type="number" step="0.01" min="0" class="input mt-1" />
-        </label>
-        <label class="block text-xs text-muted">备注
-          <input v-model="form.note" class="input mt-1" placeholder="依据 / 想法，便于事后复盘" />
-        </label>
-        <button class="btn btn-primary w-full" :disabled="busy || !form.code.trim()" @click="submit">记录</button>
-        <p class="text-[11px] text-muted leading-relaxed">
-          买入数量必须是 100 股整数倍；卖出允许零股。记录后不会发生任何真实交易。
-        </p>
-      </div>
-      </div>
-
-      <!-- 台账 -->
+    <section class="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
+      <!-- 台账（主区）：高度由内容决定，超出在内部滚动，不靠拉伸填满 -->
       <div class="border border-edge rounded-lg bg-panel overflow-hidden">
         <div class="flex items-center justify-between px-3 py-2 border-b border-edge">
-          <h2 class="text-sm text-gray-200 font-medium">订单（{{ orders.length }}）</h2>
+          <h2 class="text-sm text-gray-200 font-medium">
+            订单（{{ orders.length }}）
+            <span class="text-[11px] text-muted font-normal ml-1">按建单时间倒序 · 全部为 paper</span>
+          </h2>
           <div v-if="summary" class="text-[11px] text-muted space-x-3">
             <span>未结 {{ summary.open }}</span>
             <span>成交 {{ summary.filled }}</span>
@@ -562,36 +495,39 @@ onMounted(async () => {
             <span>拒绝 {{ summary.rejected }}</span>
           </div>
         </div>
-        <div class="overflow-auto max-h-[420px]">
+        <div class="overflow-auto max-h-[560px]">
           <table class="w-full text-xs">
-            <thead class="text-muted sticky top-0 bg-panel2">
+            <thead class="text-muted sticky top-0 bg-panel2 z-10">
               <tr>
-                <th class="text-left px-3 py-2">#</th>
+                <th class="text-left px-3 py-2 w-14">#</th>
                 <th class="text-left px-3 py-2">标的</th>
-                <th class="text-left px-3 py-2">方向</th>
+                <th class="text-left px-3 py-2 w-14">方向</th>
                 <th class="text-right px-3 py-2">委托/成交</th>
                 <th class="text-right px-3 py-2">均价</th>
                 <th class="text-left px-3 py-2">状态</th>
+                <th class="text-left px-3 py-2 whitespace-nowrap">建单</th>
                 <th class="text-left px-3 py-2">推进</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="o in orders" :key="o.id" class="border-t border-edgeSoft hover:bg-panel2/60">
-                <td class="px-3 py-2 text-muted font-num">{{ o.id }}</td>
-                <td class="px-3 py-2">
-                  <div class="text-gray-200">{{ o.name }}</div>
-                  <div class="text-[11px] text-muted font-num">{{ o.code }}</div>
+                <td class="px-3 py-1.5 text-muted font-num">{{ o.id }}</td>
+                <td class="px-3 py-1.5">
+                  <div class="text-gray-200 leading-tight">
+                    {{ o.name && o.name !== o.code ? o.name : '名称未知' }}
+                  </div>
+                  <div class="text-[11px] text-muted font-num leading-tight">{{ o.code }}</div>
                 </td>
-                <td class="px-3 py-2" :class="o.side === 'buy' ? 'text-bull' : 'text-bear'">
+                <td class="px-3 py-1.5" :class="o.side === 'buy' ? 'text-bull' : 'text-bear'">
                   {{ o.side === 'buy' ? '买入' : '卖出' }}
                 </td>
-                <td class="px-3 py-2 text-right font-num text-gray-300">
+                <td class="px-3 py-1.5 text-right font-num text-gray-300">
                   {{ o.orderQty }} / {{ o.filledQty }}
                 </td>
-                <td class="px-3 py-2 text-right font-num text-gray-300">
+                <td class="px-3 py-1.5 text-right font-num text-gray-300">
                   {{ o.avgFillPrice === null ? '—' : o.avgFillPrice.toFixed(2) }}
                 </td>
-                <td class="px-3 py-2">
+                <td class="px-3 py-1.5">
                   <span class="px-1.5 py-0.5 rounded border text-[11px]"
                         :class="o.status === 'filled' ? 'border-positive/40 text-positive'
                           : o.status === 'cancelled' || o.status === 'rejected' ? 'border-edge text-muted'
@@ -599,7 +535,10 @@ onMounted(async () => {
                     {{ ORDER_STATUS_LABEL[o.status] }}
                   </span>
                 </td>
-                <td class="px-3 py-2">
+                <td class="px-3 py-1.5 text-[11px] text-muted font-num whitespace-nowrap">
+                  {{ o.createdAt.slice(5, 16).replace('T', ' ') }}
+                </td>
+                <td class="px-3 py-1.5">
                   <div class="flex flex-wrap gap-1">
                     <button v-for="t in ALLOWED[o.status]" :key="t" class="chip" :disabled="busy" @click="advance(o.id, t)">
                       {{ EVENT_LABEL[t] }}
@@ -609,10 +548,82 @@ onMounted(async () => {
                 </td>
               </tr>
               <tr v-if="orders.length === 0">
-                <td colspan="7" class="px-3 py-6 text-center text-muted">还没有记录。左侧建一笔试试。</td>
+                <td colspan="8" class="px-3 py-8 text-center text-muted">还没有记录。右侧建一笔试试。</td>
               </tr>
             </tbody>
           </table>
+        </div>
+        <p class="px-3 py-2 border-t border-edge text-[11px] text-muted leading-relaxed">
+          只渲染状态机允许的按钮 —— 非法迁移在 UI 上点不到，库层还会再拒一次；
+          委托量、成交价、成交时点都是<strong class="text-gray-300">你自己记的</strong>，不是券商回报。
+          名称取自本地股票表，历史订单里名称为空的会在展示层补全（不改库、不改账）。
+        </p>
+      </div>
+
+      <!-- 操作区：建单 -->
+      <div class="space-y-3">
+        <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
+          <h2 class="text-sm text-gray-200 font-medium">从候选建单（过闸门）</h2>
+          <textarea
+            v-model="pickText"
+            rows="3"
+            class="input font-num text-xs"
+            placeholder="粘贴代码，逗号/空格/换行分隔，如 sh.600000 sz.000001"
+          />
+          <div class="flex gap-2">
+            <button class="btn btn-primary flex-1" :disabled="placing || !pickText.trim()" @click="placeFromText">
+              按闸门建单
+            </button>
+            <button class="btn" :disabled="placing" @click="placeFromWatch(5)">取自选前 5</button>
+          </div>
+          <p class="text-[11px] text-muted leading-relaxed">
+            每笔都过单票/总仓位/持仓数/容量闸门；买入取 100 股整数倍；<strong class="text-gray-300">只到「已提交」，不假装成交</strong>。
+            被拦下的也留一张 rejected 单，事后能查「为什么会拦」。
+          </p>
+          <ul v-if="pickResults.length" class="space-y-1 max-h-[160px] overflow-auto">
+            <li v-for="r in pickResults" :key="r.code" class="text-[11px] leading-relaxed">
+              <span :class="r.ok ? 'text-positive' : 'text-warn'">{{ r.ok ? '✓' : '✗' }}</span>
+              <span class="ml-1 text-gray-300">{{ r.name }}</span>
+              <span class="font-num ml-1 text-muted">{{ r.code }}</span>
+              <span class="ml-1 text-muted">{{ r.qty > 0 ? `${r.qty} 股 @ ${r.price.toFixed(2)}` : '' }}</span>
+              <span class="ml-1 text-muted">{{ r.reason }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
+          <h2 class="text-sm text-gray-200 font-medium">记录一笔（模拟）</h2>
+          <label class="block text-xs text-muted">代码
+            <input v-model="form.code" class="input mt-1 text-xs" placeholder="sh.600000" />
+          </label>
+          <label class="block text-xs text-muted">名称（留空自动查库）
+            <input v-model="form.name" class="input mt-1 text-xs" placeholder="浦发银行" />
+          </label>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="block text-xs text-muted">方向
+              <select v-model="form.side" class="input mt-1 text-xs">
+                <option value="buy">买入</option>
+                <option value="sell">卖出</option>
+              </select>
+            </label>
+            <label class="block text-xs text-muted">数量（股）
+              <input v-model.number="form.qty" type="number" step="100" min="100" class="input mt-1 text-xs" />
+            </label>
+          </div>
+          <label class="flex items-center gap-2 text-xs text-muted">
+            <input v-model="form.fillNow" type="checkbox" />
+            建单即成交（事后补录真实成交）
+          </label>
+          <label v-if="form.fillNow" class="block text-xs text-muted">成交价（元）
+            <input v-model.number="form.price" type="number" step="0.01" min="0" class="input mt-1 text-xs" />
+          </label>
+          <label class="block text-xs text-muted">备注
+            <input v-model="form.note" class="input mt-1 text-xs" placeholder="依据 / 想法，便于事后复盘" />
+          </label>
+          <button class="btn btn-primary w-full" :disabled="busy || !form.code.trim()" @click="submit">记录</button>
+          <p class="text-[11px] text-muted leading-relaxed">
+            买入数量必须是 100 股整数倍；卖出允许零股。记录后不会发生任何真实交易。
+          </p>
         </div>
       </div>
     </section>

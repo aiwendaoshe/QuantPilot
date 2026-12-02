@@ -140,7 +140,32 @@ function nowIso(): string {
 }
 
 function listAll(): { orders: OrderRecord[]; events: OrderEvent[] } {
-  return { orders: dataService.orders(), events: dataService.orderEvents() };
+  return { orders: withResolvedNames(dataService.orders()), events: dataService.orderEvents() };
+}
+
+/**
+ * v0.9.60：把「名称为空 / 名称就是代码」的订单补上中文名。
+ *
+ * 为什么在展示层修而不是只修写入路径：库里已经存在一批 name = code 的历史订单
+ * （早期从候选批量建单只传了代码），光改写入救不了它们，而 UI 上一列 `sh.600187`
+ * 等于没有名字。这里只改**返回值**，不动库 —— 台账是 append-only 的账本，
+ * 为了好看去改历史记录是本末倒置。
+ */
+function withResolvedNames(orders: OrderRecord[]): OrderRecord[] {
+  const missing = [...new Set(orders.filter((o) => !o.name || o.name === o.code).map((o) => o.code))];
+  if (missing.length === 0) return orders;
+  let names: Map<string, string>;
+  try {
+    names = dataService.namesOf(missing);
+  } catch {
+    return orders;
+  }
+  if (names.size === 0) return orders;
+  return orders.map((o) => {
+    if (o.name && o.name !== o.code) return o;
+    const n = names.get(o.code);
+    return n ? { ...o, name: n } : o;
+  });
 }
 
 function list(): {
@@ -198,7 +223,8 @@ function create(req: OrderCreateInput | undefined, opts: CreateOpts = {}): { ok:
     return { ok: false, id: 0, error: '「建单即成交」必须填写正的成交价' };
   }
   const source = req?.source === 'candidate' || req?.source === 'signal' ? req.source : 'manual';
-  const name = String(req?.name ?? code);
+  // v0.9.60：没给名称就查库补中文名，别再让台账上只剩一行冷冰冰的代码
+  const name = String(req?.name ?? '').trim() || dataService.namesOf([code]).get(code) || code;
   const baseNote = String(req?.note ?? '');
   const bar = latestBarOf(code);
   // 参考价优先级：成交价 > 限价 > 本地日 K 收盘价；都没有就交给闸门以「价格无效」拒绝，绝不猜价
@@ -470,10 +496,15 @@ function placeFromSignals(input: PlaceFromSignalsInput | undefined): PlaceFromSi
     results.push({ code, name, ok: false, orderId: c.ok ? c.id : 0, qty: 0, price, reason });
   };
 
+  // v0.9.60：批量建单通常只传代码，一次性查名，别让每张单都退化成 `sh.600187`
+  const nameMap = dataService.namesOf(
+    picks.map((p) => String(p?.code ?? '').trim()).filter((c) => c.length > 0),
+  );
+
   for (const p of picks) {
     const code = String(p?.code ?? '').trim();
     if (!code) continue;
-    const name = String(p?.name ?? code);
+    const name = String(p?.name ?? '').trim() || nameMap.get(code) || code;
     const bar = latestBarOf(code);
     if (!bar) {
       results.push({ code, name, ok: false, orderId: 0, qty: 0, price: 0, reason: '本地无该股日 K，无法定价（不建单，也不猜价）' });

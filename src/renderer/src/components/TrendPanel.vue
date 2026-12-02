@@ -103,10 +103,23 @@ function rrColor(v: number | null): string {
     <!-- 风险收益位置 + 小白守护 -->
     <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
       <div class="rounded-lg border border-edge bg-panel p-3">
-        <div class="text-xs font-bold text-gray-200 mb-2">风险收益位置<span class="text-[10px] text-gray-600 font-normal ml-1">近 {{ result.riskReward.window }} 日</span></div>
+        <div class="flex items-center justify-between mb-2">
+          <div class="text-xs font-bold text-gray-200">
+            风险收益位置
+            <span class="text-[10px] text-gray-600 font-normal ml-1">近 {{ result.riskReward.window }} 日 · 已按中期趋势修正</span>
+          </div>
+          <span class="text-[10px] px-1.5 py-0.5 rounded border"
+                :class="result.riskReward.trendAdjusted ? 'border-warn/40 text-warn' : 'border-edge text-gray-500'">
+            中期{{ result.riskReward.midState }}
+          </span>
+        </div>
         <div class="grid grid-cols-2 gap-y-2 text-[11px]">
           <div><span class="text-gray-500">当前价</span> <span class="font-mono text-gray-200 ml-1">{{ result.riskReward.price.toFixed(2) }}</span></div>
-          <div><span class="text-gray-500">压力位</span> <span class="font-mono text-bull ml-1">{{ result.riskReward.resistance.toFixed(2) }}</span></div>
+          <div>
+            <span class="text-gray-500">压力位</span>
+            <span class="font-mono text-bull ml-1">{{ result.riskReward.resistance.toFixed(2) }}</span>
+            <div class="text-[10px] text-gray-600">{{ result.riskReward.resistanceBasis }}</div>
+          </div>
           <div><span class="text-gray-500">支撑位</span> <span class="font-mono text-bear ml-1">{{ result.riskReward.support.toFixed(2) }}</span></div>
           <div>
             <span class="text-gray-500">赔率比</span>
@@ -114,11 +127,18 @@ function rrColor(v: number | null): string {
               {{ result.riskReward.rewardRisk === null ? '—' : result.riskReward.rewardRisk.toFixed(2) }}
             </span>
           </div>
-          <div><span class="text-gray-500">上方空间</span> <span class="font-mono text-bull ml-1">+{{ result.riskReward.upsidePct.toFixed(1) }}%</span></div>
+          <div><span class="text-gray-500">上方空间</span> <span class="font-mono ml-1" :class="result.riskReward.upsidePct > 0 ? 'text-bull' : 'text-gray-400'">+{{ result.riskReward.upsidePct.toFixed(1) }}%</span></div>
           <div><span class="text-gray-500">下方空间</span> <span class="font-mono text-bear ml-1">-{{ result.riskReward.downsidePct.toFixed(1) }}%</span></div>
         </div>
+        <div v-if="result.riskReward.trendAdjusted" class="mt-2 rounded border border-warn/30 bg-warn/5 px-2 py-1.5 text-[10px] leading-relaxed text-warn/90">
+          原口径（近 {{ result.riskReward.window }} 日最高 {{ result.riskReward.rawResistance.toFixed(2) }}）会给出
+          +{{ result.riskReward.rawUpsidePct.toFixed(1) }}%，但中期{{ result.riskReward.midState }}下那个价位压着套牢盘与下压均线，
+          不是能碰到的目标；已改按「{{ result.riskReward.resistanceBasis }}」计为 +{{ result.riskReward.upsidePct.toFixed(1) }}%。
+        </div>
         <p class="text-[10px] text-gray-600 leading-relaxed mt-2">
-          压力/支撑取近期高低点，仅作赔率参考，不代表价格必然到某位。赔率比=上方空间÷下方空间，数值高只说明「上方空间大」，下跌趋势中上方往往是套牢盘、并不代表划算——务必结合趋势方向与风险等级看；下方空间≈0 时无法计算（显示 —）。
+          压力位取决于中期趋势：空头/偏弱 → MA20、MA60、近 20 日反弹高点中最近的一条；横盘 → 近 20 日箱体上沿；多头 → 近 60 日最高。
+          支撑位口径为「{{ result.riskReward.supportBasis }}」。赔率比＝上方空间÷下方空间，数值高只说明上方空间大，不代表划算；
+          下方空间≈0 时无法计算（显示 —）。上方目标仍然只是赔率尺，不是价格承诺。
         </p>
       </div>
 

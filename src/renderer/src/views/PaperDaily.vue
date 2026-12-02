@@ -22,8 +22,11 @@ import {
 } from '@shared/types/paper';
 import { quantApi } from '../api/quantApi';
 import AppIcon from '../components/AppIcon.vue';
+import { useStockStore } from '../stores/stockStore';
 
 const api = quantApi();
+// v0.9.60：持仓表要显示中文名，复用行情页已加载的 name 映射（同一份缓存，不额外查库）
+const store = useStockStore();
 
 const st = ref<PaperDailyStatus | null>(null);
 const last = ref<PaperDailyResult | null>(null);
@@ -137,7 +140,10 @@ async function resetAll(): Promise<void> {
   }
 }
 
-onMounted(() => void load());
+onMounted(() => {
+  void load();
+  if (store.marketRows.length === 0) void store.loadMarket();
+});
 
 /* ---------------- 派生数据 ---------------- */
 
@@ -176,6 +182,41 @@ const chart = computed(() => {
 });
 
 const latestEquity = computed(() => st.value?.latestEquity ?? null);
+
+/** v0.9.60：净值派生指标 —— 光一条曲线看不出「波动多大」，最大回撤必须给数 */
+const stats = computed(() => {
+  const s = equitySeries.value;
+  if (s.length === 0) return null;
+  let peak = -Infinity;
+  let mdd = 0;
+  let hi = -Infinity;
+  let lo = Infinity;
+  for (const r of s) {
+    if (r.equity > peak) peak = r.equity;
+    if (peak > 0) {
+      const dd = 1 - r.equity / peak;
+      if (dd > mdd) mdd = dd;
+    }
+    if (r.equity > hi) hi = r.equity;
+    if (r.equity < lo) lo = r.equity;
+  }
+  return { start: s[0]?.equity ?? 0, last: s[s.length - 1]?.equity ?? 0, hi, lo, mdd, days: s.length };
+});
+
+/** 持仓行：名称来自行情映射，成本金额＝股数×摊薄成本（明确不是市值） */
+const posRows = computed(() => {
+  const nameMap = new Map<string, string>();
+  for (const r of store.marketRows) nameMap.set(r.code, r.name);
+  return (acc.value?.positions ?? [])
+    .map((p) => ({
+      code: p.code,
+      name: nameMap.get(p.code) ?? '',
+      qty: p.qty,
+      cost: p.avgCost,
+      value: p.qty * p.avgCost,
+    }))
+    .sort((a, b) => b.value - a.value);
+});
 
 function money(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return '—';
@@ -286,39 +327,91 @@ const detail = computed(() => {
       </div>
     </section>
 
-    <section class="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-4">
-      <!-- 纸面净值曲线 -->
-      <div class="border border-edge rounded-lg bg-panel p-3">
-        <div class="flex items-center justify-between">
-          <h2 class="text-sm text-gray-200 font-medium">纸面净值曲线</h2>
-          <span class="text-[11px] text-muted">每日收盘估值 · 已扣费用</span>
-        </div>
-        <div v-if="chart" class="mt-2">
-          <svg :viewBox="`0 0 ${chart.w} ${chart.h}`" class="w-full" style="height: 170px">
-            <line :x1="0" :x2="chart.w" :y1="chart.baseY" :y2="chart.baseY" stroke="#2a3342" stroke-dasharray="3 3" />
-            <polyline :points="chart.poly" fill="none" stroke="#34d399" stroke-width="1.6" />
-            <circle
-              v-for="(p, i) in chart.pts"
-              :key="i"
-              :cx="p.x"
-              :cy="p.y"
-              :r="i === chart.pts.length - 1 ? 3 : 1.6"
-              :fill="p.row.equity >= (chart.pts[0]?.row.equity ?? p.row.equity) ? '#ef4444' : '#22c55e'"
-            />
-            <text :x="2" :y="12" fill="#6b7280" font-size="10">{{ money(chart.max) }}</text>
-            <text :x="2" :y="chart.h - 2" fill="#6b7280" font-size="10">{{ money(chart.min) }}</text>
-          </svg>
-          <p class="text-[11px] text-muted mt-1">
-            虚线＝首个净值点 {{ money(chart.pts[0]?.row.equity) }} 元；点色按「高于/低于起点」着色（红高绿低），不是当日涨跌。
+    <section class="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
+      <!-- 净值区（主区）：曲线 + 派生指标 + 持仓，高度由内容决定，不再被右栏拉长留白 -->
+      <div class="space-y-4">
+        <div class="border border-edge rounded-lg bg-panel p-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm text-gray-200 font-medium">纸面净值曲线</h2>
+            <span class="text-[11px] text-muted">每日收盘估值 · 已扣费用</span>
+          </div>
+          <div v-if="chart" class="mt-2">
+            <svg :viewBox="`0 0 ${chart.w} ${chart.h}`" class="w-full" style="height: 220px">
+              <line :x1="0" :x2="chart.w" :y1="chart.baseY" :y2="chart.baseY" stroke="#2a3342" stroke-dasharray="3 3" />
+              <polyline :points="chart.poly" fill="none" stroke="#34d399" stroke-width="1.6" />
+              <circle
+                v-for="(p, i) in chart.pts"
+                :key="i"
+                :cx="p.x"
+                :cy="p.y"
+                :r="i === chart.pts.length - 1 ? 3 : 1.6"
+                :fill="p.row.equity >= (chart.pts[0]?.row.equity ?? p.row.equity) ? '#ef4444' : '#22c55e'"
+              />
+              <text :x="2" :y="12" fill="#6b7280" font-size="10">{{ money(chart.max) }}</text>
+              <text :x="2" :y="chart.h - 2" fill="#6b7280" font-size="10">{{ money(chart.min) }}</text>
+            </svg>
+            <div v-if="stats" class="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+              <div class="rounded border border-edgeSoft bg-panel2/60 px-2 py-1.5">
+                <div class="text-[10px] text-muted">起点 → 最新</div>
+                <div class="text-xs font-num text-gray-200">{{ money(stats.start) }} → {{ money(stats.last) }}</div>
+              </div>
+              <div class="rounded border border-edgeSoft bg-panel2/60 px-2 py-1.5">
+                <div class="text-[10px] text-muted">区间收益</div>
+                <div class="text-xs font-num" :class="pnlClass(totalReturn)">{{ pct(totalReturn) }}</div>
+              </div>
+              <div class="rounded border border-edgeSoft bg-panel2/60 px-2 py-1.5">
+                <div class="text-[10px] text-muted">最大回撤（纸面）</div>
+                <div class="text-xs font-num text-bear">-{{ (stats.mdd * 100).toFixed(2) }}%</div>
+              </div>
+              <div class="rounded border border-edgeSoft bg-panel2/60 px-2 py-1.5">
+                <div class="text-[10px] text-muted">净值高点 / 低点</div>
+                <div class="text-xs font-num text-gray-200">{{ money(stats.hi) }} / {{ money(stats.lo) }}</div>
+              </div>
+            </div>
+            <p class="text-[11px] text-muted mt-2">
+              虚线＝首个净值点 {{ money(chart.pts[0]?.row.equity) }} 元；点色按「高于/低于起点」着色（红高绿低），不是当日涨跌。
+              {{ stats?.days ?? 0 }} 个净值点，区间为纸面规则重放的结果，<strong class="text-gray-300">不是真实业绩</strong>。
+            </p>
+          </div>
+          <p v-else class="text-xs text-muted mt-3 leading-relaxed">
+            还没有净值数据。先点右侧「跑一天」跑最新交易日，或用「回补」把最近 N 个交易日一次性补出来 ——
+            补跑用的是<strong class="text-gray-300">当前库里的历史数据</strong>，与「当天真跑」可能有差异，别把这批当成当时的事实。
           </p>
         </div>
-        <p v-else class="text-xs text-muted mt-3 leading-relaxed">
-          还没有净值数据。先点右侧「跑最新交易日」跑一天，或用「回补」把最近 N 个交易日一次性补出来 ——
-          补跑用的是<strong class="text-gray-300">当前库里的历史数据</strong>，与「当天真跑」可能有差异，别把这批当成当时的事实。
-        </p>
+
+        <!-- 持仓（由台账推导，成本口径明确标注，不冒充市值） -->
+        <div v-if="posRows.length" class="border border-edge rounded-lg bg-panel overflow-hidden">
+          <div class="flex items-center justify-between px-3 py-2 border-b border-edge">
+            <h2 class="text-sm text-gray-200 font-medium">当前持仓（{{ posRows.length }} 只）</h2>
+            <span class="text-[11px] text-muted">成本含费用 · 未按现价重估</span>
+          </div>
+          <div class="overflow-auto max-h-[260px]">
+            <table class="w-full text-[11px]">
+              <thead class="text-muted sticky top-0 bg-panel2">
+                <tr>
+                  <th class="text-left px-3 py-1.5">标的</th>
+                  <th class="text-right px-3 py-1.5">股数</th>
+                  <th class="text-right px-3 py-1.5">摊薄成本</th>
+                  <th class="text-right px-3 py-1.5">成本金额</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="p in posRows" :key="p.code" class="border-t border-edgeSoft">
+                  <td class="px-3 py-1.5">
+                    <span class="text-gray-200">{{ p.name || '名称未知' }}</span>
+                    <span class="ml-1 font-num text-muted">{{ p.code }}</span>
+                  </td>
+                  <td class="px-3 py-1.5 text-right font-num text-gray-300">{{ p.qty }}</td>
+                  <td class="px-3 py-1.5 text-right font-num text-gray-300">{{ p.cost.toFixed(2) }}</td>
+                  <td class="px-3 py-1.5 text-right font-num text-gray-200">{{ money(p.value) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
-      <!-- 操作与参数 -->
+      <!-- 操作区 -->
       <div class="space-y-3">
         <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
           <h2 class="text-sm text-gray-200 font-medium">运行</h2>
@@ -342,136 +435,6 @@ const detail = computed(() => {
           </p>
         </div>
 
-        <div class="border border-edge rounded-lg bg-panel p-3 space-y-2">
-          <div class="flex items-center justify-between">
-            <h2 class="text-sm text-gray-200 font-medium">参数</h2>
-            <span v-if="dirty" class="text-[11px] text-warn">未保存</span>
-          </div>
-          <div class="grid grid-cols-2 gap-2">
-            <label class="text-[11px] text-muted">初始资金（元）
-              <input v-model.number="form.initialCapital" type="number" class="input w-full text-xs mt-0.5" @input="dirty = true" />
-            </label>
-            <label class="text-[11px] text-muted">每日候选 TOP N
-              <input v-model.number="form.topN" type="number" min="1" max="50" class="input w-full text-xs mt-0.5" @input="dirty = true" />
-            </label>
-            <label class="text-[11px] text-muted">单票仓位（%）
-              <input
-                :value="Math.round(form.positionPct * 1000) / 10"
-                type="number" step="0.5" class="input w-full text-xs mt-0.5"
-                @input="form.positionPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted">持仓上限（只）
-              <input v-model.number="form.maxPositions" type="number" min="1" max="20" class="input w-full text-xs mt-0.5" @input="dirty = true" />
-            </label>
-            <label class="text-[11px] text-muted">止损（%）
-              <input
-                :value="Math.round(form.stopLossPct * 1000) / 10"
-                type="number" step="0.5" class="input w-full text-xs mt-0.5"
-                @input="form.stopLossPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted">止盈（%，0＝关闭）
-              <input
-                :value="Math.round(form.takeProfitPct * 1000) / 10"
-                type="number" step="0.5" class="input w-full text-xs mt-0.5"
-                @input="form.takeProfitPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted">持有上限（交易日）
-              <input v-model.number="form.holdDays" type="number" min="1" max="120" class="input w-full text-xs mt-0.5" @input="dirty = true" />
-            </label>
-            <label class="text-[11px] text-muted">挂单容忍（%）
-              <input
-                :value="Math.round(form.limitBufferPct * 1000) / 10"
-                type="number" step="0.5" class="input w-full text-xs mt-0.5"
-                @input="form.limitBufferPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted">容量上限（% 当日量）
-              <input
-                :value="Math.round(form.maxVolumePct * 1000) / 10"
-                type="number" step="0.5" class="input w-full text-xs mt-0.5"
-                @input="form.maxVolumePct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted">冲击系数（参与率√）
-              <input
-                :value="Math.round(form.impactCoef * 1000) / 10"
-                type="number" step="0.5" min="0" max="50" class="input w-full text-xs mt-0.5"
-                @input="form.impactCoef = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted flex items-end gap-1 pb-1">
-              <input v-model="form.respectLimit" type="checkbox" @change="dirty = true" />
-              遵守涨跌停
-            </label>
-            <label class="text-[11px] text-muted flex items-end gap-1 pb-1" title="名称含 ST/*ST/退 的标的不进入候选">
-              <input v-model="form.excludeSt" type="checkbox" @change="dirty = true" />
-              排除 ST / 风险警示
-            </label>
-            <label class="text-[11px] text-muted flex items-end gap-1 pb-1" title="退市整理期内（15 个交易日）或已退市的标的不进入候选">
-              <input v-model="form.excludeDelist" type="checkbox" @change="dirty = true" />
-              排除退市整理期
-            </label>
-            <label
-              class="text-[11px] text-muted flex items-end gap-1 pb-1"
-              title="最近两个已公告年报归母净利润均为负 → 排除（按公告日做时点判定；无财报数据的不排除但会计数）"
-            >
-              <input v-model="form.excludeTwoYearLoss" type="checkbox" @change="dirty = true" />
-              排除连亏两年
-            </label>
-            <label
-              class="text-[11px] text-muted flex items-end gap-1 pb-1"
-              title="最新已公告一期归母股东权益 < 0 → 排除"
-            >
-              <input v-model="form.excludeNegativeEquity" type="checkbox" @change="dirty = true" />
-              排除净资产为负
-            </label>
-            <label class="text-[11px] text-muted" title="连续跌停时每日可卖量的衰减基数：0.5 = 每天打半折">
-              跌停衰减（每日×）
-              <input
-                :value="Math.round(form.limitDownDecay * 100) / 100"
-                type="number" step="0.05" min="0.05" max="1" class="input w-full text-xs mt-0.5"
-                @input="form.limitDownDecay = Number(($event.target as HTMLInputElement).value); dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted" title="整理期内单日可卖量 = 当日成交量 × 该比例">
-              整理期折价（占比）
-              <input
-                :value="Math.round(form.delistVolumeFactor * 1000) / 10"
-                type="number" step="1" min="0" max="100" class="input w-full text-xs mt-0.5"
-                @input="form.delistVolumeFactor = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted" title="冲击乘数 = σ(近20日) / 该参考值，夹在 [0.5, 3]">
-              波动率参考（%）
-              <input
-                :value="Math.round(form.impactVolRef * 1000) / 10"
-                type="number" step="0.5" min="0.1" max="20" class="input w-full text-xs mt-0.5"
-                @input="form.impactVolRef = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
-              />
-            </label>
-            <label class="text-[11px] text-muted flex items-end gap-1 pb-1" title="关掉 = 跌停日照成交量全额可卖（乐观对照口径）">
-              <input v-model="form.limitDownLiquidity" type="checkbox" @change="dirty = true" />
-              启用跌停缩量
-            </label>
-          </div>
-          <p class="text-[11px] text-muted leading-relaxed">
-            冲击系数：成交价按「本单股数 / 当日成交量」的平方根劣化（系数 10 → 参与率 5% 时约贵 2.2%），
-            再乘波动率乘数（σ / 参考值，夹在 0.5~3 倍）。
-            调到 0 会让纸面净值变好，但那是<strong class="text-gray-300">成本被拿掉</strong>，不是策略变强。
-            排除项默认开启：ST 涨跌幅 5%、退市整理期 15 个交易日后强制摘牌，
-            「连亏两年 / 净资产为负」是交易所强制 *ST 的硬条件 —— 等名字带 ST 才躲，等于等跌完才躲。
-          </p>
-          <p class="text-[11px] text-amber-300/70 leading-relaxed">
-            跌停缩量：卖出可成交量 = 当日成交量 × 整理期折价 × 衰减<sup>上一交易日的连续跌停天数</sup>
-            （0.5 → 首日半量、次日四分之一、第三日八分之一）。卖出超过可成交量时按<strong class="text-gray-300">部分成交</strong>处理，
-            剩余顺延到下一交易日 —— 真实盘里跌停时就是这么卖不掉的。
-          </p>
-          <button class="btn btn-primary w-full" :disabled="busy || !dirty" @click="saveParams">保存参数</button>
-        </div>
-
         <div class="border border-bear/30 bg-bear/5 rounded-lg p-3 space-y-2">
           <h2 class="text-sm text-bear font-medium">重置模拟盘</h2>
           <p class="text-[11px] text-muted leading-relaxed">
@@ -483,6 +446,137 @@ const detail = computed(() => {
             <button class="btn whitespace-nowrap" :disabled="busy" @click="resetAll">重置</button>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- 参数（全宽多列：原来挤在 380px 窄列里，竖着排十几行把整页拉得又高又空） -->
+    <section class="border border-edge rounded-lg bg-panel p-3 space-y-2">
+      <div class="flex items-center justify-between">
+        <h2 class="text-sm text-gray-200 font-medium">参数</h2>
+        <div class="flex items-center gap-2">
+          <span v-if="dirty" class="text-[11px] text-warn">未保存</span>
+          <button class="btn btn-primary" :disabled="busy || !dirty" @click="saveParams">保存参数</button>
+        </div>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2">
+        <label class="text-[11px] text-muted">初始资金（元）
+          <input v-model.number="form.initialCapital" type="number" class="input w-full text-xs mt-0.5" @input="dirty = true" />
+        </label>
+        <label class="text-[11px] text-muted">每日候选 TOP N
+          <input v-model.number="form.topN" type="number" min="1" max="50" class="input w-full text-xs mt-0.5" @input="dirty = true" />
+        </label>
+        <label class="text-[11px] text-muted">单票仓位（%）
+          <input
+            :value="Math.round(form.positionPct * 1000) / 10"
+            type="number" step="0.5" class="input w-full text-xs mt-0.5"
+            @input="form.positionPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted">持仓上限（只）
+          <input v-model.number="form.maxPositions" type="number" min="1" max="20" class="input w-full text-xs mt-0.5" @input="dirty = true" />
+        </label>
+        <label class="text-[11px] text-muted">止损（%）
+          <input
+            :value="Math.round(form.stopLossPct * 1000) / 10"
+            type="number" step="0.5" class="input w-full text-xs mt-0.5"
+            @input="form.stopLossPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted">止盈（%，0＝关闭）
+          <input
+            :value="Math.round(form.takeProfitPct * 1000) / 10"
+            type="number" step="0.5" class="input w-full text-xs mt-0.5"
+            @input="form.takeProfitPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted">持有上限（交易日）
+          <input v-model.number="form.holdDays" type="number" min="1" max="120" class="input w-full text-xs mt-0.5" @input="dirty = true" />
+        </label>
+        <label class="text-[11px] text-muted">挂单容忍（%）
+          <input
+            :value="Math.round(form.limitBufferPct * 1000) / 10"
+            type="number" step="0.5" class="input w-full text-xs mt-0.5"
+            @input="form.limitBufferPct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted">容量上限（% 当日量）
+          <input
+            :value="Math.round(form.maxVolumePct * 1000) / 10"
+            type="number" step="0.5" class="input w-full text-xs mt-0.5"
+            @input="form.maxVolumePct = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted">冲击系数（参与率√）
+          <input
+            :value="Math.round(form.impactCoef * 1000) / 10"
+            type="number" step="0.5" min="0" max="50" class="input w-full text-xs mt-0.5"
+            @input="form.impactCoef = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted" title="连续跌停时每日可卖量的衰减基数：0.5 = 每天打半折">
+          跌停衰减（每日×）
+          <input
+            :value="Math.round(form.limitDownDecay * 100) / 100"
+            type="number" step="0.05" min="0.05" max="1" class="input w-full text-xs mt-0.5"
+            @input="form.limitDownDecay = Number(($event.target as HTMLInputElement).value); dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted" title="整理期内单日可卖量 = 当日成交量 × 该比例">
+          整理期折价（占比）
+          <input
+            :value="Math.round(form.delistVolumeFactor * 1000) / 10"
+            type="number" step="1" min="0" max="100" class="input w-full text-xs mt-0.5"
+            @input="form.delistVolumeFactor = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="text-[11px] text-muted" title="冲击乘数 = σ(近20日) / 该参考值，夹在 [0.5, 3]">
+          波动率参考（%）
+          <input
+            :value="Math.round(form.impactVolRef * 1000) / 10"
+            type="number" step="0.5" min="0.1" max="20" class="input w-full text-xs mt-0.5"
+            @input="form.impactVolRef = Number(($event.target as HTMLInputElement).value) / 100; dirty = true"
+          />
+        </label>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted border border-edgeSoft rounded px-2 py-1.5 self-end">
+          <input v-model="form.respectLimit" type="checkbox" @change="dirty = true" />
+          遵守涨跌停
+        </label>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted border border-edgeSoft rounded px-2 py-1.5 self-end" title="名称含 ST/*ST/退 的标的不进入候选">
+          <input v-model="form.excludeSt" type="checkbox" @change="dirty = true" />
+          排除 ST / 风险警示
+        </label>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted border border-edgeSoft rounded px-2 py-1.5 self-end" title="退市整理期内（15 个交易日）或已退市的标的不进入候选">
+          <input v-model="form.excludeDelist" type="checkbox" @change="dirty = true" />
+          排除退市整理期
+        </label>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted border border-edgeSoft rounded px-2 py-1.5 self-end" title="最近两个已公告年报归母净利润均为负 → 排除（按公告日做时点判定；无财报数据的不排除但会计数）">
+          <input v-model="form.excludeTwoYearLoss" type="checkbox" @change="dirty = true" />
+          排除连亏两年
+        </label>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted border border-edgeSoft rounded px-2 py-1.5 self-end" title="最新已公告一期归母股东权益 < 0 → 排除">
+          <input v-model="form.excludeNegativeEquity" type="checkbox" @change="dirty = true" />
+          排除净资产为负
+        </label>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted border border-edgeSoft rounded px-2 py-1.5 self-end" title="关掉 = 跌停日照成交量全额可卖（乐观对照口径）">
+          <input v-model="form.limitDownLiquidity" type="checkbox" @change="dirty = true" />
+          启用跌停缩量
+        </label>
+      </div>
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-2">
+        <p class="text-[11px] text-muted leading-relaxed">
+          冲击系数：成交价按「本单股数 / 当日成交量」的平方根劣化（系数 10 → 参与率 5% 时约贵 2.2%），
+          再乘波动率乘数（σ / 参考值，夹在 0.5~3 倍）。
+          调到 0 会让纸面净值变好，但那是<strong class="text-gray-300">成本被拿掉</strong>，不是策略变强。
+        </p>
+        <p class="text-[11px] text-muted leading-relaxed">
+          排除项默认开启：ST 涨跌幅 5%、退市整理期 15 个交易日后强制摘牌，
+          「连亏两年 / 净资产为负」是交易所强制 *ST 的硬条件 —— 等名字带 ST 才躲，等于等跌完才躲。
+        </p>
+        <p class="text-[11px] text-amber-300/70 leading-relaxed xl:col-span-2">
+          跌停缩量：卖出可成交量 = 当日成交量 × 整理期折价 × 衰减<sup>上一交易日的连续跌停天数</sup>
+          （0.5 → 首日半量、次日四分之一、第三日八分之一）。卖出超过可成交量时按<strong class="text-gray-300">部分成交</strong>处理，
+          剩余顺延到下一交易日 —— 真实盘里跌停时就是这么卖不掉的。
+        </p>
       </div>
     </section>
 

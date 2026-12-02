@@ -415,18 +415,30 @@ export interface CycleAssessment {
   bars: number;
 }
 
-/** 风险收益位置：基于近期高低点的支撑/压力与赔率 */
+/** 风险收益位置：基于趋势修正后的支撑/压力与赔率 */
 export interface RiskReward {
   price: number;
   resistance: number;
   support: number;
-  /** 上方空间 % */
+  /** 上方空间 %（已按中期趋势修正） */
   upsidePct: number;
   /** 下方空间 % */
   downsidePct: number;
   /** 风险收益比 = upside/downside；下方≈0 时 null（诚实留空） */
   rewardRisk: number | null;
   window: number;
+  /** v0.9.60：中期趋势状态（决定压力位怎么取） */
+  midState: string;
+  /** 修正前的压力位＝近 window 日最高（原口径，用于对照披露） */
+  rawResistance: number;
+  /** 修正前的上方空间 %（原口径） */
+  rawUpsidePct: number;
+  /** 压力位取法（如「MA20 压制位」「近20日反弹高点」「近60日高点（趋势上沿）」） */
+  resistanceBasis: string;
+  /** 支撑位取法（如「近60日最低」「前低已破，按 2×ATR 外推」） */
+  supportBasis: string;
+  /** 是否因中期趋势被修正；true 时 UI 必须同时展示修正前口径 */
+  trendAdjusted: boolean;
 }
 
 /** 小白守护：风险等级 + 红旗清单 + 仓位纪律 */

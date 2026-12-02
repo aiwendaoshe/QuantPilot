@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
-import { useRoute, RouterLink } from 'vue-router';
+import { useRoute, useRouter, RouterLink } from 'vue-router';
 import { useStockStore } from '../stores/stockStore';
 import KLineChart from '../components/KLineChart.vue';
 import SignalTag from '../components/SignalTag.vue';
@@ -8,13 +8,95 @@ import ChipChart from '../components/ChipChart.vue';
 import BillboardPanel from '../components/BillboardPanel.vue';
 import TrendPanel from '../components/TrendPanel.vue';
 import { SIGNAL_TYPE_LABELS, strategyLabel } from '@shared/constants/strategies';
+import { normalizeStockCode } from '@shared/utils/stockCode';
+import { filterMarket } from '../utils/market';
 import { quantApi } from '../api/quantApi';
 import type { ChipDistributionResult, BillboardResult, TrendAnalysisResult } from '@shared/types/ipc';
 
 const route = useRoute();
+const router = useRouter();
 const store = useStockStore();
 const detail = computed(() => store.stockDetail);
 const code = computed(() => String(route.params.code));
+
+/* ---- v0.9.60 代码 / 名称检索（原页面只能靠路由参数进入，永远停在占位票） ---- */
+const RECENT_KEY = 'qp.stockDetail.recent';
+const query = ref('');
+const searchOpen = ref(false);
+const searchMsg = ref('');
+const recent = ref<string[]>(readRecent());
+
+function readRecent(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    const arr = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(arr) ? arr.filter((c): c is string => typeof c === 'string').slice(0, 6) : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberRecent(c: string): void {
+  const next = [c, ...recent.value.filter((x) => x !== c)].slice(0, 6);
+  recent.value = next;
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    /* 存不下就算了，纯便利功能，不影响功能 */
+  }
+}
+
+/** 中文名映射：库内行情行自带 name，避免最近列表只剩一串代码 */
+const nameOf = computed(() => {
+  const m = new Map<string, string>();
+  for (const r of store.marketRows) m.set(r.code, r.name);
+  return m;
+});
+
+const suggestions = computed(() => {
+  const kw = query.value.trim();
+  if (!kw) return [];
+  return filterMarket(store.marketRows, kw).slice(0, 8);
+});
+
+/** 打开页面：行情行没加载过就拉一次（只用于搜索候选，失败不阻塞 K 线） */
+onMounted(() => {
+  if (store.marketRows.length === 0) void store.loadMarket();
+  rememberRecent(code.value);
+});
+
+function go(target: string): void {
+  const c = normalizeStockCode(target);
+  if (!c) {
+    searchMsg.value = `认不出「${target.trim()}」的代码。可以输 6 位数字（600000）或直接输名称再选。`;
+    return;
+  }
+  searchMsg.value = '';
+  searchOpen.value = false;
+  query.value = '';
+  if (c === code.value) {
+    searchMsg.value = '已经在看这只了';
+    return;
+  }
+  void router.push(`/stock/${c}`);
+}
+
+/** 回车：先按代码归一化；认不出就取候选第一条 */
+function submitSearch(): void {
+  const kw = query.value.trim();
+  if (!kw) return;
+  const direct = normalizeStockCode(kw);
+  if (direct) {
+    go(direct);
+    return;
+  }
+  const first = suggestions.value[0];
+  if (first) {
+    go(first.code);
+    return;
+  }
+  searchMsg.value = `没找到「${kw}」对应的标的——检查代码位数，或换成中文名再输一次。`;
+}
 
 // ---- 自选股（M4）----
 /** 当前股是否已在自选里 */
@@ -121,14 +203,71 @@ watch(code, (c) => {
   void refreshWatchState();
   void loadExtras(c);
   showAddForm.value = false;
+  rememberRecent(c);
 });
 </script>
 
 <template>
   <div>
+    <!-- v0.9.60：本页不再是「只能从路由进来、永远停在占位票」，支持直接输代码/名称切换 -->
+    <div class="mb-4 rounded-xl border border-edge bg-panel p-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="relative flex-1 min-w-[260px]">
+          <input
+            v-model="query"
+            class="w-full bg-panel2 border border-edge rounded-lg px-3 py-2 text-sm text-gray-200 placeholder:text-gray-600 focus:border-accent/60 outline-none"
+            placeholder="输入代码或名称切换标的：600000 / 浦发银行 / sz.000001"
+            @focus="searchOpen = true"
+            @input="searchOpen = true; searchMsg = ''"
+            @keydown.enter.prevent="submitSearch"
+            @keydown.esc="searchOpen = false"
+            @blur="searchOpen = false"
+          />
+          <div
+            v-if="searchOpen && query.trim()"
+            class="absolute z-30 mt-1 w-full max-h-64 overflow-auto rounded-lg border border-edge bg-panel2 shadow-2xl"
+          >
+            <button
+              v-for="s in suggestions"
+              :key="s.code"
+              class="w-full flex items-center justify-between gap-3 px-3 py-1.5 text-xs text-left hover:bg-panel"
+              @mousedown.prevent="go(s.code)"
+            >
+              <span class="text-gray-200">{{ s.name }}</span>
+              <span class="font-mono text-gray-500">{{ s.code }}</span>
+            </button>
+            <div v-if="!suggestions.length" class="px-3 py-2 text-[11px] text-gray-500">
+              没有同名/同码的标的，回车会再按代码归一化试一次
+            </div>
+          </div>
+        </div>
+        <button
+          class="px-3 py-2 rounded-lg border border-accent/50 text-accent text-xs hover:bg-accent/10"
+          @click="submitSearch"
+        >
+          查看该股
+        </button>
+        <span class="text-[11px] text-gray-600 hidden md:inline">
+          当前：{{ detail?.meta.name || code }} <span class="font-mono">{{ code }}</span>
+        </span>
+      </div>
+      <p v-if="searchMsg" class="text-[11px] text-warn mt-1.5">{{ searchMsg }}</p>
+      <div v-if="recent.length" class="flex items-center gap-1.5 mt-2 flex-wrap text-[11px]">
+        <span class="text-gray-600">最近查看</span>
+        <button
+          v-for="c in recent"
+          :key="c"
+          class="px-2 py-0.5 rounded border border-edge text-gray-400 hover:text-accent hover:border-accent/40"
+          @click="go(c)"
+        >
+          {{ nameOf.get(c) || c }}
+        </button>
+      </div>
+    </div>
+
     <div v-if="store.loading && !detail" class="text-gray-500 py-20 text-center">加载中…</div>
     <div v-else-if="!detail" class="text-gray-500 py-20 text-center">
-      未找到该股票（代码：{{ code }}）
+      未找到该股票（代码：{{ code }}）—— 在上面输入代码或名称换一只
       <RouterLink to="/market" class="text-accent ml-2 hover:underline">去「A股行情」看看</RouterLink>
     </div>
 

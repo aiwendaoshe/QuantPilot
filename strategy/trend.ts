@@ -28,6 +28,8 @@ const DISCLAIMER =
   '本模块是对「已发生 K 线」的技术状态评估，不是对未来走势的预测，更不构成投资建议。' +
   '短期价格近似随机游走，任何人都无法确定性预知涨跌；支撑/压力与情景区间基于近期高低点与历史波动，' +
   '仅代表赔率与风险位置参考，不代表价格一定会到达。' +
+  '上方目标已按中期趋势修正：空头排列/偏弱震荡时取 MA20、MA60 或近 20 日反弹高点中最近的一条，' +
+  '而不是区间最高价（那是下跌前的价格）；修正前后的数值会同时展示，请勿只看修正后那一个。' +
   '口径提示：本地为前复权 qfq 数据，序列会随未来除权重绘，绝对价位与当时实盘价不同。' +
   '请自行判断、控制仓位、风险自担。';
 
@@ -118,28 +120,115 @@ function assessCycle(
   };
 }
 
-/** 计算风险收益位置（近 window 日高低点） */
-function calcRiskReward(bars: DailyBar[], window: number): RiskReward {
+/** 近 n 日平均振幅（ATR 简化代理；情景区间与下方外推共用同一把尺子） */
+function avgRange(bars: DailyBar[], n: number): number {
+  const from = Math.max(1, bars.length - n);
+  let sum = 0;
+  let cnt = 0;
+  for (let i = from; i < bars.length; i++) {
+    sum += bars[i].high - bars[i].low;
+    cnt += 1;
+  }
+  return cnt > 0 ? sum / cnt : 0;
+}
+
+/**
+ * 计算风险收益位置（近 window 日高低点 + **中期趋势修正**）
+ *
+ * ★ v0.9.60 为什么必须修：原口径把「近 60 日最高」当上方空间，在中期空头排列里
+ *   那个价位是下跌之前的价格、中间压着层层套牢盘与正在下压的均线。深物业 A 那种
+ *   「上方 +89.6%」的赔率毫无实战意义，它只说明「跌了很多」，不说明「能涨回去」。
+ *
+ * 现口径：
+ *   - 中期空头排列 / 偏弱震荡 → 压力位取 MA20、MA60、近 20 日反弹高点中**最近**的那条；
+ *   - 中期横盘 → 取近 20 日箱体上沿；
+ *   - 中期多头 → 仍用近 60 日最高（趋势里价格本来就在创新高）。
+ *   下方空间保持保守口径（近 window 日最低）；但价格已经贴/破前低时，那点「下方 2%」
+ *   是假安全垫，改按 2×ATR 外推。
+ *
+ * 修正前后的两个数都留在结果里（rawResistance / rawUpsidePct），UI 必须同时展示，
+ * 不许只给一个好看的数字。
+ */
+function calcRiskReward(bars: DailyBar[], window: number, cycles: CycleAssessment[]): RiskReward {
   const w = Math.min(window, bars.length);
-  const recent = bars.slice(-w);
   const price = bars[bars.length - 1].close;
+
   let hi = -Infinity;
   let lo = Infinity;
-  for (const b of recent) {
+  for (const b of bars.slice(-w)) {
     if (b.high > hi) hi = b.high;
     if (b.low < lo) lo = b.low;
   }
-  const upsidePct = price > 0 ? ((hi - price) / price) * 100 : 0;
-  const downsidePct = price > 0 ? ((price - lo) / price) * 100 : 0;
+  const w20 = Math.min(20, bars.length);
+  let hi20 = -Infinity;
+  for (const b of bars.slice(-w20)) {
+    if (b.high > hi20) hi20 = b.high;
+  }
+
+  const midState = cycles.find((c) => c.key === 'mid')?.state ?? '横盘震荡';
+  const ma20 = lastDefined(maSeries(bars, 20));
+  const ma60 = lastDefined(maSeries(bars, 60));
+  const bearish = midState === '空头排列' || midState === '偏弱震荡';
+
+  let resistance = hi;
+  let resistanceBasis = `近${w}日最高`;
+
+  if (bearish) {
+    // 空头结构里「第一道墙」是头上那条均线，不是下跌前的高点
+    const cands: Array<{ v: number; label: string }> = [];
+    if (ma20 !== null && ma20 > price * 1.001) cands.push({ v: ma20, label: 'MA20 压制位' });
+    if (ma60 !== null && ma60 > price * 1.001) cands.push({ v: ma60, label: 'MA60 压制位' });
+    if (hi20 > price * 1.001) cands.push({ v: hi20, label: '近20日反弹高点' });
+    cands.sort((a, b) => a.v - b.v);
+    if (cands.length > 0) {
+      resistance = cands[0].v;
+      resistanceBasis = cands[0].label;
+    } else {
+      resistanceBasis = `近${w}日最高（现价已站上均线，空头结构待确认）`;
+    }
+  } else if (midState === '横盘震荡') {
+    if (hi20 > price * 1.001) {
+      resistance = hi20;
+      resistanceBasis = '近20日箱体上沿';
+    } else {
+      resistanceBasis = `近${w}日最高（已突破箱体）`;
+    }
+  } else {
+    resistanceBasis = `近${w}日最高（趋势上沿）`;
+  }
+  // 兜底：压力位不得低于现价（否则「上方空间」会是负数，UI 无法解释）
+  if (!(resistance > price)) resistance = price;
+
+  let support = lo;
+  let supportBasis = `近${w}日最低`;
+  const atr = avgRange(bars, 14);
+  if (price > 0 && hi > 0 && (price - lo) / price < 0.015) {
+    const projected = price - Math.max(atr * 2, price * 0.03);
+    if (projected > 0 && projected < support) {
+      support = projected;
+      supportBasis = '前低已破/贴近，按 2×ATR 外推';
+    }
+  }
+
+  const rawUpsidePct = price > 0 ? ((hi - price) / price) * 100 : 0;
+  const upsidePct = price > 0 ? Math.max(0, ((resistance - price) / price) * 100) : 0;
+  const downsidePct = price > 0 ? Math.max(0, ((price - support) / price) * 100) : 0;
   const rewardRisk = downsidePct > 0.3 ? +(upsidePct / downsidePct).toFixed(2) : null;
+
   return {
     price: +price.toFixed(4),
-    resistance: +hi.toFixed(4),
-    support: +lo.toFixed(4),
+    resistance: +resistance.toFixed(4),
+    support: +support.toFixed(4),
     upsidePct: +upsidePct.toFixed(2),
     downsidePct: +downsidePct.toFixed(2),
     rewardRisk,
     window: w,
+    midState,
+    rawResistance: +hi.toFixed(4),
+    rawUpsidePct: +rawUpsidePct.toFixed(2),
+    resistanceBasis,
+    supportBasis,
+    trendAdjusted: Math.abs(resistance - hi) > 1e-6,
   };
 }
 
@@ -164,7 +253,8 @@ function calcGuard(
   }
 
   // 位置维度：距近 20 日高点很近（追高风险）
-  const nearHigh = rr.resistance > 0 && (rr.resistance - price) / rr.resistance < 0.03;
+  // v0.9.60：这里改用修正前的区间高点，否则空头股被「均线压制位」贴近后会被误判成「追高」
+  const nearHigh = rr.rawResistance > 0 && (rr.rawResistance - price) / rr.rawResistance < 0.03;
   if (nearHigh) {
     score += 15;
     flags.push('现价接近近期高点，追高的短期回撤风险上升。');
@@ -195,6 +285,14 @@ function calcGuard(
     flags.push('上方空间小于下方空间，当前位置赔率不划算。');
   }
 
+  // 趋势修正维度（v0.9.60）：上方只是均线压制位时，别把「反弹」当「趋势」
+  if (rr.trendAdjusted && rr.upsidePct < 5) {
+    score += 10;
+    flags.push(
+      `中期${rr.midState}，上方最近压力是「${rr.resistanceBasis}」，只有 +${rr.upsidePct.toFixed(1)}% 空间，反弹空间有限。`,
+    );
+  }
+
   const riskScore = Math.min(100, score);
   const riskLevel: BeginnerGuard['riskLevel'] =
     riskScore >= 70 ? '极高' : riskScore >= 50 ? '高' : riskScore >= 28 ? '中' : '低';
@@ -209,37 +307,36 @@ function calcGuard(
 }
 
 /** 概率情景：以 ATR 尺度给出「若当前状态延续」的价格区间（不是预测，是赔率尺） */
-function calcScenarios(bars: DailyBar[]): Scenario[] {
+function calcScenarios(bars: DailyBar[], rr: RiskReward): Scenario[] {
   const price = bars[bars.length - 1].close;
-  const n = bars.length;
-  let atr = 0;
-  if (n > 1) {
-    let sum = 0;
-    const from = Math.max(1, n - 15);
-    for (let i = from; i < n; i++) {
-      sum += bars[i].high - bars[i].low;
-    }
-    atr = sum / (n - from);
-  }
-  const band = Math.max(atr * 3, price * 0.05); // 约 3 倍 ATR，至少 5%
+  const band = Math.max(avgRange(bars, 15) * 3, price * 0.05); // 约 3 倍 ATR，至少 5%
+  // v0.9.60：强势情景的上沿不得超过「趋势修正后的压力位」，否则又变成画饼
+  const upCap = rr.resistance > price ? rr.resistance : price * 1.02;
+  const bullHigh = Math.max(price * 1.005, Math.min(price + band, upCap));
+  // 三个情景共用同一道天花板：都不许越过第一道压力，避免「换个情景名就画更大的饼」
+  const rangeHigh = Math.max(price * 1.005, Math.min(price + band * 0.6, upCap));
+  const weakHigh = Math.max(price * 1.001, Math.min(price * 1.02, upCap));
 
   const scenarios: Scenario[] = [
     {
       name: '若强势状态延续',
       low: +(price * 0.98).toFixed(2),
-      high: +(price + band).toFixed(2),
-      note: '趋势向上时的参考波动区间（基于近 15 日平均振幅），不代表一定能到达。',
+      high: +bullHigh.toFixed(2),
+      note:
+        rr.trendAdjusted
+          ? `按近 15 日平均振幅向上推，但被「${rr.resistanceBasis}」封顶 —— 不越过它，就不叫突破。`
+          : '趋势向上时的参考波动区间（基于近 15 日平均振幅），不代表一定能到达。',
     },
     {
       name: '若转入震荡',
       low: +(price - band * 0.6).toFixed(2),
-      high: +(price + band * 0.6).toFixed(2),
+      high: +rangeHigh.toFixed(2),
       note: '多空分歧、均线交织时的常见震荡区间参考。',
     },
     {
       name: '若趋势转弱',
       low: +(price - band).toFixed(2),
-      high: +(price * 1.02).toFixed(2),
+      high: +weakHigh.toFixed(2),
       note: '趋势转弱、支撑失守时的参考下行区间，用于提前想好止损。',
     },
   ];
@@ -257,9 +354,9 @@ export function analyzeTrend(bars: DailyBar[], code: string): TrendAnalysisResul
   ];
   // 样本不足时（如上市次新），长周期均线未成型会降级为横盘；strength 已在内部处理。
 
-  const rr = calcRiskReward(bars, 60);
+  const rr = calcRiskReward(bars, 60, cycles);
   const guard = calcGuard(bars, cycles, rr);
-  const scenarios = calcScenarios(bars);
+  const scenarios = calcScenarios(bars, rr);
 
   // 共振度（审计修复 2026-11-29）：原公式把方向化 strength（多头≈95/空头≈20/横盘50）混进
   // consensus，导致「三周期共振偏空」也拿 ≈69 分却配「趋势较弱」标签，语义自相矛盾。
