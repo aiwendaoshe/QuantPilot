@@ -33,6 +33,10 @@ import {
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, type RiskLimits, type RiskState } from '../src/shared/riskGate';
 import { rankScoreOf } from './scoring';
 import { applyEvent, rebuildFromEvents } from './orderMachine';
+// v0.9.49（实现 3 · 回测-实盘一致性层）：信号生成统一到纯函数 generate_signals，
+// 回测与仿真共用同一份判定。★ 排序键在此**显式声明**为 rankScoreOf（与实盘榜单同一真源），
+// 不依赖 generate_signals 的缺省值 —— 本段行为与 v0.9.48 严格等价。
+import { generate_signals } from './engine/signals';
 
 export interface BacktestRange {
   startDate: string;
@@ -812,28 +816,23 @@ export function runBacktest(
     }
 
     // 3) 生成信号（仅区间内交易日；末日不开新仓——无法按 T+1 结算）
+    //    ★ v0.9.49：统一调用纯函数 generate_signals（回测 / 实盘仿真共用）。
+    //      显式传 rankScoreOf，遍历顺序、barsUpTo 切片、hits 计数、
+    //      topN 排序（评分降序 + 代码升序）、firstCome 原序，全部与原实现逐句一致。
+    //      调用条件（inRange / cash>0 / 非末日）属「时钟与资金」职责，仍由本循环判定。
     if (inRange && cash > 0 && date !== lastRangeDate) {
-      const hits: { code: string; score: number }[] = [];
-      for (const s of pool) {
-        if (positions.has(s.meta.code)) continue;
-        const barsUpTo = s.bars.filter((b) => b.date <= date);
-        if (barsUpTo.length === 0) continue;
-        const sig = strategy.generateSignal(barsUpTo, s.meta);
-        if (!sig) continue;
-        signalsGenerated++;
-        // 排序键用「技术分」（与实盘榜单同口径，不回测拿不到的板块轴）
-        hits.push({ code: s.meta.code, score: rankScoreOf(sig) });
-      }
-      if (hits.length) {
-        if (selectionMode === 'topN') {
-          // 对齐实盘：当日信号按评分降序排队（实盘榜单就是这个顺序），只排前 maxPositions 个
-          hits.sort((a, b) => b.score - a.score || a.code.localeCompare(b.code));
-          for (const h of hits.slice(0, maxPositions)) {
-            pendingBuy.push({ code: h.code, signalDate: date, score: h.score });
-          }
-        } else {
-          for (const h of hits) pendingBuy.push({ code: h.code, signalDate: date, score: h.score });
-        }
+      const gen = generate_signals({
+        date,
+        universe: pool,
+        strategy,
+        heldCodes: [...positions.keys()],
+        selectionMode,
+        maxPositions,
+        rankScore: rankScoreOf,
+      });
+      signalsGenerated += gen.hits;
+      for (const h of gen.signals) {
+        pendingBuy.push({ code: h.code, signalDate: h.signalDate, score: h.score });
       }
     }
 

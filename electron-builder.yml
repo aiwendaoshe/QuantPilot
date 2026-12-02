@@ -11,6 +11,9 @@ files:
   - dist/**
   - dist-electron/**
   - package.json
+  # v0.9.49：RMS 风控参数与策略资产化配置必须随包分发，
+  # 否则打包版 RiskManager.fromYaml / loadStrategySpec 会回退默认值（已在审计日志记 WARN）。
+  - config/**
   - "!**/*.map"
 
 # better-sqlite3 原生模块必须解包（asar 内无法 load .node）

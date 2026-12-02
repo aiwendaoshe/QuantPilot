@@ -6,6 +6,8 @@ data/*.db
 data/*.db-journal
 data/preview/
 data/reports/
+# v0.9.49 引擎运行时归档产物（实验追踪 / 净值 / 快照），不入库
+data/engine-runs/
 build/
 _smoke/
 _sandbox/

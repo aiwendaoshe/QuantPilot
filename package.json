@@ -1,6 +1,6 @@
 {
   "name": "quantpilot",
-  "version": "0.9.48",
+  "version": "0.9.49",
   "description": "QuantPilot - 专业 A 股短线选股桌面软件 (Electron + Vue3 + TS + Vite)",
   "main": "dist-electron/main.js",
   "author": "QuantPilot Team",
@@ -20,6 +20,7 @@
     "echarts": "^5.5.1",
     "electron-log": "^5.1.7",
     "electron-store": "^10.0.1",
+    "js-yaml": "^4.3.2",
     "pinia": "^2.2.2",
     "vue": "^3.4.38",
     "vue-router": "^4.4.3"
