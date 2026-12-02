@@ -8,6 +8,7 @@ import { MaVolume } from './MaVolume';
 import { UptrendLimitDown } from './UptrendLimitDown';
 import { ShortTermReversal } from './ShortTermReversal';
 import { SectorRotation } from './SectorRotation';
+import { QualityGrowth } from './QualityGrowth';
 
 /**
  * 策略注册表：返回全部内置策略实例（阶段一验证策略 + 阶段二 6 大策略）。
@@ -33,7 +34,7 @@ export function allStrategies(): StrategyBase[] {
  *   注册进生产主路径只会污染统计口径；由专项回测显式实例化并注入历史。
  */
 export function experimentalStrategies(): StrategyBase[] {
-  return [new ShortTermReversal(), new SectorRotation()];
+  return [new ShortTermReversal(), new SectorRotation(), new QualityGrowth()];
 }
 
 /** v0.9.53 阶段一：路由 + 去重口径（纯元信息层，不改任何判定逻辑/回测数值） */

@@ -13,7 +13,8 @@ export type StrategyId =
   | 'maVolume'
   | 'uptrendLimitDown'
   | 'shortTermReversal'
-  | 'sectorRotation';
+  | 'sectorRotation'
+  | 'qualityGrowth';
 
 /** 选股信号 */
 export interface Signal {

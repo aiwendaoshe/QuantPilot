@@ -334,6 +334,23 @@ CREATE TABLE IF NOT EXISTS sector_daily (
 );
 CREATE INDEX IF NOT EXISTS idx_sector_daily_date ON sector_daily(date);
 CREATE INDEX IF NOT EXISTS idx_sector_daily_sector_date ON sector_daily(sector_id, date);
+-- v0.9.55 质量成长财务因子（字面量内联，与 strategy/qualityGrowthData.ts 的 DDL 逐字一致；
+-- 一致性由 verify-quality 断言守护，避免旧版回归脚本抽取 SCHEMA 文本时遇到模板插值）
+CREATE TABLE IF NOT EXISTS financial_factors (
+  code TEXT NOT NULL,
+  report_date TEXT NOT NULL,
+  notice_date TEXT NOT NULL DEFAULT '',
+  roe REAL,
+  gross_margin REAL,
+  revenue_yoy REAL,
+  net_profit_yoy REAL,
+  industry TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'eastmoney',
+  fetched_at TEXT NOT NULL,
+  PRIMARY KEY (code, report_date)
+);
+CREATE INDEX IF NOT EXISTS idx_ff_notice ON financial_factors(notice_date);
+CREATE INDEX IF NOT EXISTS idx_ff_code_notice ON financial_factors(code, notice_date);
 `;
 
 /**
