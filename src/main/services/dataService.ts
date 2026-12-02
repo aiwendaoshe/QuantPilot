@@ -55,6 +55,8 @@ import { asJournalQuery, type JournalQuery } from '../../../strategy/journalFact
 import { isRiskName, resolveDelistWindow } from '../../../strategy/delistGuard';
 import { canSeedMock, seedRefusalMessage, realSourceLabel } from './mockGuard';
 import { runNodePull, amountCoverage } from './pullRunner';
+// v0.9.54 板块历史时序：DDL / upsert SQL 与回填脚本共用同一真源
+import { SQL_UPSERT_SECTOR_DAILY, beijingTradingDay } from '../../../strategy/sectorHistory';
 import {
   bootstrapDefaultProviders,
   dailySourceHealth,
@@ -68,6 +70,18 @@ import {
 // 打包后从 asar 内 node_modules 加载（.node 由 asarUnpack 释放到 app.asar.unpacked）。
 const nodeRequire = createRequire(__filename);
 const Database = nodeRequire('better-sqlite3') as typeof import('better-sqlite3');
+
+/** v0.9.54 板块历史查询结果（sector_daily 的读模型） */
+interface SectorDailyView {
+  date: string;
+  sectorId: string;
+  source: 'derived' | 'live';
+  changePct: number;
+  amount: number;
+  memberCount: number;
+  asOf: string;
+  createdAt: string;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS stocks (
@@ -305,6 +319,21 @@ CREATE TABLE IF NOT EXISTS broker_fills (
   UNIQUE (trade_date, code, side, qty, price, broker_order_id)
 );
 CREATE INDEX IF NOT EXISTS idx_broker_fills_date ON broker_fills(trade_date, code);
+-- v0.9.54 板块历史时序（字面量内联，不用模板插值：旧版回归脚本直接抽取 SCHEMA 文本执行）
+-- ★ 与 strategy/sectorHistory.ts 的 SECTOR_DAILY_DDL 必须逐字一致，一致性由 verify-sector-live 断言守护。
+CREATE TABLE IF NOT EXISTS sector_daily (
+  date TEXT NOT NULL,
+  sector_id TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('derived','live')),
+  change_pct REAL NOT NULL,
+  amount REAL NOT NULL DEFAULT 0,
+  member_count INTEGER NOT NULL DEFAULT 0,
+  as_of TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (date, sector_id, source)
+);
+CREATE INDEX IF NOT EXISTS idx_sector_daily_date ON sector_daily(date);
+CREATE INDEX IF NOT EXISTS idx_sector_daily_sector_date ON sector_daily(sector_id, date);
 `;
 
 /**
@@ -1023,6 +1052,43 @@ export const dataService = {
       n++;
     }
     return n;
+  },
+
+  /**
+   * v0.9.54 真时序落库：每次板块刷新把当日快照按北京交易日写入 sector_daily(source='live')。
+   * ★ 这是从今往后积累的真快照，与 derived 回填并存、互不覆盖（主键含 source）。
+   *   重复刷新同一天幂等 upsert，不放大样本。
+   */
+  captureSectorDaily(sectors: import('./providers/types').SectorItem[]): {
+    tradeDate: string; rows: number;
+  } {
+    const d = getDb();
+    const snap = d.prepare('SELECT MAX(updated_at) AS t FROM sectors').get() as { t: string };
+    const tradeDate = beijingTradingDay(snap.t);
+    const createdAt = new Date().toISOString();
+    const ins = d.prepare(SQL_UPSERT_SECTOR_DAILY);
+    d.transaction(() => {
+      for (const s of sectors) {
+        ins.run(tradeDate, s.id, 'live', s.changePct, s.amount, s.stockCount, tradeDate, createdAt);
+      }
+    })();
+    return { tradeDate, rows: sectors.length };
+  },
+
+  /** 板块历史查询（供回测上下文与 UI 审计展示） */
+  listSectorDaily(opts: { source?: 'derived' | 'live'; from?: string; to?: string; sectorId?: string } = {}): SectorDailyView[] {
+    const cond: string[] = [];
+    const args: unknown[] = [];
+    if (opts.source) { cond.push('source = ?'); args.push(opts.source); }
+    if (opts.from) { cond.push('date >= ?'); args.push(opts.from); }
+    if (opts.to) { cond.push('date <= ?'); args.push(opts.to); }
+    if (opts.sectorId) { cond.push('sector_id = ?'); args.push(opts.sectorId); }
+    const where = cond.length ? `WHERE ${cond.join(' AND ')}` : '';
+    return getDb().prepare(
+      `SELECT date, sector_id AS sectorId, source, change_pct AS changePct, amount,
+              member_count AS memberCount, as_of AS asOf, created_at AS createdAt
+         FROM sector_daily ${where} ORDER BY date ASC, sector_id ASC, source ASC`,
+    ).all(...args) as SectorDailyView[];
   },
 
   /** 板块列表（memberCount = 库内有行情的成分数，LEFT JOIN daily 统计） */

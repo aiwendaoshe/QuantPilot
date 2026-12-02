@@ -45,6 +45,11 @@ export const sectorService = {
       dataService.replaceSectors(sectors);
       log.info(`[sectorService] 板块列表已落库 ${sectors.length} 个`);
 
+      // v0.9.54 真时序：每次刷新按北京交易日落一条 live 快照（幂等，重复刷新不灌水）。
+      // ★ 这是从今往后积累的 point-in-time 数据，与 derived 回填并存、互不覆盖。
+      const captured = dataService.captureSectorDaily(sectors);
+      log.info(`[sectorService] 板块历史快照已落库 ${captured.tradeDate} / ${captured.rows} 个（source=live）`);
+
       let memberTotal = 0;
       if (withMembers) {
         // 逐板块拉成分（串行，49 个板块，别把新浪打爆）

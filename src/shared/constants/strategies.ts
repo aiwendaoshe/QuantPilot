@@ -10,6 +10,7 @@ export const STRATEGY_IDS: StrategyId[] = [
   'maVolume',
   'uptrendLimitDown',
   'shortTermReversal',
+  'sectorRotation',
 ];
 
 /**
@@ -27,6 +28,7 @@ export const STRATEGY_LABELS: Record<StrategyId, string> = {
   maVolume: '均线放量突破',
   uptrendLimitDown: '上升跌停反包',
   shortTermReversal: '短期反转(实验)',
+  sectorRotation: '行业轮动(实验)',
 };
 
 /**
@@ -42,6 +44,7 @@ export const STRATEGY_SHORT: Record<StrategyId, string> = {
   maVolume: '放量',
   uptrendLimitDown: '跌停',
   shortTermReversal: '反转',
+  sectorRotation: '轮动',
 };
 
 /** 信号大类中文名（与 SignalTag 配色口径一致） */

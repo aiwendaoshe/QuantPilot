@@ -1,6 +1,6 @@
 {
   "name": "quantpilot",
-  "version": "0.9.53",
+  "version": "0.9.54",
   "description": "QuantPilot - 专业 A 股短线选股桌面软件 (Electron + Vue3 + TS + Vite)",
   "main": "dist-electron/main.js",
   "author": "QuantPilot Team",
@@ -13,7 +13,8 @@
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json --composite false",
     "dist:win": "npm run build && electron-builder --win",
     "lint": "eslint . --ext .ts,.vue",
-    "lint:fix": "eslint . --ext .ts,.vue --fix"
+    "lint:fix": "eslint . --ext .ts,.vue --fix",
+    "backfill:sector": "tsx scripts/backfill-sector-history.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.3.0",
