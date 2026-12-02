@@ -10,7 +10,13 @@
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
 
-> 当前版本：**v0.9.52 · 关于对话框原生化 + 审计加固 Skill 版**（① 顶部「非投资建议」按钮不再跳 `/about` 路由（点确定会把主窗关掉的老 bug），改为经新 IPC `app:about` 弹**独立模态关于窗**：仿 Windows 原生对话框白底/蓝色 i 图标/蓝色标题/版本行/右下确定按钮，并保留公众号二维码与免责声明全文；确定/Esc/Enter 只关关于窗、主窗不受影响；菜单 F1 与托盘入口共用同一窗。② 把前三阶段的静态审计/作弊检测/工程能力封装为 WorkBuddy Skill `quant-audit-and-guard`（四阶段 A/B/C/D 不可跳步 + 三条硬约束 + 四区块输出模板），落盘 `~/.workbuddy/skills/quant-audit-and-guard/SKILL.md`。**专项冒烟 18/18**（入口/IPC 四处登记/独立模态/二维码+免责声明/构建产物），typecheck/lint/build 全 0；回测与引擎代码一行未动。全程 paper/仿真，不构成投资建议。）
+> 当前版本：**v0.9.57 · LambdaRank 排序层经济性与稳健性验证版**（承接 v0.9.56 明确留下的下一步，验证轮、**生产代码零改动**：① 成本扣除净值对照用同一套 `runBacktest` 跑 4 次（基线/排序 × 含成本/零成本），毛口径排序层 **+474.38 元**、扣成本后 **−1,501.75 元**，成本拖累 2,279.68 → **4,255.81 元**（多 1,976.12 元）→ **成本吃光全部增量并转负**；② 多 seed × 多切分点 **15 次**（5 seed × 3 切分点，沿用 Purged Split 10 日 embargo、禁随机切分），NDCG 均值 0.368069、原始显著 8/15、**Bonferroni 校正后 0/15**（BH-FDR 8/15）→ 单次 p<0.05 不稳健；③ 顺带查出 v0.9.56 dataset 在 **2026-10 整月 0 天**的数据缺口（生产库 `daily` 同期有完整日 K），不修改旧产物、如实披露。**专项 54 PASS / 0 FAIL**；六项动态作弊检测 PASS4/WARN2/FAIL0 且与 v0.9.56 基线 **diffCount=0（逐字一致）**；typecheck/lint/build 全 0。**结论：不建议启用排序层**，模块保留、默认禁用、不接实盘。详见 `docs/RANK_LAYER_ECONOMICS_2026-12-02.md`。全部 paper，不构成投资建议。）
+>
+> 历史版本：**v0.9.56 · LightGBM LambdaRank 排序增强模块**（信号链末端可选排序层，不新增独立策略；666 group / 86,823 行 / 23 特征，NDCG@10 0.366175 vs 随机 0.342289，配对 p=0.01624 / 置换 p=0.00995；但换手率 2.41%→24.21%，统计显著≠经济可用，默认禁用。详见 `docs/LAMBDARANK_RANK_LAYER_2026-12-02.md`。）
+> 历史版本：**v0.9.55 · 质量成长多因子策略**（东财真补 `financial_factors` 193,401 行 / 23 期；四层严格顺序，PIT 严格 `<T`、行业中性化、低波/高动量剔除、TopN=30 等权。详见 `docs/QUALITY_GROWTH_2026-12-02.md`。）
+> 历史版本：**v0.9.54 · 板块历史时序与行业轮动**（外部源无真实板块 K 线 → 自建 `sector_daily` 双轨 `derived`/`live`，`strengthAt` 强制 `date<信号日`；行业轮动实验策略默认禁用。详见 `docs/SECTOR_HISTORY_PHASE1_2026-12-02.md`。）
+> 历史版本：**v0.9.53 · 策略池去重与配置驱动路由**（阶段零「行业轮动数据在库」假设被证伪；元数据层 `aliasOf` 去重马甲、配置驱动路由预留、短期反转实验策略默认禁用。详见 `docs/STRATEGY_POOL_PHASE1_2026-12-02.md`。）
+> 历史版本：**v0.9.52 · 关于对话框原生化 + 审计加固 Skill 版**（① 顶部「非投资建议」按钮不再跳 `/about` 路由（点确定会把主窗关掉的老 bug），改为经新 IPC `app:about` 弹**独立模态关于窗**：仿 Windows 原生对话框白底/蓝色 i 图标/蓝色标题/版本行/右下确定按钮，并保留公众号二维码与免责声明全文；确定/Esc/Enter 只关关于窗、主窗不受影响；菜单 F1 与托盘入口共用同一窗。② 把前三阶段的静态审计/作弊检测/工程能力封装为 WorkBuddy Skill `quant-audit-and-guard`（四阶段 A/B/C/D 不可跳步 + 三条硬约束 + 四区块输出模板），落盘 `~/.workbuddy/skills/quant-audit-and-guard/SKILL.md`。**专项冒烟 18/18**（入口/IPC 四处登记/独立模态/二维码+免责声明/构建产物），typecheck/lint/build 全 0；回测与引擎代码一行未动。全程 paper/仿真，不构成投资建议。）
 >
 > 历史版本：**v0.9.51 · paper 每日自动建单接入 RMS/OMS 版**（闭合最后一条 DB 写入路径；专项冒烟 22/22，六项作弊检测数值与 v0.9.50 逐字一致。详见 `docs/PAPER_DAILY_ENGINE_INTEGRATION_2026-12-02.md`。）
 > 历史版本：**v0.9.50 · UI 主下单接入 RMS/OMS 版**（`orderService.create` 主下单路径统一经 `RiskManager.check`，采纳 YAML 按「YAML ∩ UI 上限」取严，绝不把 UI 默认 10% 静默放宽到 30%；`advance` 同步 OMS 事件流水；新增只读查询 `order:engineTrace` / `order:engineReconcile`；冒烟 19/19。详见 `docs/UI_ORDER_ENGINE_INTEGRATION_2026-12-02.md`。）
