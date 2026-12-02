@@ -189,9 +189,14 @@ const grid = computed(() => {
   return rows;
 });
 
-/** 涨红跌绿：正收益红、负收益绿，透明度随幅度；失败格灰 */
+/**
+ * 涨红跌绿：正收益红、负收益绿，透明度随幅度；失败格灰。
+ * v0.9.58：**0 笔成交单独一档（中性灰蓝）**——它不是「打平」，是「没交易」，
+ * 不能和真正的 0% 挤在同一颜色里，否则用户会把「策略一次没出手」看成「收益持平」。
+ */
 function cellStyle(c: RobustnessCell): Record<string, string> {
   if (c.failed) return { background: 'rgba(100,116,139,0.18)', color: '#64748b' };
+  if (c.totalTrades === 0) return { background: 'rgba(100,116,139,0.10)', color: '#94a3b8' };
   const ret = c.totalReturn;
   const alpha = 0.16 + Math.min(Math.abs(ret) / 0.5, 1) * 0.62;
   const rgb = ret > 0 ? '239,68,68' : ret < 0 ? '34,197,94' : '148,163,184';
@@ -205,6 +210,7 @@ const verdictClass = (v: RobustnessVerdict): string =>
     'stable-plateau': 'text-red-400 border-red-500/40 bg-red-500/10',
     'isolated-peak': 'text-amber-400 border-amber-500/40 bg-amber-500/10',
     'mostly-negative': 'text-green-400 border-green-500/40 bg-green-500/10',
+    'no-signal': 'text-gray-400 border-gray-500/40 bg-gray-500/10',
     mixed: 'text-sky-400 border-sky-500/40 bg-sky-500/10',
     insufficient: 'text-gray-400 border-edge bg-panel2',
   })[v];
@@ -318,6 +324,15 @@ onMounted(async () => {
       </section>
 
       <!-- 诊断指标 -->
+      <!-- v0.9.58：0 笔成交时，下面四张卡的百分比都失去解释意义，先说明再展示，避免误读 -->
+      <div
+        v-if="result.verdict === 'no-signal'"
+        class="rounded-lg border border-gray-500/30 bg-gray-500/10 px-3 py-2 text-[11.5px] text-gray-400 leading-relaxed"
+      >
+        下面四项指标衡量的是<b class="text-gray-300">交易结果</b>，而本次网格
+        <b class="text-gray-300">一笔都没成交</b>——所以它们的数字没有解释意义。
+        请先按上方结论里的排查顺序核对策略参数口径与数据区间，再回来看这张图。
+      </div>
       <section class="grid grid-cols-2 md:grid-cols-4 gap-3">
         <div class="bg-panel2 border border-edge rounded-lg p-3">
           <div class="text-[11px] text-gray-500">正收益格占比</div>
@@ -356,7 +371,9 @@ onMounted(async () => {
             {{ result.xAxis.label }}（列） × {{ result.yAxis.label }}（行）
           </h2>
           <span class="text-[11px] text-gray-500">
-            <span class="text-red-400">■</span> 正收益 <span class="text-green-400">■</span> 负收益 <span class="text-gray-500">■</span> 失败格
+            <span class="text-red-400">■</span> 正收益 <span class="text-green-400">■</span> 负收益
+            <span class="text-gray-500">■</span> 失败格
+            <span class="text-slate-400">■</span> 未触发（0 笔）
           </span>
         </div>
         <div class="overflow-x-auto">
@@ -380,7 +397,9 @@ onMounted(async () => {
                     :style="cellStyle(c)"
                     :title="`${result.xAxis.label}=${fmtVal(c.xValue)}, ${result.yAxis.label}=${fmtVal(c.yValue)}\n收益 ${pct(c.totalReturn)} · 夏普 ${c.sharpe.toFixed(2)} · 回撤 ${pct(c.maxDrawdown)} · 交易 ${c.totalTrades} 笔`"
                   >
-                    <span class="font-semibold text-sm">{{ c.failed ? '—' : pct(c.totalReturn) }}</span>
+                    <span class="font-semibold text-sm">
+                      {{ c.failed ? '—' : c.totalTrades === 0 ? '未触发' : pct(c.totalReturn) }}
+                    </span>
                     <span class="text-[9px] opacity-80">{{ c.totalTrades }} 笔</span>
                   </div>
                 </td>
@@ -391,6 +410,9 @@ onMounted(async () => {
         <p class="text-[11px] text-gray-500 mt-2">
           鼠标悬停看夏普/回撤/交易数。红=盈利、绿=亏损（A 股口径）。中位数为基准，
           <span class="text-amber-400">别只盯着最红那一格</span>——它孤立无援时恰恰最危险。
+          <span class="block mt-0.5 text-gray-600">
+            「未触发」= 该参数组合下策略一次都没出手，不是「打平」；这类格子的 0% 不计入好坏比较。
+          </span>
         </p>
       </section>
 

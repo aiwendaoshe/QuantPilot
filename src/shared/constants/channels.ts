@@ -118,6 +118,8 @@ export const IPC = {
   APP_INFO: 'app:info',
   /** v0.9.52：渲染层「非投资建议」按钮 → 主进程弹独立模态关于窗（原生风格） */
   APP_ABOUT: 'app:about',
+  /** v0.9.58：操作必读（分步上手指引）→ 主进程弹独立窗口，不改变主窗当前页面 */
+  APP_GUIDE: 'app:guide',
   /** 关于窗：渲染层实测内容高度 → 主进程按需调整窗口尺寸（去滚动条的正解） */
   FIT_WINDOW: 'window:fitContent',
   /** M4 自选股 */

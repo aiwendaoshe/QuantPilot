@@ -7,6 +7,7 @@ import Backtest from '../views/Backtest.vue';
 import StockDetail from '../views/StockDetail.vue';
 import Settings from '../views/Settings.vue';
 import About from '../views/About.vue';
+import Guide from '../views/Guide.vue';
 import Watchlist from '../views/Watchlist.vue';
 import Sentiment from '../views/Sentiment.vue';
 import Sectors from '../views/Sectors.vue';
@@ -42,6 +43,8 @@ const routes = [
   { path: '/settings', name: 'settings', component: Settings, meta: { title: '设置' } },
   // fullscreen：关于窗独占整窗（不渲染 App.vue 的 header 导航条）
   { path: '/about', name: 'about', component: About, meta: { title: '关于', fullscreen: true } },
+  // v0.9.58：操作必读独占整窗（独立窗口内呈现，与关于窗同机制）
+  { path: '/guide', name: 'guide', component: Guide, meta: { title: '操作必读', fullscreen: true } },
 ];
 
 export const router = createRouter({

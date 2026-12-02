@@ -6,6 +6,7 @@ import { IPC_EVENT } from '@shared/constants/channels';
 import { dataService } from './services/dataService';
 import { strategyService } from './services/strategyService';
 import { openAboutWindow } from './about';
+import { openGuideWindow } from './guide';
 
 let tray: Tray | null = null;
 /** 用户显式点「退出」时为 true：此时关闭主窗口要真的退出，而不是退回托盘 */
@@ -56,6 +57,24 @@ function hideWindow(): void {
 /** 托盘是否还活着：决定「最后一个窗口关闭」要不要跟着退出进程 */
 export function trayActive(): boolean {
   return !!tray && !tray.isDestroyed();
+}
+
+/**
+ * v0.9.58：**只还原并聚焦主窗，不跳路由**。
+ *
+ * 「关于」「操作必读」这类帮助动作不该改变用户当前所在的页面 ——
+ * v0.9.52 修了渲染层按钮，但菜单里仍用 `revealWindow(win, '/')`，
+ * 于是从任意页面点「帮助 → 关于」都会被弹回选股仪表盘。这里把两件事拆开：
+ *   · revealWindow(win, route)  = 还原 + 跳转（用于「打开仪表盘」这类显式导航）
+ *   · revealWindowOnly(win)     = 只还原 + 聚焦（用于弹窗类动作）
+ * 显式传 win：避免关于窗存在时 currentWindow() 取到关于窗而非主窗。
+ */
+export function revealWindowOnly(win?: BrowserWindow | null): void {
+  const target = win && !win.isDestroyed() ? win : currentWindow();
+  if (!target) return;
+  if (target.isMinimized()) target.restore();
+  target.show();
+  target.focus();
 }
 
 /** 主进程动作统一入口：先还原 + 回仪表盘，再执行（托盘/菜单里点哪个都回到主界面） */
@@ -160,6 +179,14 @@ function buildMenu(
     { label: '打开 回测面板', click: () => { showWindow(); navigate(getWindow(), '/backtest'); } },
     { label: '打开 设置', click: () => { showWindow(); navigate(getWindow(), '/settings'); } },
     { type: 'separator' },
+    {
+      // v0.9.58：与菜单同口径 —— 只还原窗口，不跳路由
+      label: '操作必读',
+      click: () => {
+        showWindow();
+        openGuideWindow(currentWindow());
+      },
+    },
     {
       label: '关于 QuantPilot',
       click: () => {

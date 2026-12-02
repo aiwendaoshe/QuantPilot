@@ -1,0 +1,59 @@
+{
+  "timestamp": "20261202-204208",
+  "archiveDir": "audit_output/20261202-204208",
+  "producedBy": "quant-strategy-refactor v1.0.0 + quant-audit-and-guard",
+  "type": "read-only acceptance review",
+  "productionCodeChanged": false,
+  "cheatPause": false,
+  "cheatBaselineIdentical": true,
+  "cheatStatusCounts": {
+    "PASS": 4,
+    "WARN": 2,
+    "FAIL": 0
+  },
+  "verdict": "FAIL",
+  "configSource": "config/strategy.yaml",
+  "configSha256": "39e4062a7d6ef00bed7b7733b133faf27fd57125d2c8523638c7f512106fe94e",
+  "files": [
+    {
+      "name": "acceptance_report.md",
+      "bytes": 16376,
+      "sha256": "cd4906b7f2820265794348b21a2dfc82ea59f6f13739d32adcdeee54ccee9e85"
+    },
+    {
+      "name": "audit_report.md",
+      "bytes": 4629,
+      "sha256": "30cce14536b6910e205e831e116f515bbe9d9fbf6dc0e5ad4a0e040844c1a209"
+    },
+    {
+      "name": "changes.md",
+      "bytes": 1080,
+      "sha256": "a9847e1eb6073c841c65d946bf09a5e5d62018c4f7fb838b1bbf14f30108550b"
+    },
+    {
+      "name": "cheat_raw.log",
+      "bytes": 20038,
+      "sha256": "7cce7e3458aca00ace6d77999c364dc973016592746207aa6e6fd1ff06533b5d"
+    },
+    {
+      "name": "cheat_results.md",
+      "bytes": 2993,
+      "sha256": "333ce19c546e6abc97598f42673a900589f1349f47f3706e0c555a1a980c7542"
+    },
+    {
+      "name": "config.snapshot.yaml",
+      "bytes": 3271,
+      "sha256": "39e4062a7d6ef00bed7b7733b133faf27fd57125d2c8523638c7f512106fe94e"
+    },
+    {
+      "name": "engineering_checks.md",
+      "bytes": 1252,
+      "sha256": "2c9386d83c0801fb1f96414cb1ca852c52f988581a54ff6b08d213be27269090"
+    },
+    {
+      "name": "static_audit.md",
+      "bytes": 2599,
+      "sha256": "8a181aa9a1bf96ec39b7bd5b73748d374c3c4c7b244c2adc3218e580d46766c4"
+    }
+  ]
+}

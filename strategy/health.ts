@@ -215,6 +215,10 @@ function buildRobustness(pr: ParamRobustnessResult | null): HealthDimension {
   const evidence = [
     `${pr.stats.totalCells} 格中有效 ${pr.stats.validCells} 格，正收益格占比 ${pct(pr.stats.positiveRatio)}`,
     `全网格收益中位数 ${pct(pr.stats.medianReturn)}，最优格 ${pct(pr.stats.bestReturn)}`,
+    // v0.9.58：0 笔成交的格子必须显式列出，否则「0% 收益」会被当成「打平」
+    pr.stats.zeroTradeCells > 0
+      ? `其中 ${pr.stats.zeroTradeCells} 格 0 笔成交（未触发，不是打平）`
+      : '所有有效格均有成交',
     `网格 ${pr.xAxis.label} × ${pr.yAxis.label}，区间 ${pr.startDate} ~ ${pr.endDate}`,
     `诊断结论：${pr.verdictLabel}`,
   ];
@@ -222,6 +226,15 @@ function buildRobustness(pr: ParamRobustnessResult | null): HealthDimension {
   let healthStatus: HealthStatus;
   let summary: string;
   switch (pr.verdict) {
+    /**
+     * v0.9.58：0 笔成交既不是「亏」也不是「稳」，是**无从评估**。
+     * 判 yellow 而非 red：策略未必失效，很可能只是参数口径把条件判掉了 ——
+     * 标红会直接把用户推向「弃用策略」，和事实不符。
+     */
+    case 'no-signal':
+      healthStatus = 'yellow';
+      summary = `全部 ${pr.stats.zeroTradeCells} 格 0 笔成交——先核对参数口径与数据区间，此时无法评估稳健性`;
+      break;
     case 'mostly-negative':
       healthStatus = 'red';
       summary = `大面积亏损（仅 ${pct(pr.stats.positiveRatio)} 格盈利）——不是参数没调好，是策略在这段行情失效`;

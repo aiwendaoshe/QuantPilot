@@ -69,6 +69,12 @@ function diagnose(
   const returns = valid.map((c) => c.totalReturn);
   const med = median(returns);
   const positives = returns.filter((r) => r > 0).length;
+  /**
+   * v0.9.58：0 笔成交的格子 —— 它的 totalReturn 恒为 0，
+   * 但语义是「一次都没交易」，不是「打平」。必须单独计数并在界面上区分。
+   */
+  const zeroTradeCells = valid.filter((c) => c.totalTrades === 0).length;
+  const allNoTrade = valid.length > 0 && zeroTradeCells === valid.length;
 
   let bestCell: RobustnessCell | null = null;
   for (const c of valid) {
@@ -142,6 +148,7 @@ function diagnose(
     bestNeighborAvg: neighborAvg,
     isolationGap,
     clusterRatio,
+    zeroTradeCells,
   };
 
   let verdict: RobustnessVerdict;
@@ -154,7 +161,21 @@ function diagnose(
     neighborAvg !== null &&
     isolationGap > 0.15 &&
     neighborAvg < stats.bestReturn - 0.15;
-  if (valid.length < Math.max(3, totalCells * 0.3)) {
+  if (allNoTrade) {
+    /**
+     * v0.9.58 修复的误导性结论（真实案例）：
+     * 「上升跌停反包」在 limitPct 被设成 0.093 后，跌停判定改用固定 9.3% 阈值，
+     * 而 isLimitDownStrict 的下界护栏是 -(ratio+0.002) → 真实 -10% 跌停被判定为「不是跌停」，
+     * 于是整段区间 0 个信号。旧诊断却输出「仅 0% 的组合盈利 —— 策略在这段行情大概率失效」，
+     * 把**参数口径错误**说成**策略失效**，用户会据此调参或弃用策略。
+     *
+     * 0 笔成交是一个**必须先排除的工程/口径问题**，优先级高于任何收益结论。
+     */
+    verdict = 'no-signal';
+    verdictLabel =
+      `全部 ${valid.length} 格 0 笔成交——这不是「亏损」也不是「打平」，` +
+      '是策略条件在本区间一次都没触发。请先查参数口径与数据区间，再谈策略好坏';
+  } else if (valid.length < Math.max(3, totalCells * 0.3)) {
     verdict = 'insufficient';
     verdictLabel = `有效格仅 ${valid.length}/${totalCells}，样本不足以下结论`;
   } else if (hasIsolatedPeak) {
@@ -265,19 +286,46 @@ export function runParamRobustness(
     conclusion +=
       ' 大面积参数都亏，优先检查交易频率与累计成本（佣金/印花税/滑点），' +
       '而不是继续调参找亮点。';
+  } else if (verdict === 'no-signal') {
+    conclusion +=
+      ' 0 笔成交时收益率 / 夏普 / 回撤全部没有意义，不要据此判断策略好坏。按顺序排查：' +
+      '①策略参数是否把「自动判定」改成了固定阈值（典型：涨跌停幅度填了具体百分比，' +
+      '会让真实涨跌停被判成「不是涨跌停」）；' +
+      '②标的池或区间是否太小，前置条件根本不可能成立；' +
+      '③数据是否只覆盖了区间的一小段（看页面上的数据区间与 K 线根数）。';
   }
 
   const notes = [
     `网格 ${xLen}×${yLen} = ${xLen * yLen} 格：X=${xAxis.label}（${xAxis.values.join(', ')}），Y=${yAxis.label}（${yAxis.values.join(', ')}）；每格独立跑一次严格回测（T+1/涨跌停/印花税全开），共用同一标的池与区间。`,
     '诊断用中位数而非均值做基准，避免孤立高收益格把整体水平拉高，误导判断。',
-    stats.isolationGap !== null
-      ? `最优格落差 ${(stats.isolationGap * 100).toFixed(1)} 个百分点；落差越大越像过拟合尖峰，越小越像稳定平台。`
-      : '最优格没有可比较的邻接格（网格太小），无法判断是否为孤立尖峰。',
-    stats.clusterRatio !== null
-      ? `好格（收益≥中位数）最大连通块占好格 ${(stats.clusterRatio * 100).toFixed(0)}%；越接近 100% 说明好参数越连片。`
-      : '无可比较的好格。',
-    '数据窥探偏差：在历史上全网格搜索「最优」天然乐观。本工具的价值是识别稳定区域与过拟合尖峰，不是给你一组能赚钱的参数。',
   ];
+  // v0.9.58：0 笔成交时，「最优格落差 / 好格连通率」这些基于收益的数字全部无意义，
+  // 不能再输出（否则会得到「落差 0.0 个百分点、好格连通率 100%」这种自相矛盾的话）。
+  if (verdict === 'no-signal') {
+    notes.push(
+      `★ 本次 ${stats.zeroTradeCells} 格全部 0 笔成交（界面显示「未触发」）：0% 收益不是「打平」，是「没有交易」。`,
+      '请优先核对策略参数的口径（尤其涨跌停阈值类参数：填 0 = 按板块自动，填具体值 = 固定阈值），' +
+      '以及标的池与区间是否足以让该策略的前置条件成立。',
+    );
+  } else {
+    notes.push(
+      stats.isolationGap !== null
+        ? `最优格落差 ${(stats.isolationGap * 100).toFixed(1)} 个百分点；落差越大越像过拟合尖峰，越小越像稳定平台。`
+        : '最优格没有可比较的邻接格（网格太小），无法判断是否为孤立尖峰。',
+      stats.clusterRatio !== null
+        ? `好格（收益≥中位数）最大连通块占好格 ${(stats.clusterRatio * 100).toFixed(0)}%；越接近 100% 说明好参数越连片。`
+        : '无可比较的好格。',
+    );
+    if (stats.zeroTradeCells > 0) {
+      notes.push(
+        `另有 ${stats.zeroTradeCells}/${stats.validCells} 格 0 笔成交（界面上显示「未触发」）——那些格的 0% 不参与「最差」比较，` +
+        '也不代表打平，代表该参数组合下策略一次都没出手。',
+      );
+    }
+  }
+  notes.push(
+    '数据窥探偏差：在历史上全网格搜索「最优」天然乐观。本工具的价值是识别稳定区域与过拟合尖峰，不是给你一组能赚钱的参数。',
+  );
   if (conflict) {
     notes.push('注意：X/Y 两轴指向同一参数，后应用的一轴（Y）实际生效，网格存在重复列/行。');
   }

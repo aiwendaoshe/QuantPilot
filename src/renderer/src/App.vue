@@ -19,6 +19,11 @@ function openAbout(): void {
   void window.quantApi.openAbout();
 }
 
+/** v0.9.58：操作必读（独立窗口，主窗当前页面原样保留） */
+function openGuide(): void {
+  void window.quantApi.openGuide();
+}
+
 /** 侧栏折叠状态持久化（专业终端常见习惯，用户偏好跨会话保留） */
 const SIDEBAR_KEY = 'qp.sidebarCollapsed';
 const collapsed = ref(window.localStorage.getItem(SIDEBAR_KEY) === '1');
@@ -197,6 +202,15 @@ onUnmounted(() => offNavigate?.());
                 <span class="w-1.5 h-1.5 rounded-full bg-accent inline-block animate-pulse" />
                 {{ busyLabel }}
               </div>
+              <button
+                type="button"
+                title="操作必读：先干什么、后干什么（不改变当前页面）"
+                class="status-chip text-gray-400 hover:text-accent hover:border-accent/40 transition-colors"
+                @click="openGuide"
+              >
+                <span class="font-semibold">?</span>
+                <span class="hidden xl:inline">操作必读</span>
+              </button>
               <button
                 type="button"
                 title="关于 / 免责声明"

@@ -5,8 +5,29 @@ import { useStockStore, UNIVERSE_OPTIONS } from '../stores/stockStore';
 import { quantApi } from '../api/quantApi';
 import type { StrategyHealthResult } from '@shared/types/strategyHealth';
 import StockCard from '../components/StockCard.vue';
+import SignalTag from '../components/SignalTag.vue';
+import type { Signal } from '@shared/types/signal';
 
 const store = useStockStore();
+
+/**
+ * v0.9.58 视图密度：**默认紧凑表格**。
+ *
+ * 原来的单卡布局每只票占 ~330px 高（含 148px 雷达图），一屏 1440×900 只能看 6~8 只，
+ * 选股结果动辄 20~30 只，需要反复滚动才能扫完 —— 「看着专业」但「看不过来」。
+ * 表格行高 ~30px，同屏可看 15+ 只，扫读排序、评分、形态、理由一步到位。
+ *
+ * 卡片（含评分雷达）不删，切成第二视图：需要**深入看单只票形态**时才用。
+ * 选择持久化，尊重用户习惯。
+ */
+const VIEW_KEY = 'qp.dashView';
+const viewMode = ref<'table' | 'card'>(
+  window.localStorage.getItem(VIEW_KEY) === 'card' ? 'card' : 'table',
+);
+function setView(v: 'table' | 'card'): void {
+  viewMode.value = v;
+  window.localStorage.setItem(VIEW_KEY, v);
+}
 
 /**
  * v0.9.27 首页健康度横幅：纯读缓存（毫秒级），不阻塞选股主流程。
@@ -29,6 +50,13 @@ async function loadStrategyHealth(): Promise<void> {
   }
 }
 const signals = computed(() => store.signals);
+/** 评分条基准：用本批最高分做相对刻度（绝对刻度在 30~90 间跳动，条长会失真） */
+const maxScore = computed(() => Math.max(1, ...signals.value.map((s) => s.score)));
+/** 同一只票被几个策略命中（>1 才显示徽章） */
+function hitsOf(s: Signal): number {
+  const h = s.extra?.hits;
+  return typeof h === 'number' && h > 1 ? h : 0;
+}
 const loading = computed(() => store.loading);
 const confirmFull = ref(false);
 const isMock = computed(() => store.dbStatus.dataSource === 'mock');
@@ -412,13 +440,98 @@ function doFillMissing(): void {
       <template v-if="store.screenMeta">暂无信号（可点击「增量更新数据」拉取行情，或点「重新选股」）</template>
       <template v-else>还没有选股结果，点「重新选股」跑一次；或先「增量更新数据」把行情拉下来。</template>
     </div>
-    <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
-      <StockCard
-        v-for="(s, i) in signals"
-        :key="s.code + s.date"
-        :signal="s"
-        :rank="i + 1"
-      />
+    <div v-else>
+      <!-- 结果工具条：条数 + 视图切换（紧凑表格 / 卡片雷达） -->
+      <div class="flex items-center justify-between gap-3 mb-2">
+        <span class="text-[11px] text-gray-500">
+          共 <b class="text-gray-300">{{ signals.length }}</b> 只 · 按综合评分降序 · 点名称进个股详情
+        </span>
+        <div class="flex items-center gap-0.5 rounded-lg border border-edge p-0.5">
+          <button
+            type="button"
+            class="px-2.5 py-1 rounded-md text-[11px] transition-colors"
+            :class="viewMode === 'table' ? 'bg-panel2 text-accent' : 'text-gray-500 hover:text-gray-300'"
+            @click="setView('table')"
+          >
+            紧凑表格
+          </button>
+          <button
+            type="button"
+            class="px-2.5 py-1 rounded-md text-[11px] transition-colors"
+            :class="viewMode === 'card' ? 'bg-panel2 text-accent' : 'text-gray-500 hover:text-gray-300'"
+            @click="setView('card')"
+          >
+            卡片详情
+          </button>
+        </div>
+      </div>
+
+      <!-- 紧凑表格：一屏可扫 15+ 只，行高 ~30px -->
+      <div v-if="viewMode === 'table'" class="rounded-xl border border-edge overflow-hidden">
+        <table class="w-full text-[12px] border-collapse">
+          <thead>
+            <tr class="bg-panel2/70 text-gray-500 text-[11px]">
+              <th class="w-9 px-2 py-1.5 text-right font-normal">#</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[92px]">代码</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[130px]">名称</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[132px]">综合评分</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[92px]">形态</th>
+              <th class="px-2 py-1.5 text-right font-normal w-[80px]">现价</th>
+              <th class="px-2 py-1.5 text-left font-normal">触发理由</th>
+              <th class="px-2 py-1.5 text-right font-normal w-[86px]">日期</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="(s, i) in signals"
+              :key="s.code + s.date"
+              class="border-t border-edge/60 hover:bg-panel2/50 transition-colors"
+            >
+              <td class="px-2 py-1 text-right text-gray-600 num">{{ i + 1 }}</td>
+              <td class="px-2 py-1 font-mono text-gray-400 whitespace-nowrap">{{ s.code }}</td>
+              <td class="px-2 py-1 whitespace-nowrap">
+                <RouterLink :to="`/stock/${s.code}`" class="text-gray-100 font-medium hover:text-accent" :title="s.name">
+                  {{ s.name || '—' }}
+                </RouterLink>
+                <span
+                  v-if="hitsOf(s)"
+                  class="ml-1 text-[9px] px-1 rounded bg-accent/15 text-accent align-middle"
+                  :title="String(s.extra?.strategyIds ?? '')"
+                >
+                  +{{ hitsOf(s) - 1 }}
+                </span>
+              </td>
+              <td class="px-2 py-1">
+                <div class="flex items-center gap-1.5">
+                  <span class="num font-semibold text-accent text-right w-7 shrink-0">{{ s.score }}</span>
+                  <span class="h-1.5 flex-1 min-w-[36px] rounded-full bg-panel2 overflow-hidden">
+                    <span
+                      class="block h-full bg-accent rounded-full"
+                      :style="{ width: `${Math.max(6, Math.round((s.score / maxScore) * 100))}%` }"
+                    />
+                  </span>
+                </div>
+              </td>
+              <td class="px-2 py-1"><SignalTag :type="s.type" /></td>
+              <td class="px-2 py-1 text-right num text-bull whitespace-nowrap">¥{{ s.price.toFixed(2) }}</td>
+              <td class="px-2 py-1 text-gray-500">
+                <span class="block truncate max-w-[440px]" :title="s.reason">{{ s.reason }}</span>
+              </td>
+              <td class="px-2 py-1 text-right text-gray-600 num whitespace-nowrap">{{ s.date }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 卡片详情：含评分雷达，适合单只深入看形态 -->
+      <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
+        <StockCard
+          v-for="(s, i) in signals"
+          :key="s.code + s.date"
+          :signal="s"
+          :rank="i + 1"
+        />
+      </div>
     </div>
   </div>
 </template>

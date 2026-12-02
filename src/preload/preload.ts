@@ -24,6 +24,10 @@ const api = {
   openAbout(): Promise<void> {
     return ipcRenderer.invoke(IPC.APP_ABOUT);
   },
+  /** v0.9.58：弹出「操作必读」独立窗口（不跳主窗路由，当前页面保持不变） */
+  openGuide(): Promise<void> {
+    return ipcRenderer.invoke(IPC.APP_GUIDE);
+  },
   /**
    * 上报「内容实测高度」，主进程据此把窗口调到刚好放下（去滚动条）。
    * 仅关于窗生效：主进程会校验 sender，主窗口调用一律忽略。

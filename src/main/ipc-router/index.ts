@@ -21,6 +21,7 @@ import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
 import { fitAboutWindow, openAboutWindow } from '../about';
+import { openGuideWindow } from '../guide';
 import { IPC, IPC_EVENT } from '@shared/constants/channels';
 
 type Handler<C extends IpcChannel> = (
@@ -100,6 +101,11 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // 保证「确定」只关关于窗，绝不误关主窗（修复 RouterLink 跳转 + window.close() 关主窗的老 bug）。
   [IPC.APP_ABOUT]: (e) => {
     openAboutWindow(BrowserWindow.fromWebContents(e.sender));
+  },
+  // v0.9.58：操作必读（渲染层入口）→ 主进程弹独立窗口。
+  // 同样用 sender 反查主窗作 parent；**不发 APP_NAVIGATE**，主窗当前页面原样保留。
+  [IPC.APP_GUIDE]: (e) => {
+    openGuideWindow(BrowserWindow.fromWebContents(e.sender));
   },
   // 关于窗把「内容实测高度」报上来，主进程据此把窗口调到刚好放下（去滚动条的正解）。
   // 只认关于窗的 sender，主窗口误调一律忽略（内部已校验 webContents.id）。

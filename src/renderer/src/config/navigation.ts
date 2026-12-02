@@ -134,7 +134,10 @@ export const NAV_GROUPS: NavGroup[] = [
 /** 所有静态路由项（扁平），用于查找与产物级断言 */
 export const NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((g) => g.items);
 
-/** 路由总数（静态 17 项 + 关于页 fullscreen），与 routers/index.ts 对照 */
+/**
+ * 导航项数量（**不含** fullscreen 页面：关于页 /about、操作必读页 /guide）。
+ * 与 routers/index.ts 对照时应加 2。
+ */
 export const NAV_ROUTE_COUNT = NAV_ITEMS.length;
 
 /** 按当前路径找到所属分组（动态 /stock/xxx 归属 watch 组） */
@@ -142,7 +145,8 @@ export function groupOf(path: string): NavGroup | null {
   const direct = NAV_GROUPS.find((g) => g.items.some((i) => i.path === path));
   if (direct) return direct;
   if (path.startsWith('/stock/')) return NAV_GROUPS.find((g) => g.id === 'watch') ?? null;
-  if (path === '/about') return NAV_GROUPS.find((g) => g.id === 'system') ?? null;
+  // fullscreen 帮助页统一归属「系统」组（不渲染侧栏，仅用于面包屑兜底）
+  if (path === '/about' || path === '/guide') return NAV_GROUPS.find((g) => g.id === 'system') ?? null;
   return null;
 }
 

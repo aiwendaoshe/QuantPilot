@@ -3,7 +3,8 @@ import log from 'electron-log';
 import { dataService } from './services/dataService';
 import { strategyService } from './services/strategyService';
 import { openAboutWindow } from './about';
-import { toggleWindow, revealWindow, quitApp } from './tray';
+import { openGuideWindow } from './guide';
+import { toggleWindow, revealWindow, revealWindowOnly, quitApp } from './tray';
 
 const isMac = process.platform === 'darwin';
 
@@ -62,10 +63,22 @@ export function initMenu(getWindow: () => BrowserWindow | null): void {
       label: '帮助',
       submenu: [
         {
-          label: '关于 QuantPilot',
+          // v0.9.58：操作必读放最前 —— 普通用户第一个该看的就是「先干什么、后干什么」
+          label: '操作必读（新手引导）',
           accelerator: 'F1',
           click: () => {
-            revealWindow(getWindow(), '/');
+            // ★ 只还原主窗、**不跳路由**：用户当前在哪页就留在哪页
+            revealWindowOnly(getWindow());
+            openGuideWindow(getWindow());
+          },
+        },
+        { type: 'separator' },
+        {
+          label: '关于 QuantPilot',
+          click: () => {
+            // v0.9.58 修复：原为 revealWindow(getWindow(), '/') —— 第二个参数是**路由**，
+            // 于是从任意页面点「关于」都会被弹回选股仪表盘。这里只还原，不导航。
+            revealWindowOnly(getWindow());
             // 传主窗 → 关于窗以模态形式挂在主窗上（父窗关闭前不可交互）
             openAboutWindow(getWindow());
           },
@@ -83,7 +96,7 @@ export function initMenu(getWindow: () => BrowserWindow | null): void {
     template.unshift({
       label: app.getName(),
       submenu: [
-        { label: '关于 QuantPilot', accelerator: 'Command+Shift+I', click: () => { revealWindow(getWindow(), '/'); openAboutWindow(getWindow()); } },
+        { label: '关于 QuantPilot', accelerator: 'Command+Shift+I', click: () => { revealWindowOnly(getWindow()); openAboutWindow(getWindow()); } },
         { type: 'separator' },
         { label: '服务', role: 'services' },
         { type: 'separator' },

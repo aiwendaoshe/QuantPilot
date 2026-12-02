@@ -1,0 +1,90 @@
+# =============================================================
+# 策略资产化配置（v0.9.49）—— 一次回测的**全部**可配置输入
+# 加载方：strategy/engine/config.ts → UnifiedEngine
+# 归档：每次运行把本文件快照 + 净值曲线 / 绩效指标 / 成交明细
+#       一起写入 data/engine-runs/{策略名}-v{版本号}-{时间戳}/
+# =============================================================
+
+strategy:
+  # 与 strategy/registry.ts 的 StrategyId 对齐
+  id: maBullish
+  name: MaBullish
+  version: "0.9.49"
+  # 策略自身参数（会经 StrategyBase.setConfig 注入，与 meta.defaultParams 合并）
+  params:
+    maShort: 5
+    maMid: 10
+    maLong: 20
+    maXL: 60
+    volMult: 1.5
+
+# ① 股票池
+universe:
+  mode: pointInTime          # pointInTime = 按区间构造时点存活池（v0.9.47 区间全景）
+  poolLimit: 120
+  asOf: "2023-10-09"
+  endDate: "2026-09-30"
+  delistQuota: 8             # 退市样本保底配额
+  # 显式指定标的（非空时优先，用于可复现的小样本实验）
+  codes: []
+
+# ② 因子权重：7 个评分轴，权重和不必为 1（内部归一化）
+#    ★ 统一引擎据此生成评分函数；runBacktest 不传 → 沿用 rankScoreOf，回测净值不变
+factors:
+  weights:
+    trend: 0.20
+    volume: 0.15
+    fund: 0.10
+    sector: 0.05
+    pattern: 0.20
+    volatility: 0.15
+    strength: 0.15
+
+# ③ 调仓频率
+rebalance:
+  frequency: daily           # daily | weekly | monthly（时钟适配器消费）
+  selectionMode: topN        # topN | firstCome
+  maxPositions: 8
+  positionPct: 0.10          # topN 模式下单票占权益比例
+
+# ③-b 市场状态 → 启用策略集（v0.9.53 阶段一，接口预留；默认关闭，不改变现有行为）
+#     ★ 阶段零审计：路由层缺失 + 硬编码；此处先把规则外置，新增策略不必再改四处代码。
+#     ★ enabled=false 时 resolveRoute 返回 null，调用方完全沿用 config.enabled 逐项开关。
+#     ★ 本配置只是「将来怎么用」的骨架，不表示按状态切换能救回旧策略——阶段零实证旧策略逐年全负。
+routing:
+  enabled: false
+  unknownState: keep   # keep = 未命中规则时沿用当前 enabled；none = 全部停用
+  rules: []
+  # rules 示例（state 标签由调用方传入，本模块不自己判状态）：
+  #   - state: trend
+  #     enabled: [maBullish]
+  #     note: 趋势态示例（未启用，仅示范格式）
+
+# ④ 风控阈值（详细参数在 config/risk.yaml，这里只放引用 + 关键覆盖值）
+risk:
+  configPath: config/risk.yaml
+  maxSinglePct: 0.30
+  maxDrawdownLiquidatePct: 0.15
+  stopLossPct: 0.05
+
+# ⑤ 成本假设
+cost:
+  initialCapital: 100000
+  commissionRate: 0.00025
+  minCommission: 5
+  stampTaxRate: 0.001        # 卖出单边
+  slippage: 0.001
+  impactCoef: 0.10           # 冲击成本系数（参与率平方根模型）
+  fillPriceMode: nextOpen     # nextOpen（可实盘复现）| signalClose（乐观对照）
+  holdDays: 5
+  takeProfitPct: 0
+
+backtest:
+  range:
+    startDate: "2023-10-09"
+    endDate: "2026-09-30"
+
+experiment:
+  # 无 MLflow → 文件系统实验追踪（experiments.jsonl 一行一次 run）
+  tracker: filesystem
+  outRoot: data/engine-runs
