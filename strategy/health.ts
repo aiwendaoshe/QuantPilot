@@ -15,6 +15,8 @@ import type {
   StrategyHealthResult,
   ToolSnapshot,
 } from '../src/shared/types/strategyHealth';
+import type { StrategyMeta } from '../src/shared/types/strategy';
+import { buildFamilyHealth, applyFamilyGate } from './familyHealth';
 
 /** 数据过期阈值（自然日）：超过就标黄，含周末故取宽松值 */
 const STALE_DAYS = 10;
@@ -476,6 +478,11 @@ export function buildStrategyHealth(input: {
   resonance: ResonanceRankResult | null;
   walkForward: WalkForwardResult | null;
   paramRobustness: ParamRobustnessResult | null;
+  /**
+   * v0.9.59：策略表（id / type / name）。用来把「某个策略的检验结论」归到**同族**，
+   * 供分族榜单做优先级门禁。不传 → 两族都 unknown → 门禁不生效（绝不猜）。
+   */
+  strategies?: Array<Pick<StrategyMeta, 'id' | 'type' | 'name'>>;
   /** 注入时间便于离线测试；缺省取当前时刻 */
   now?: Date;
 }): StrategyHealthResult {
@@ -584,6 +591,16 @@ export function buildStrategyHealth(input: {
       ),
     },
     overall: buildOverall(dimensions, wf, pr),
+    // v0.9.59：分族健康度 + 门禁。刻意与 overall **并列**而非并入：
+    //   overall 回答「这软件现在能不能信」，families 回答「两个榜单各自的历史检验亮没亮红灯」。
+    //   把两者混成一个结论，就会出现「A 策略红灯 → B 家族被降级」的错配。
+    families: applyFamilyGate(
+      buildFamilyHealth({
+        strategies: input.strategies ?? [],
+        walkForward: wf,
+        paramRobustness: pr,
+      }),
+    ),
     method: METHOD,
     disclaimer: DISCLAIMER,
   };

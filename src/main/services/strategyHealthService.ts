@@ -6,6 +6,7 @@
  * 本页下次读取自然反映最新状态。
  */
 import { buildStrategyHealth } from '../../../strategy/health';
+import { allStrategies } from '../../../strategy/registry';
 import { dataService } from './dataService';
 import { resonanceService } from './resonanceService';
 import { walkForwardService } from './walkForwardService';
@@ -18,6 +19,9 @@ function get(): StrategyHealthResult {
     resonance: resonanceService.peek(),
     walkForward: walkForwardService.peek(),
     paramRobustness: paramRobustnessService.peek(),
+    // v0.9.59：策略表是「策略 → 家族」归属的唯一真源（meta.type），
+    // 前端不自己维护一份映射表，避免两处不一致。
+    strategies: allStrategies().map((s) => ({ id: s.id, type: s.meta.type, name: s.meta.name })),
   });
 }
 

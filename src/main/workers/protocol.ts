@@ -39,6 +39,11 @@ export interface ScreenerPayload {
   asOf?: string;
   topN: number;
   /**
+   * v0.9.59：榜单口径。true/缺省 = 按家族分别聚合、每族各自 topN（仪表盘用）；
+   * false = v0.9.58 的全局聚合 + 全局 topN（纸面流水线 / 定时通知 / 信号冻结用）。
+   */
+  familySplit?: boolean;
+  /**
    * v0.9.44 口径过滤：排除 ST / 退市整理标的。
    * 在**池扫描阶段**就过滤，而不是选完 TopN 再筛 —— 后者会让 `topN=5` 实际只出 2 只。
    */
@@ -245,6 +250,9 @@ export type WorkerResponse =
       /** v0.9.45：财报未知 / 财报口径排除的标的数（分开回报，「查不到」≠「没问题」） */
       financialUnknown?: number;
       financialExcluded?: number;
+      /** v0.9.59：分族截断前的候选数 + 本次启用的家族（决定前端显示几个视图） */
+      familyTotals?: Record<'trend' | 'reversal', number>;
+      activeFamilies?: Array<'trend' | 'reversal'>;
     }
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }
   | { kind: 'limitup'; id: number; ok: true; result: LimitUpPoolResult }

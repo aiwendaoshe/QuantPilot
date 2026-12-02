@@ -9,7 +9,9 @@ import { parentPort } from 'node:worker_threads';
 import { allStrategies } from '../../../strategy/registry';
 import { runBacktest } from '../../../strategy/backtest';
 import { buildConfigSnapshot } from '../../../strategy/configSnapshot';
-import { aggregateSignals } from '../../../strategy/aggregate';
+import { aggregateSignals, aggregateByFamily } from '../../../strategy/aggregate';
+// v0.9.59：家族分注解（在有 K 线的地方算，渲染层只消费）
+import { annotateFamily, familyOfType } from '../../../strategy/familyScore';
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
@@ -81,12 +83,32 @@ function sectorHeatMap(db: ReturnType<typeof openPoolDb>): Map<string, number> {
  */
 function handleScreener(
   req: Extract<WorkerRequest, { kind: 'screener' }>,
-): { signals: Signal[]; filteredCount: number; financialUnknown: number; financialExcluded: number } {
+): {
+  signals: Signal[];
+  filteredCount: number;
+  financialUnknown: number;
+  financialExcluded: number;
+  familyTotals?: Record<'trend' | 'reversal', number>;
+  activeFamilies?: Array<'trend' | 'reversal'>;
+} {
   const strategies = allStrategies();
   for (const s of strategies) {
     const cfg = req.configs.find((c) => c.id === s.id);
     if (cfg) s.setConfig(cfg);
   }
+  /**
+   * v0.9.59：本次真正参与选股的策略家族（去重 + 固定顺序）。
+   * 前端据此决定显示哪几个视图：没启用任何反转策略就只给趋势视图，
+   * 而不是画一个永远空着的「视图B」让用户以为没机会。
+   */
+  const activeFamilies: Array<'trend' | 'reversal'> = [];
+  for (const s of strategies) {
+    if (!s.getConfig().enabled) continue;
+    const fam = familyOfType(s.meta.type);
+    if (!activeFamilies.includes(fam)) activeFamilies.push(fam);
+  }
+  /** 榜单口径：缺省 = 分族（仪表盘）；false = 单榜（资金路径，保持 v0.9.58） */
+  const familySplit = req.familySplit !== false;
   /* ---- v0.9.44 口径过滤：在池扫描阶段就排除，而不是选完 TopN 再筛 ---- */
   const exSt = req.filter?.excludeSt === true;
   const exDelist = req.filter?.excludeDelisting === true;
@@ -188,15 +210,28 @@ function handleScreener(
         const sig = strat.generateSignal(bars, withSector(series.meta));
         if (sig) {
           markSectorReal(sig, series.meta.code);
+          annotateFamily(sig, bars);
           signals.push(sig);
         }
       }
     }
+    // v0.9.59：flat 口径（纸面流水线/定时任务）与 v0.9.58 逐字一致，不悄悄改资金路径
+    if (!familySplit) {
+      return {
+        signals: aggregateSignals(signals).slice(0, req.topN),
+        filteredCount: filtered.size,
+        financialUnknown,
+        financialExcluded,
+      };
+    }
+    const agg = aggregateByFamily(signals, req.topN);
     return {
-      signals: aggregateSignals(signals).slice(0, req.topN),
+      signals: agg.signals,
       filteredCount: filtered.size,
       financialUnknown,
       financialExcluded,
+      familyTotals: agg.totals,
+      activeFamilies,
     };
   }
 
@@ -225,12 +260,29 @@ function handleScreener(
         const sig = strat.generateSignal(slice, withSector(meta));
         if (sig) {
           markSectorReal(sig, meta.code);
+          annotateFamily(sig, slice);
           signals.push(sig);
         }
       }
     },
   );
-  return { signals: aggregateSignals(signals).slice(0, req.topN), filteredCount, financialUnknown, financialExcluded };
+  if (!familySplit) {
+    return {
+      signals: aggregateSignals(signals).slice(0, req.topN),
+      filteredCount,
+      financialUnknown,
+      financialExcluded,
+    };
+  }
+  const agg = aggregateByFamily(signals, req.topN);
+  return {
+    signals: agg.signals,
+    filteredCount,
+    financialUnknown,
+    financialExcluded,
+    familyTotals: agg.totals,
+    activeFamilies,
+  };
 }
 
 /**
@@ -610,6 +662,10 @@ function handle(req: WorkerRequest): WorkerResponse {
           filteredCount: out.filteredCount,
           financialUnknown: out.financialUnknown,
           financialExcluded: out.financialExcluded,
+          // v0.9.59：分族候选数与启用家族也必须回传，否则前端只能看到「截断后的 40 只」，
+          // 无法区分「就这么多」与「还有 N 只没展示」，也没法决定显示哪个视图。
+          familyTotals: out.familyTotals,
+          activeFamilies: out.activeFamilies,
         };
       }
     }

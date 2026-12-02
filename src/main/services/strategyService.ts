@@ -6,7 +6,9 @@ import { runBacktest } from '../../../strategy/backtest';
 import { buildReport } from '@shared/reportCore';
 import { buildXlsx } from '../../../strategy/xlsx';
 import { writeFileSync } from 'node:fs';
-import { aggregateSignals } from '../../../strategy/aggregate';
+import { aggregateSignals, aggregateByFamily } from '../../../strategy/aggregate';
+// v0.9.59：家族分注解（与 Worker 同一份纯函数，两条链路必须同口径）
+import { annotateFamily, familyOfType } from '../../../strategy/familyScore';
 // v0.9.44 口径过滤：与 Worker、回测共用同一份退市/ST 判定
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 // v0.9.45 财报口径：与 Worker 共用同一份纯函数（各写一套必然分叉且不报错）
@@ -51,7 +53,8 @@ interface StoreSchema {
 const store = new Store<StoreSchema>({ defaults: { configs: [] } });
 
 /** 选股任务并发锁：托盘「重新选股」连点 / 与仪表盘同时触发时只跑一次 */
-let screenTask: Promise<ScreenResult> | null = null;
+// v0.9.59：并发锁要记住口径（familySplit），否则两种口径的请求会互相复用结果
+let screenTask: { p: Promise<ScreenResult>; familySplit: boolean } | null = null;
 
 /** 涨停池任务并发锁：防止连点重复扫全池 */
 let limitUpTask: Promise<LimitUpPoolResult> | null = null;
@@ -80,6 +83,9 @@ interface ScreenCacheEntry {
   /** v0.9.45：财报未知 / 被财报口径排除的标的数；缓存命中时一并还原 */
   financialUnknown?: number;
   financialExcluded?: number;
+  /** v0.9.59：分族候选数 + 启用家族；缓存命中时必须一并还原，否则视图退化 */
+  familyTotals?: Record<'trend' | 'reversal', number>;
+  activeFamilies?: Array<'trend' | 'reversal'>;
 }
 
 /**
@@ -109,6 +115,7 @@ function screenKeyOf(
   date?: string,
   scope: ScreenScope = 'all',
   filter?: Required<ScreenFilter>,
+  familySplit = true,
 ): string {
   const st = dataService.getStatus();
   const enabled = buildStrategies()
@@ -138,6 +145,9 @@ function screenKeyOf(
         `${filter?.excludeSt === true ? 1 : 0}${filter?.excludeDelisting === true ? 1 : 0}`
           + `${filter?.excludeTwoYearLoss === true ? 1 : 0}${filter?.excludeNegativeEquity === true ? 1 : 0}`
           + `:${financialVersion()}`,
+        // v0.9.59：打分层换代必须换 key。旧缓存里没有 familyScore，
+        // 命中后会退化成「按旧总分排序 + 单视图」，等于安静地回到改造前。
+        `family-score-v1:${familySplit ? 'split' : 'flat'}`,
         enabled.join('|'),
       ].join('\x1f'),
     )
@@ -275,8 +285,18 @@ export const strategyService = {
   async runScreener(
     req: { date?: string; force?: boolean; scope?: ScreenScope; filter?: ScreenFilter } | undefined,
     topN = 20,
+    /**
+     * v0.9.59：榜单口径。
+     * - `familySplit: true`（默认，仪表盘用）= 按策略家族分开聚合、**每族各自 topN**；
+     * - `familySplit: false`（纸面流水线 / 定时通知 / 信号冻结用）= 保持 v0.9.58 行为：
+     *   全局聚合后按 7 因子排序取前 topN。
+     *
+     * ★ 为什么需要这个开关：分族后候选总数最多 2×topN，若让模拟盘/定时任务也吃这份结果，
+     *   「每天买什么」会跟着改 —— 那是资金路径的行为变更，必须显式opt-in，不能悄悄发生。
+     */
+    opts?: { familySplit?: boolean },
   ): Promise<ScreenResult> {
-    const scope: ScreenScope = req?.scope ?? 'all';
+    const familySplit = opts?.familySplit !== false;    const scope: ScreenScope = req?.scope ?? 'all';
     /**
      * v0.9.44 策略口径：默认**两项都排除**（ST / 退市整理）。
      * 之所以给默认值而不是强制：这是「策略口径」选择，用户有权放宽；
@@ -291,12 +311,19 @@ export const strategyService = {
       excludeNegativeEquity: req?.filter?.excludeNegativeEquity !== false,
     };
     // 指纹必须含 scope：全市场 vs 自选池是**两份不同结果**，不进 key 会互相命中缓存显示错数据
-    const key = screenKeyOf(req?.date, scope, filter);
+    // v0.9.59：familySplit 同样进 key —— 「分族每族 topN」与「全局 topN」是两份不同结果，
+    // 混用会让模拟盘吃到 2 倍候选、或让仪表盘吃到被截断的单榜，都是静默错误。
+    const key = screenKeyOf(req?.date, scope, filter, familySplit);
 
     // ① 并发锁放在缓存**之前**：连点「重新选股」时连缓存判定都别绕过去，直接复用进行中的任务
     if (screenTask) {
-      log.warn('[strategyService] 已有选股任务在进行中，本次点击复用它');
-      return screenTask;
+      if (screenTask.familySplit === familySplit) {
+        log.warn('[strategyService] 已有选股任务在进行中，本次点击复用它');
+        return screenTask.p;
+      }
+      // 口径不同：等它跑完再按自己的 key 走缓存/计算，绝不把「分族结果」冒充「单榜结果」
+      log.warn('[strategyService] 进行中的选股口径不同，等待其完成后再按本口径计算');
+      await screenTask.p.catch(() => undefined);
     }
 
     // ② 指纹缓存命中即复用（切走再切回仪表盘不该重算）；force 只给「重新选股」按钮
@@ -314,10 +341,12 @@ export const strategyService = {
         filteredCount: hit.filteredCount,
         financialUnknown: hit.financialUnknown,
         financialExcluded: hit.financialExcluded,
+        familyTotals: hit.familyTotals,
+        activeFamilies: hit.activeFamilies,
       };
     }
 
-    screenTask = (async (): Promise<ScreenResult> => {
+    const task: Promise<ScreenResult> = (async (): Promise<ScreenResult> => {
   // 结果依赖的数据日期：先取，计算过程中不会再写库
   const dataDate = dataService.getStatus().barTo ?? null;
   /** 算完即入缓存（内存 + meta 双级），并把「这结果是几号算的」如实带出去 */
@@ -327,16 +356,18 @@ export const strategyService = {
     filteredCount = 0,
     financialUnknown = 0,
     financialExcluded = 0,
+    familyTotals?: Record<'trend' | 'reversal', number>,
+    activeFamilies?: Array<'trend' | 'reversal'>,
   ): ScreenResult => {
     const entry: ScreenCacheEntry = {
       key, signals, computedAt: new Date().toISOString(), dataDate, filteredCount,
-      financialUnknown, financialExcluded,
+      financialUnknown, financialExcluded, familyTotals, activeFamilies,
     };
     screenCache = entry;
     dataService.saveScreenCache(entry);
     return {
       signals, cached, computedAt: entry.computedAt, dataDate, key,
-      filteredCount, financialUnknown, financialExcluded,
+      filteredCount, financialUnknown, financialExcluded, familyTotals, activeFamilies,
     };
   };
   // 选股池跟随「数据范围」设置：只取每只最近 N 根 K 线，池子放大到上千只也不会吃爆内存。
@@ -359,6 +390,8 @@ export const strategyService = {
     asOf: asOfDate,
     topN,
     filter,
+    // v0.9.59：榜单口径随请求下传，Worker 与服务层各走同一分支，默认（undefined）按分族
+    familySplit,
     ...(watchPool ? { pool: watchPool } : {}),
   });
   if (res && res.ok && res.kind === 'screener') {
@@ -373,6 +406,8 @@ export const strategyService = {
       res.filteredCount ?? 0,
       res.financialUnknown ?? 0,
       res.financialExcluded ?? 0,
+      res.familyTotals,
+      res.activeFamilies,
     );
   }
   if (res && !res.ok) log.warn('[strategyService] Worker 选股失败，回退主进程:', res.error);
@@ -426,18 +461,36 @@ export const strategyService = {
     for (const strat of strategies) {
       if (!strat.getConfig().enabled) continue;
       const sig = strat.generateSignal(bars, series.meta);
-      if (sig) signals.push(sig);
+      if (sig) {
+        // v0.9.59：兜底路径与 Worker 同一份注解，否则 Worker 挂掉时视图会退化成旧口径
+        annotateFamily(sig, bars);
+        signals.push(sig);
+      }
     }
   }
-      const out = aggregateSignals(signals).slice(0, topN);
+      const agg = aggregateByFamily(signals, topN);
+      // 兜底路径的启用家族：与 Worker 同一判据（enabled + meta.type 映射）
+      const activeFamilies: Array<'trend' | 'reversal'> = [];
+      for (const s of strategies) {
+        if (!s.getConfig().enabled) continue;
+        const fam = familyOfType(s.meta.type);
+        if (!activeFamilies.includes(fam)) activeFamilies.push(fam);
+      }
+      // v0.9.59：纸面流水线/定时任务走 flat 口径 —— 与 v0.9.58 逐字一致，不悄悄改资金路径
+      const out = familySplit
+        ? agg.signals
+        : aggregateSignals(signals).slice(0, topN);
       log.info(
-        `[strategyService] 选股(主进程) 完成：${out.length} 只（含同股多策略合并）`
+        `[strategyService] 选股(主进程) 完成：${out.length} 只（${familySplit ? `分族：趋势 ${agg.totals.trend} / 反转 ${agg.totals.reversal} 只候选` : '单榜口径'}，含同股多策略合并）`
         + `，口径排除 ${fallbackFiltered} 只，财报口径排除 ${fallbackFinExcluded} 只、财报未知 ${fallbackFinUnknown} 只`,
       );
-      return pack(out, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded);
+      return familySplit
+        ? pack(out, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded, agg.totals, activeFamilies)
+        : pack(out, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded);
     })();
+    screenTask = { p: task, familySplit };
     try {
-      return await screenTask;
+      return await task;
     } finally {
       screenTask = null;
     }

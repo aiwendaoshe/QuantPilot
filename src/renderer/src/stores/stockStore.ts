@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import type { Signal, StrategyId } from '@shared/types/signal';
+import type { Signal, StrategyId, StrategyFamily } from '@shared/types/signal';
 import type { StrategyMeta, StrategyConfig } from '@shared/types/strategy';
 import type { StockDetail } from '@shared/types/stock';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from '@shared/types/backtest';
@@ -52,6 +52,10 @@ export interface ScreenMeta {
   dataDate: string | null;
   /** v0.9.44：被「排除 ST / 退市整理」口径挡掉的标的数（0 或 undefined = 没挡掉） */
   filteredCount?: number;
+  /** v0.9.59：分族截断前的候选数（trend / reversal），用于如实提示「还有 N 只没展示」 */
+  familyTotals?: Record<StrategyFamily, number>;
+  /** v0.9.59：本次启用的家族（决定显示哪几个视图，而不是永远画两个空榜） */
+  activeFamilies?: StrategyFamily[];
 }
 
 interface StockState {
@@ -198,12 +202,18 @@ export const useStockStore = defineStore('stock', {
         const res = await quantApi().invoke('screener:run', { force, scope: useScope });
         // 命中缓存就立刻收起进度文案，别让用户看到一次无意义的「正在运行策略引擎…」
         this.screening = !res.cached;
-        this.signals = [...res.signals].sort((a, b) => b.score - a.score).slice(0, 20);
+        // v0.9.59：**前端不再重排、不再截断**。
+        // 后端已按家族分组、族内按家族分排序、每族各自保留 topN；
+        // 这里若再「按总分降序 + slice(0,20)」，等于把后端的反转族整族切掉 ——
+        // 那正是用户投诉的「趋势票评分碾压、反转票看不见」的成因之一。
+        this.signals = [...res.signals];
         this.screenMeta = {
           cached: res.cached,
           computedAt: res.computedAt,
           dataDate: res.dataDate,
           filteredCount: res.filteredCount,
+          familyTotals: res.familyTotals,
+          activeFamilies: res.activeFamilies,
         };
       } finally {
         this.loading = false;

@@ -66,7 +66,7 @@ export const schedulerService = {
   async runAndNotify(): Promise<string | null> {
     const cfg = this.getConfig();
     // 走主进程统一出口：指纹命中就复用缓存（定时任务与「仪表盘 / 重新选股」拿到的是同一份结果）
-    const res = await strategyService.runScreener({}, cfg.topN);
+    const res = await strategyService.runScreener({}, cfg.topN, { familySplit: false });
     const signals = res.signals;
     if (res.cached) log.info('[scheduler] 复用选股缓存，未重算');
     const summary = this.formatSummary(signals.slice(0, 10));

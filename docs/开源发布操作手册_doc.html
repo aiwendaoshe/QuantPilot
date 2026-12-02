@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>开源发布操作手册 · 从零到 GitHub + Gitee 双平台</title>
+<style>
+  body{font-family:"SimSun","宋体",serif;font-size:16px;line-height:1.8;color:#1f2937;margin:0;padding:24px 32px}
+  h1{font-size:24px;font-weight:bold;text-align:center;margin:18px 0 6px}
+  .subtitle{text-align:center;color:#64748b;font-size:14px;margin-bottom:24px}
+  h2{font-size:19px;font-weight:bold;margin:22px 0 10px;color:#0f172a;border-bottom:1px solid #cbd5e1;padding-bottom:5px}
+  h3{font-size:16px;font-weight:bold;margin:14px 0 6px;color:#1e293b}
+  p{text-indent:2em;margin:7px 0}
+  ul,ol{margin:8px 0;padding-left:36px}
+  li{margin:4px 0}
+  code{font-family:"Cascadia Code",Consolas,monospace;font-size:13px;background:#f1f5f9;padding:1px 5px;border-radius:3px;color:#be123c}
+  pre{background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:"Cascadia Code",Consolas,monospace;font-size:13px;line-height:1.55;margin:10px 0}
+  pre code{background:none;color:inherit;padding:0}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px}
+  th,td{border:1px solid #cbd5e1;padding:7px 10px;text-align:left;vertical-align:top}
+  th{background:#eff6ff;color:#1e3a8a}
+  .callout{border-radius:6px;padding:10px 14px;margin:12px 0;border-left:4px solid;font-size:14px}
+  .callout p{text-indent:0;margin:4px 0}
+  .callout.tip{background:#e0f2fe;border-color:#0ea5e9}
+  .callout.warn{background:#fef3c7;border-color:#f59e0b}
+  .callout.danger{background:#fee2e2;border-color:#ef4444}
+  .callout.ok{background:#dcfce7;border-color:#16a34a}
+  .callout b{font-weight:bold}
+  .kbd{background:#f1f5f9;border:1px solid #cbd5e1;border-radius:4px;padding:1px 6px;font-family:monospace;font-size:12px}
+  hr{border:none;border-top:1px solid #e2e8f0;margin:20px 0}
+</style>
+</head>
+<body>
+<h1>开源发布操作手册</h1>
+<p class="subtitle">从零到 GitHub + Gitee 双平台 · 小白也能看懂</p>
+
+<h2>你会得到什么</h2>
+<p>跟着本手册走一遍，你将把一个本地项目（例如 QuantPilot）同时发布到两个代码平台：GitHub（国际站，主站，带自动构建发版 CI）与 Gitee（国内站，镜像备份，访问快）。最终效果：改完代码只需敲一句 <code>git push</code>，两边仓库同时更新；打一个版本标签，GitHub 自动打包出安装包。</p>
+<div class="callout tip"><p><b>本手册写给谁？</b> 完全不懂 Git、没碰过命令行的小白。每一步都给了可直接复制的命令，以及"为什么会这样"。</p></div>
+<div class="callout warn"><p>全程只在你自己的电脑和自己的账号上操作，不会索要你的密码或令牌。涉及账号密码的步骤，都由你本人在网页上完成。</p></div>
+<table>
+<tr><th>名词</th><th>一句话理解</th></tr>
+<tr><td>Git</td><td>一个"版本管理软件"，记录你每次改了什么。装在本机。</td></tr>
+<tr><td>GitHub / Gitee</td><td>网上的"代码仓库托管站"，把 Git 记录存在云端，方便备份和协作。</td></tr>
+<tr><td>SSH 密钥</td><td>你电脑的一把"电子钥匙"，让网站认识你、允许你上传，免输密码。</td></tr>
+</table>
+
+<h2>第一章 · 概念扫盲（大白话）</h2>
+<h3>① 公钥 / 私钥 是什么？</h3>
+<p>把 SSH 密钥想成一把锁配两把钥匙：<b>私钥（Private Key）</b>只有你有的"开门钥匙"，存在你电脑上，绝不可外泄（就像家门钥匙不能给别人）；<b>公钥（Public Key）</b>可以随便给人看的"锁芯"，你把它贴到 GitHub / Gitee 网站上，网站用这把锁核对谁能拿对应的私钥来开，就放行。</p>
+<div class="callout ok"><p>记住一句话：<b>公钥贴网站，私钥藏本机</b>。你永远不需要把私钥发给任何人。</p></div>
+<h3>② 本地仓库 / 远程仓库</h3>
+<p><b>本地仓库</b>是你电脑项目文件夹里藏着的 <code>.git</code> 目录，记录所有版本；<b>远程仓库</b>是 GitHub / Gitee 上那个网页仓库，是本地仓库的"云端备份"。</p>
+<h3>③ 几个高频 Git 命令（先混个眼熟）</h3>
+<table>
+<tr><th>命令</th><th>作用</th></tr>
+<tr><td><code>git init</code></td><td>把当前文件夹变成 Git 仓库（生成 .git）</td></tr>
+<tr><td><code>git add</code></td><td>把改动"放进暂存区"，准备提交</td></tr>
+<tr><td><code>git commit</code></td><td>正式"存档"一次改动，写一句说明</td></tr>
+<tr><td><code>git remote add</code></td><td>给云端仓库起个名字（如 origin）并记下地址</td></tr>
+<tr><td><code>git push</code></td><td>把本地存档"上传"到云端</td></tr>
+<tr><td><code>git pull</code></td><td>把云端更新"下载"到本地</td></tr>
+<tr><td><code>git tag</code></td><td>给某个存档打一个版本标签（如 v1.0.0）</td></tr>
+</table>
+
+<h2>第二章 · 安装 Git 与注册账号</h2>
+<h3>第一步：安装 Git（本机）</h3>
+<ol>
+<li>打开 git-scm.com/downloads，下载 Windows 版。</li>
+<li>双击安装，一路 Next 默认即可。安装完成后，右键文件夹会出现「Git Bash Here」。</li>
+<li>验证：在任意文件夹右键 → <span class="kbd">Git Bash Here</span>，输入 <code>git --version</code>，看到 <code>git version 2.xx.x.windows.1</code> 即安装成功。</li>
+</ol>
+<h3>第二步：注册两个平台账号</h3>
+<ul>
+<li>GitHub：github.com/signup（用户名假设为 <code>aiwendaoshe</code>）</li>
+<li>Gitee：gitee.com/signup（用户名可不同，本例也用 <code>aiwendaoshe</code>）</li>
+</ul>
+<div class="callout warn"><p><b>用户名拼写务必记牢！</b> GitHub 和 Gitee 的用户名是独立的，后面所有命令里的地址都要用对。本次实操曾把 <code>aiwendaoshe</code> 误看成 <code>aivendaoshe</code>（w/v 太像），导致远程地址连不上——建议把用户名记在备忘录里。</p></div>
+
+<h2>第三章 · 生成 SSH 密钥</h2>
+<p>在你的电脑上生成一把"电子钥匙"，之后 GitHub、Gitee 共用同一把（公钥同时贴两个网站即可）。</p>
+<div class="callout tip"><p>操作环境用 <b>Git Bash</b>（右键文件夹 → Git Bash Here），不要用 Windows 自带的 CMD，命令语法不同。</p></div>
+<h3>① 先检查是否已有密钥</h3>
+<pre><code>ls -al ~/.ssh</code></pre>
+<p>如果看到 <code>id_ed25519.pub</code> 或 <code>id_rsa.pub</code>，说明已经有了，跳到本章第 ④ 步复制公钥即可。</p>
+<h3>② 生成新密钥（没有才做）</h3>
+<pre><code>ssh-keygen -t ed25519 -C "你的邮箱@example.com"</code></pre>
+<p>回车后问"保存路径"，直接再回车用默认位置；问"passphrase 口令"，可直接回车留空（更安全可设密码，但每次 push 要输一次）。</p>
+<h3>③ 启动代理并加入私钥（仅首次）</h3>
+<pre><code>eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519</code></pre>
+<h3>④ 查看并复制公钥</h3>
+<pre><code>cat ~/.ssh/id_ed25519.pub</code></pre>
+<p>终端会打印一整行，形如 <code>ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHzox/kbRZVKb0Nr+vUDpFUUDj4rpi3zKtCHYKr9+Kv5 你的邮箱@example.com</code>。</p>
+<div class="callout ok"><p>用鼠标从 <code>ssh-ed25519</code> 开头一直选到邮箱结尾，整行复制，下一步贴到网站上。也可以执行 <code>clip &lt; ~/.ssh/id_ed25519.pub</code> 直接进剪贴板。</p></div>
+<div class="callout danger"><p><b>千万注意命令拼写！</b> 曾经把 <code>ssh-keygen</code> 误打成 <code>ssh -keygen</code>（中间多了空格），系统把 <code>-keygen</code> 当成 ssh 的连接参数，报 <code>Bad escape character 'ygen'</code>。正确是一个连写的词 <code>ssh-keygen</code>。</p></div>
+
+<h2>第四章 · 公钥配 GitHub</h2>
+<ol>
+<li>登录 GitHub → 右上角头像 → Settings。</li>
+<li>左侧找到 SSH and GPG keys → 点 New SSH key。</li>
+<li>Title 随便填（如「我的 Windows 电脑」）。</li>
+<li>Key 那一栏粘贴刚才复制的那整行公钥。</li>
+<li>点 Add SSH key（可能要输入账号密码确认）。</li>
+</ol>
+<h3>测试连通性</h3>
+<pre><code>ssh -T git@github.com</code></pre>
+<p>首次会问 <code>Are you sure you want to continue connecting (yes/no/[fingerprint])?</code>，输入 <code>yes</code> 回车。看到下面这行就成功：</p>
+<pre><code>Hi aiwendaoshe! You've successfully authenticated, but GitHub does not provide shell access.</code></pre>
+
+<h2>第五章 · 公钥配 Gitee</h2>
+<p>Gitee 用同一把公钥即可，无需重新生成。</p>
+<ol>
+<li>登录 Gitee → 右上角头像 → 设置。</li>
+<li>左侧 安全设置 → SSH 公钥。</li>
+<li>标题填「我的 Windows 电脑」→ 粘贴同一行公钥 → 确定。</li>
+</ol>
+<pre><code>ssh -T git@gitee.com</code></pre>
+<p>看到类似 <code>Hi AI问道社(@aiwendaoshe)! You've successfully authenticated...</code> 即成功。</p>
+
+<h2>第六章 · 在 GitHub 建仓库</h2>
+<ol>
+<li>GitHub 右上角 + → New repository。</li>
+<li>Repository name：填 <code>QuantPilot</code>。</li>
+<li>Description（可选）：<code>专业 A 股短线选股桌面软件 (Electron + Vue3 + TS + Vite)</code>。</li>
+<li>可见性选 Public（开源即公开）。</li>
+<li><b>三个初始化选项全部不要勾</b>：Add a README file / Add .gitignore / Choose a license。因为你本地已有这些文件，勾了会冲突。</li>
+<li>点 Create repository。</li>
+</ol>
+<div class="callout warn"><p>建好后页面会显示仓库地址，形如 <code>git@github.com:aiwendaoshe/QuantPilot.git</code>（SSH 格式）。后面推送要用它。</p></div>
+
+<h2>第七章 · 在 Gitee 建仓库</h2>
+<ol>
+<li>Gitee 右上角 + → 新建仓库。</li>
+<li>仓库名称：<code>quant-pilot</code>（Gitee 习惯小写 + 连字符；和 GitHub 的 <code>QuantPilot</code> 不同名也完全 OK，只是镜像）。</li>
+<li>可见性：开源或私有均可。</li>
+<li><b>同样不要勾任何初始化项</b>，保持空仓库。</li>
+<li>点创建。</li>
+</ol>
+
+<h2>第八章 · 本地项目初始化</h2>
+<p>进入你的项目文件夹，把它变成 Git 仓库，并准备好"不该上传"的文件清单。</p>
+<pre><code>cd D:/workBuddySpace/quantpilot
+git init</code></pre>
+<h3>准备 .gitignore（重要！）</h3>
+<p>项目里有很多不该上传的东西：依赖包（node_modules 几百 MB）、打包产物（dist、release 几个 GB）、本地数据库。用 .gitignore 告诉 Git 忽略它们。</p>
+<pre><code>node_modules/
+dist/
+dist-electron/
+release/
+data/*.db
+*.log
+.DS_Store
+.vite/</code></pre>
+<div class="callout tip"><p>也可以到 github.com/github/gitignore 找对应语言模板。</p></div>
+<h3>准备 LICENSE（开源许可）</h3>
+<p>开源项目应有许可证文件，声明别人能用你的代码到什么程度。最常见的是 MIT（最宽松）。在项目根目录新建 LICENSE 文件，内容为 MIT 模板（版权人改成你）。</p>
+<div class="callout warn"><p>GitHub 认的是仓库根目录的 LICENSE 文件，光在 package.json 写 <code>"license":"MIT"</code> 还不够——务必放一个真实的 LICENSE 文件。</p></div>
+<h3>推荐加 .gitattributes（统一换行符）</h3>
+<pre><code>* text=auto eol=lf</code></pre>
+
+<h2>第九章 · 第一次提交</h2>
+<h3>① 配置提交者身份（仅首次）</h3>
+<pre><code>git config --global user.name "aiwendaoshe"
+git config --global user.email "你的邮箱@example.com"</code></pre>
+<div class="callout tip"><p>这个邮箱最好和 GitHub 账号里"已验证的邮箱"一致，这样提交会显示你的头像。</p></div>
+<h3>② 把文件加入暂存区并提交</h3>
+<pre><code>git add .
+git commit -m "Initial commit: QuantPilot v0.9.20"</code></pre>
+<p>想先看看会上传哪些文件，可执行 <code>git status</code> 检查——确认 node_modules、release 等大目录不在列表里。</p>
+
+<h2>第十章 · 推送到 GitHub</h2>
+<pre><code>git remote add origin git@github.com:aiwendaoshe/QuantPilot.git
+git branch -M main
+git push -u origin main</code></pre>
+<div class="callout tip"><p><code>-u</code> 是"记住这次的远程和分支"，以后直接 <code>git push</code> 即可。</p></div>
+
+<h2>第十一章 · 推送到 Gitee</h2>
+<p>同样方式，把 Gitee 也加上。给它单独起名 <code>gitee</code>。</p>
+<pre><code>git remote add gitee git@gitee.com:aiwendaoshe/quant-pilot.git
+git push -u gitee main</code></pre>
+<div class="callout ok"><p>出现 <code>* [new branch] main -> main</code> 即成功。</p></div>
+
+<h2>第十二章 · 一键双推配置</h2>
+<p>每次改完代码要敲两次 <code>git push</code>（一次 GitHub 一次 Gitee）太麻烦。可以把 Gitee 设为 origin 的"第二个推送目标"，此后一句 <code>git push</code> 同时推两边。</p>
+<pre><code>git remote set-url --add origin git@gitee.com:aiwendaoshe/quant-pilot.git</code></pre>
+<div class="callout tip"><p>现在执行 <code>git push</code> 会同时推 GitHub + Gitee。若只想单独推某一处，可用 <code>git push gitee main</code>。</p></div>
+<div class="callout warn"><p><code>git fetch</code>（拉取更新）仍只从 GitHub 取，避免两边冲突。</p></div>
+
+<h2>第十三章 · 打 tag 自动发版</h2>
+<p>给代码打一个版本标签（如 v0.9.20），GitHub 会自动构建并发布安装包——无需手动上传几百 MB 的打包目录。</p>
+<pre><code>git tag v0.9.20
+git push origin v0.9.20</code></pre>
+<ol>
+<li>打开 GitHub 仓库 → Actions 标签，应看到一次 Build Windows 构建在跑（约 5–15 分钟）。</li>
+<li>变绿后 → Releases 标签，自动出现 v0.9.20，里面挂着安装包 QuantPilot-Setup-0.9.20.exe。</li>
+</ol>
+<div class="callout warn"><p>Gitee 没有 GitHub Actions，所以 tag 推到 Gitee 只是镜像备份，不会触发构建——这是正常的。</p></div>
+
+<h2>第十四章 · 日常速查表</h2>
+<table>
+<tr><th>目的</th><th>命令</th></tr>
+<tr><td>改完代码存档</td><td><code>git add . &amp;&amp; git commit -m "改动说明"</code></td></tr>
+<tr><td>同时推两边（双推）</td><td><code>git push</code></td></tr>
+<tr><td>只推 Gitee</td><td><code>git push gitee main</code></td></tr>
+<tr><td>发新版本</td><td><code>git tag vX.Y.Z &amp;&amp; git push origin vX.Y.Z</code></td></tr>
+<tr><td>看当前状态</td><td><code>git status</code></td></tr>
+<tr><td>看提交历史</td><td><code>git log --oneline</code></td></tr>
+<tr><td>看远程地址</td><td><code>git remote -v</code></td></tr>
+</table>
+<div class="callout ok"><p>记住铁律流程：<b>改代码 → 升版本号 → commit → tag vX.Y.Z → push</b>，其余自动完成。</p></div>
+
+<h2>第十五章 · 常见问题 FAQ</h2>
+<h3>Q1：push 时提示输入密码，但输密码不对？</h3>
+<p>GitHub/Gitee 早已不支持账户密码登录 Git。正确做法是配好 SSH（本手册第 3–5 章）用密钥免密；若坚持用口令，需去网站生成 Personal Access Token 当作密码填。</p>
+<h3>Q2：ssh -T 测试提示 permission denied (publickey)？</h3>
+<p>说明公钥没配对。排查：① 公钥是否完整复制；② 是否贴到对应平台 SSH 设置；③ 本机私钥是否在默认路径。重做第 3–5 章。</p>
+<h3>Q3：远程仓库名写错了怎么办？</h3>
+<pre><code>git remote remove origin
+git remote add origin 正确的地址</code></pre>
+<h3>Q4：不小心把 node_modules / release 传上去了？</h3>
+<pre><code>git rm -r --cached node_modules release dist
+git commit -m "chore: stop tracking build artifacts"
+git push</code></pre>
+<h3>Q5：GitHub 仓库 Topics 标签保存报错？</h3>
+<div class="callout danger"><p><b>真实踩坑：</b> GitHub 的 Topics 只允许小写字母/数字/连字符，不支持中文。曾填了 <code>a股</code> 导致保存被拒。正确用英文：<code>a-share</code>、<code>electron</code>、<code>vue3</code> 等。</p></div>
+<h3>Q6：想给 README 加 Gitee 镜像链接？</h3>
+<pre><code>&gt; 国内镜像（Gitee）：[gitee.com/aiwendaoshe/quant-pilot](https://gitee.com/aiwendaoshe/quant-pilot)</code></pre>
+<h3>Q7：换电脑了怎么恢复？</h3>
+<p>新电脑装 Git → 重新生成 SSH 密钥 → 把新公钥加到两个平台 → <code>git clone git@github.com:aiwendaoshe/QuantPilot.git</code> 把仓库拉下来即可。</p>
+<div class="callout ok"><p>走到这里，你已经完整掌握从零发布到双平台的全套流程。祝开源顺利！</p></div>
+
+</body>
+</html>

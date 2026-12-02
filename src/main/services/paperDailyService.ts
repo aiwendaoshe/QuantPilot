@@ -728,6 +728,8 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         },
       },
       params.topN,
+      // v0.9.59：纸面流水线保持单榜口径（与 v0.9.58 逐字一致），不吃分族后的 2 倍候选
+      { familySplit: false },
     );
     // ★ 选股缓存只存一份，跑完历史日期后必须作废，否则仪表盘会把历史日的结果当成最新结果展示
     strategyService.invalidateScreenCache('paperDaily');

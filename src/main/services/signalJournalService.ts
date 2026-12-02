@@ -272,7 +272,7 @@ async function snapshotLive(req: { topN?: number }): Promise<SnapshotResult> {
   const topN = clampInt(req.topN, DEFAULT_TOP_N, 10, 100);
   const capturedAt = new Date().toISOString();
   try {
-    const res = await strategyService.runScreener({}, topN);
+    const res = await strategyService.runScreener({}, topN, { familySplit: false });
     return freezeFromResult(res.signals, res.dataDate, 'live', capturedAt);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

@@ -3,6 +3,31 @@ import type { StockMeta } from './stock';
 /** 信号大类（用于 Dashboard 标签配色） */
 export type SignalType = 'trend' | 'reversal' | 'breakout' | 'limitdown';
 
+/**
+ * 策略家族（v0.9.59）：榜单分族展示的最小单位。
+ *
+ * ★ 为什么必须分族：7 因子综合分是为「趋势/突破」设计的（趋势 0.25 + 强度 0.15 + 量能 0.15），
+ *   拿它给「超跌企稳」的反转票打分，等于用短跑成绩评价举重选手 —— 处于多头趋势的高位股
+ *   天然在 trend/strength 轴上拿高分，反转票被系统性压低。分族后各族只在本族内比较，
+ *   跨族不再有「谁的分高谁上」的伪竞争。
+ *
+ * 归属由 SignalType 单向映射（trend/breakout → trend；reversal/limitdown → reversal），
+ * 映射真源在 strategy/familyScore.ts 的 familyOfType()，前端只读信号上带的 family 字段。
+ */
+export type StrategyFamily = 'trend' | 'reversal';
+
+/** 家族分因子明细（前端展示「这个分是怎么来的」，不用黑箱） */
+export interface FamilyFactor {
+  key: string;
+  label: string;
+  /** 人类可读的原始值（如「-18.4%」「0.62 倍」） */
+  value: string;
+  /** 该因子归一后的 0~100 分 */
+  score: number;
+  /** 权重（0~1，权重之和 = 1） */
+  weight: number;
+}
+
 /** 策略唯一标识（与 constants/strategies.ts 保持一致） */
 export type StrategyId =
   | 'maBullish'
@@ -28,6 +53,14 @@ export interface Signal {
   reason: string; // 触发理由（人类可读）
   extra: Record<string, number | string>;
   breakdown?: ScoreBreakdown; // 7 因子雷达评分（供前端雷达图）
+  /**
+   * v0.9.59 家族归属 + 家族分。
+   * `score` 保留 7 因子总分（历史口径，雷达图/日志/回测沿用），
+   * **家族榜单的排序键是 familyScore**（族内可比、跨族不可比）。
+   */
+  family?: StrategyFamily;
+  familyScore?: number;
+  familyFactors?: FamilyFactor[];
   /**
    * 「板块」评分轴是否用了真实板块数据（M2）。
    * true = 该股所属板块有当日涨幅真值（M2 板块已刷新）；false/undefined = 回退价格派生代理值

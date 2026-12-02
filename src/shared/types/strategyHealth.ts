@@ -1,4 +1,31 @@
-import type { StrategyId } from './signal';
+import type { StrategyFamily, StrategyId } from './signal';
+
+/** 单族健康度（v0.9.59）：只汇总**同族**策略的检验证据，不跨族借用 */
+export interface FamilyHealth {
+  family: StrategyFamily;
+  label: string;
+  status: HealthStatus;
+  /** 一句话结论（点明证据来自哪个策略，不冒充全族） */
+  headline: string;
+  /** 支撑该结论的具体数字 */
+  evidence: string[];
+  /** 本族包含的策略 id（来自注册表 meta.type 映射） */
+  strategyIds: StrategyId[];
+  /** 证据来源策略名（用于 UI 点名） */
+  evidenceFrom: string[];
+}
+
+/** 家族健康度 + 门禁结论（前端直接照此渲染，不自己再推一遍规则） */
+export interface FamilyHealthView extends FamilyHealth {
+  /** 本族亮红灯 → 全部候选打「高风险」标并后置 */
+  highRisk: boolean;
+  /** 另一族红灯时本族置顶（相对降级的结果，不是买入建议） */
+  pinnedFirst: boolean;
+  /** 门禁是否真的生效（只有出现红灯才生效；证据不足不生效） */
+  gateApplied: boolean;
+  /** 门禁为什么生效 / 为什么没生效（原样展示给用户） */
+  gateReason: string;
+}
 
 /**
  * 策略健康度总览（v0.9.27）
@@ -110,4 +137,9 @@ export interface StrategyHealthResult {
   method: string;
   /** 免责声明（UI 原样展示） */
   disclaimer: string;
+  /**
+   * v0.9.59：按策略家族拆分的健康度 + 门禁结论。
+   * 缺省（老调用/离线测试未注入策略表）= 两族都 unknown，前端据此不启用门禁。
+   */
+  families?: Record<StrategyFamily, FamilyHealthView>;
 }

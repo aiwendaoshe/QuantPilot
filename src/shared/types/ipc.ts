@@ -1,4 +1,4 @@
-import type { Signal } from './signal';
+import type { Signal, StrategyFamily } from './signal';
 import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
@@ -138,6 +138,17 @@ export interface ScreenResult {
   financialUnknown?: number;
   /** v0.9.45：因「连亏两年 / 净资产为负」被排除的标的数 */
   financialExcluded?: number;
+  /**
+   * v0.9.59：各族**截断前**的候选数（trend / reversal）。
+   * 分族后每族各自保留 topN，族间不再抢名额；这个数字用来如实告诉用户
+   * 「视图里这 20 只是全部，还是另有 N 只没展示」。
+   */
+  familyTotals?: Record<StrategyFamily, number>;
+  /**
+   * v0.9.59：本次实际参与选股（enabled=true）的策略家族。
+   * 用来决定前端显示哪几个视图 —— 「没启用任何趋势策略」时不该给一个空榜单。
+   */
+  activeFamilies?: StrategyFamily[];
 }
 
 /**
