@@ -829,6 +829,8 @@ export function runBacktest(
         selectionMode,
         maxPositions,
         rankScore: rankScoreOf,
+        // v0.9.56 排序层：仅按**当前决策日**取打分，缺省 undefined = 零行为影响
+        rankScores: options.rankScores?.get(date),
       });
       signalsGenerated += gen.hits;
       for (const h of gen.signals) {

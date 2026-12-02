@@ -47,6 +47,13 @@ export interface GenerateSignalsInput {
    *   统一引擎两模式传同一个函数 → 冒烟测试「输出完全一致」仍成立。
    */
   rankScore?: (sig: Signal) => number;
+  /**
+   * v0.9.56 排序层末端注入（可选）：当日 code -> LambdaRank 打分。
+   * ★ 缺省不传 → generate_signals 输出与 v0.9.48 逐字一致（六项作弊检测基线不变）；
+   *   传入时只对最终 signals 做稳定重排，**成员集合不变**（只改「先买哪些」）。
+   *   打分表是离线训练产物，由调用方按日期注入，纯函数内零 IO。
+   */
+  rankScores?: ReadonlyMap<string, number>;
 }
 
 /** 信号草稿：不含任何模式信息 */

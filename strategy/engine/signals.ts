@@ -1,4 +1,6 @@
 import { rankScoreOf } from '../scoring';
+// v0.9.56 排序层：仅当调用方显式注入 rankScores 时生效；不传时输出逐字不变。
+import { applyRankLayer } from '../rankLayer';
 import type {
   GenerateSignalsInput,
   GenerateSignalsResult,
@@ -62,7 +64,11 @@ export function generate_signals(data: GenerateSignalsInput): GenerateSignalsRes
       .slice(0, Math.max(0, data.maxPositions));
   }
 
-  const signals: SignalDraft[] = selected.map((h) => ({ code: h.code, signalDate: data.date, score: h.score }));
+  // ★ v0.9.56 排序层末端注入：只对「已经决定买什么」的 selected 做稳定重排，
+  //   成员集合严格不变（applyRankLayer 只排列，不增删），改变的是「先买哪些」。
+  //   rankScores 缺省 = 原序，与 v0.9.48 逐字一致（六项作弊检测基线不受影响）。
+  const ordered = applyRankLayer(selected, data.rankScores);
+  const signals: SignalDraft[] = ordered.map((h) => ({ code: h.code, signalDate: data.date, score: h.score }));
   return {
     signals,
     hits: hitCount,

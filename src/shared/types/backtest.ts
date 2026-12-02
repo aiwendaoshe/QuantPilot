@@ -135,6 +135,13 @@ export interface BacktestOptions {
    * ★ 不传此字段时生产行为与 v0.9.45 完全一致。
    */
   fillPriceMode?: 'nextOpen' | 'signalClose';
+  /**
+   * v0.9.56 排序层（信号链末端，可选）：date -> (code -> LambdaRank 打分)。
+   * ★ 缺省不传 = 完全不启用排序层，净值/计数与 v0.9.55 逐字一致；
+   *   传入时只重排「已入选」信号的先后，不改变成员集合（只改「先买哪些」）。
+   *   打分来自离线训练产物 rank_scores.jsonl，按决策日注入，禁止用未来日期的打分。
+   */
+  rankScores?: ReadonlyMap<string, ReadonlyMap<string, number>>;
 }
 
 /** 回测结果 */
