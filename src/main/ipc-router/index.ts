@@ -224,6 +224,9 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   // v0.9.40 动态测试闭环：账户由台账推导 + 候选一键建单（每笔必过闸门，不假装成交）
   [IPC.ORDER_ACCOUNT]: (_e, req) => orderService.account(req?.initialCapital),
   [IPC.ORDER_PLACE]: (_e, req) => orderService.placeFromSignals(req),
+  // v0.9.50 主下单路径接入 RMS/OMS 后：按订单 ID 查完整轨迹 + 两本账对账（只读）
+  [IPC.ORDER_ENGINE_TRACE]: (_e, req) => orderService.engineTrace(req?.orderId ?? req?.id ?? 0),
+  [IPC.ORDER_ENGINE_RECONCILE]: () => orderService.engineReconcile(),
   // v0.9.40 动态测试就绪自检 R1–R9（只读本机库，不联网不下单）
   [IPC.AUDIT_READINESS]: () => readinessService.check(),
   // v0.9.40 现场探针：跑一次小回测，用真实台账自校验结果满足 R4（不改历史留痕、不写业绩）

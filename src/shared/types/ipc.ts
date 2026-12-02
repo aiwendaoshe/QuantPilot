@@ -642,6 +642,9 @@ export interface IpcRequestMap {
   'order:account': { initialCapital?: number } | void;
   /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门，只到 submitted 不假装成交） */
   'order:place': PlaceFromSignalsInput;
+  /** v0.9.50 UI 主下单接入 RMS/OMS 后：按订单 ID 查轨迹 / 两本账对账（只读） */
+  'order:engineTrace': { orderId?: number; id?: number } | void;
+  'order:engineReconcile': void;
   /**
    * v0.9.45 实盘对账：粘贴券商成交明细（CSV/制表符，列顺序容错），解析后入库。
    * ★ 这是**用户自愿导入的外部快照**，软件不连券商、不自动同步。
@@ -993,6 +996,32 @@ export interface IpcResponseMap {
   'order:reconcile': ReconcileReport;
   'order:account': PaperAccountView;
   'order:place': PlaceFromSignalsResult;
+  'order:engineTrace': {
+    dbOrderId: number;
+    omsOrderId: string | null;
+    entries: Array<{
+      seq: number;
+      at: string;
+      component: string;
+      kind: string;
+      decision?: string;
+      reason?: string;
+      orderId?: string;
+      mode?: string;
+      summary: Record<string, unknown>;
+    }>;
+    note: string;
+  };
+  'order:engineReconcile': {
+    checkedAt: string;
+    localOrders: number;
+    remoteOrders: number;
+    issues: Array<{ orderId: string; kind: string; detail: string }>;
+    ok: boolean;
+    note: string;
+    dbOrders: number;
+    dbUnmapped: number[];
+  };
   'order:importBroker': {
     ok: boolean;
     /** 解析出的成交流水条数 */

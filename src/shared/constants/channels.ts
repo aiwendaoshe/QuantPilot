@@ -77,6 +77,9 @@ export const IPC = {
   ORDER_ACCOUNT: 'order:account',
   /** v0.9.40 从选股/候选清单批量建 paper 单（每笔必过闸门） */
   ORDER_PLACE: 'order:place',
+  /** v0.9.50 UI 主下单接入 RMS/OMS 后的可审计查询：单笔轨迹 / 两本账对账 */
+  ORDER_ENGINE_TRACE: 'order:engineTrace',
+  ORDER_ENGINE_RECONCILE: 'order:engineReconcile',
   /** v0.9.45 实盘对账：导入券商成交流水（粘贴 CSV）/ 与本地台账比对 / 查看已导入流水 / 清空 */
   ORDER_IMPORT_BROKER: 'order:importBroker',
   ORDER_RECONCILE_BROKER: 'order:reconcileBroker',

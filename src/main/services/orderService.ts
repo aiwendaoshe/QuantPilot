@@ -1,4 +1,6 @@
 import log from 'electron-log';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { dataService } from './dataService';
 import {
   applyEvent,
@@ -8,7 +10,18 @@ import {
   canAdvance,
   ORDER_TRANSITIONS,
 } from '../../../strategy/orderMachine';
-import { gateBuy, sanitizeRiskLimits, LOT_SIZE, DEFAULT_RISK_LIMITS } from '../../shared/riskGate';
+import { AuditLog } from '../../../strategy/engine/AuditLog';
+import { RiskManager } from '../../../strategy/engine/RiskManager';
+import { SimBroker } from '../../../strategy/engine/SimBroker';
+import { OrderManager } from '../../../strategy/engine/OrderManager';
+import {
+  omsActionOf,
+  orderDraftFromUi,
+  portfolioStateFromAccount,
+  riskManagerForUi,
+} from '../../../strategy/engine/uiOrderBridge';
+import type { AuditEntry, RiskVerdict } from '../../../strategy/engine/types';
+import { gateBuy, sanitizeRiskLimits, LOT_SIZE, DEFAULT_RISK_LIMITS, type RiskLimits } from '../../shared/riskGate';
 import { parseBrokerCsv, reconcileWithBroker, rangeOfFills } from '../../../strategy/brokerReconcile';
 import type {
   BrokerFillRow,
@@ -39,6 +52,86 @@ import type {
  *   即使暂时不接券商，也必须有唯一的下单入口与可复算的流水，否则将来接模拟盘时
  *   仍然会回到「没有状态、只有一张表」的起点。
  */
+
+/* ===================== v0.9.50：UI 主下单路径接入 RMS / OMS ===================== */
+
+interface UiEngineSession {
+  audit: AuditLog;
+  risk: RiskManager;
+  broker: SimBroker;
+  oms: OrderManager;
+  /** DB 数字订单号 → OMS 字符串订单号；进程重启后从审计流水反查 */
+  byDbOrder: Map<number, string>;
+  snapshotFile: string;
+}
+
+let uiEngine: UiEngineSession | null = null;
+
+/** 开发态与打包态都能找到 config/risk.yaml；找不到时 RiskManager 会回退并如实记 WARN */
+function riskConfigPath(): string {
+  const cwd = process.cwd();
+  const resources = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? cwd;
+  const candidates = [
+    join(cwd, 'config', 'risk.yaml'),
+    join(resources, 'config', 'risk.yaml'),
+    join(resources, 'app.asar', 'config', 'risk.yaml'),
+  ];
+  return candidates.find((p) => existsSync(p)) ?? candidates[0]!;
+}
+
+/**
+ * 引擎会话单例：审计日志与 quantpilot.db 同目录，simulate 快照也落同目录。
+ * ★ 重启顺序：先恢复仿真接口快照（远端真相源），再从审计流水重放 OMS 本地态，
+ *   这样 reconcile() 在重启后仍有两方可比，不会「永远自洽」造假绿。
+ */
+function engine(): UiEngineSession {
+  if (uiEngine) return uiEngine;
+  const dir = dirname(dataService.dbPath());
+  const audit = new AuditLog(dir, 'engine-audit.jsonl');
+  const yamlRisk = RiskManager.fromYaml(riskConfigPath(), audit);
+  const broker = new SimBroker();
+  const oms = new OrderManager(broker, audit, { mode: 'simulation' });
+  const snapshotFile = join(dir, 'engine-broker-snapshot.json');
+  if (existsSync(snapshotFile)) {
+    try {
+      broker.restore(JSON.parse(readFileSync(snapshotFile, 'utf8')));
+    } catch (err) {
+      audit.append({
+        component: 'ENGINE', kind: 'ui.broker.restore-failed', decision: 'WARN',
+        reason: `仿真接口快照恢复失败，远端视为空：${err instanceof Error ? err.message : String(err)}`,
+        summary: { snapshotFile },
+      });
+    }
+  }
+  const restored = oms.restore();
+  const risk = riskManagerForUi(yamlRisk, audit, DEFAULT_RISK_LIMITS);
+  audit.append({
+    component: 'ENGINE', kind: 'ui.engine.ready', decision: 'INFO',
+    reason: 'UI 主下单路径已接入 RMS/OMS；全程 paper/仿真，不连券商',
+    mode: 'simulation',
+    summary: { configPath: yamlRisk.configPath, configSource: yamlRisk.source, restored, riskSource: risk.source },
+  });
+  uiEngine = { audit, risk, broker, oms, byDbOrder: new Map(), snapshotFile };
+  return uiEngine;
+}
+
+/** 每次 OMS 事件同步后持久化仿真接口快照（重启后对账的远端真相源） */
+function persistBroker(e: UiEngineSession): void {
+  try {
+    writeFileSync(e.snapshotFile, JSON.stringify(e.broker.snapshot()), 'utf8');
+  } catch (err) {
+    log.warn(`[order] 仿真接口快照写入失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** DB 订单号 → OMS 订单号（内存优先，重启后查审计流水） */
+function findOmsId(e: UiEngineSession, dbOrderId: number): string | null {
+  const direct = e.byDbOrder.get(dbOrderId);
+  if (direct) return direct;
+  const row = e.audit.query({ component: 'ENGINE', kind: 'ui.order.bridged' })
+    .find((r) => Number(r.summary.dbOrderId) === dbOrderId);
+  return row ? String(row.orderId ?? '') : null;
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -72,14 +165,29 @@ function list(): {
   };
 }
 
-function create(req: OrderCreateInput | undefined): { ok: boolean; id: number; error: string | null } {
+interface CreateOpts {
+  /** placeFromSignals 已判过闸门，reject 留痕单不再判第二次 */
+  skipRisk?: boolean;
+  limits?: RiskLimits;
+  capital?: number;
+  maxVolumePct?: number;
+  signalDate?: string;
+}
+
+/**
+ * ★ v0.9.50：这里曾是「只校验参数就写库」的旁路 —— 静态审计点名的
+ *   「主下单路径没过前置闸门」就在此处闭合。所有买入单先经 RiskManager.check，
+ *   放行后再由 OrderManager.submit 产生 on_order/on_trade 事件流水；
+ *   DB 台账保留为第二本账，两本账在 engineReconcile() 里按订单 ID 核对。
+ */
+function create(req: OrderCreateInput | undefined, opts: CreateOpts = {}): { ok: boolean; id: number; error: string | null } {
   const code = String(req?.code ?? '').trim();
   if (!code) return { ok: false, id: 0, error: '缺少股票代码' };
   const side = req?.side === 'sell' ? 'sell' : 'buy';
-  const qty = Number(req?.qty);
-  if (!Number.isFinite(qty) || qty <= 0) return { ok: false, id: 0, error: '数量必须为正数' };
-  if (side === 'buy' && qty % LOT_SIZE !== 0) {
-    return { ok: false, id: 0, error: `买入数量必须是 ${LOT_SIZE} 股的整数倍（当前 ${qty}）` };
+  const qtyRaw = Number(req?.qty);
+  if (!Number.isFinite(qtyRaw) || qtyRaw <= 0) return { ok: false, id: 0, error: '数量必须为正数' };
+  if (side === 'buy' && qtyRaw % LOT_SIZE !== 0) {
+    return { ok: false, id: 0, error: `买入数量必须是 ${LOT_SIZE} 股的整数倍（当前 ${qtyRaw}）` };
   }
   const limitPrice = Number(req?.limitPrice);
   const fillPrice = Number(req?.fillPrice);
@@ -87,22 +195,97 @@ function create(req: OrderCreateInput | undefined): { ok: boolean; id: number; e
   if (fillNow && (!Number.isFinite(fillPrice) || fillPrice <= 0)) {
     return { ok: false, id: 0, error: '「建单即成交」必须填写正的成交价' };
   }
+  const source = req?.source === 'candidate' || req?.source === 'signal' ? req.source : 'manual';
+  const name = String(req?.name ?? code);
+  const baseNote = String(req?.note ?? '');
+  const bar = latestBarOf(code);
+  // 参考价优先级：成交价 > 限价 > 本地日 K 收盘价；都没有就交给闸门以「价格无效」拒绝，绝不猜价
+  const refPrice = fillNow ? fillPrice
+    : (Number.isFinite(limitPrice) && limitPrice > 0 ? limitPrice : (bar?.price ?? 0));
+
+  const e = engine();
+  let verdict: RiskVerdict;
+  let qty = qtyRaw;
+
+  if (side === 'buy' && !opts.skipRisk) {
+    const capital = Number(opts.capital) > 0 ? Number(opts.capital) : 100000;
+    const limits = sanitizeRiskLimits(opts.limits ?? DEFAULT_RISK_LIMITS);
+    const acc = buildPaperAccount(dataService.orders(), capital, latestPriceOf);
+    const state = portfolioStateFromAccount(acc, {
+      limits,
+      capital,
+      maxVolumePct: Number(opts.maxVolumePct) || 0,
+      priceByCode: { [code]: refPrice },
+      volumeByCode: bar ? { [code]: Number(bar.volume) || 0 } : {},
+      // 手工建单没有日内 / 历史权益快照：0 = 不判定，不是「没触发」
+      dayStartEquity: 0,
+      peakEquity: 0,
+      lotSize: LOT_SIZE,
+    });
+    verdict = e.risk.check({
+      code, side, refPrice, requestedQty: qty, state,
+      summary: { source, fillNow, path: 'UI_ORDER_CREATE' },
+    });
+    if (!verdict.allowed) {
+      log.warn(`[order] RMS 拒绝 ${code} ${qty} 股：${verdict.reason}`);
+      return { ok: false, id: 0, error: `风控闸门拒绝：${verdict.reason}` };
+    }
+    if (verdict.maxQty > 0 && verdict.maxQty < qty) qty = verdict.maxQty;
+  } else {
+    verdict = {
+      allowed: true, maxQty: qty, budget: refPrice * qty,
+      rule: side === 'sell' ? 'sell-not-buy-gate' : 'prechecked-by-placeFromSignals',
+      reason: side === 'sell'
+        ? '卖单不经过买入预算闸门（gateBuy 只判买入），如实留痕'
+        : '本笔已由 placeFromSignals 预过闸门，RMS 决策见前置审计',
+    };
+    if (side === 'sell') {
+      e.audit.append({
+        component: 'ENGINE', kind: 'ui.risk.sell-bypass', decision: 'INFO',
+        reason: verdict.reason, mode: 'simulation',
+        summary: { code, qty, refPrice, source },
+      });
+    }
+  }
+
   const at = nowIso();
   const id = dataService.orderCreate({
     code,
-    name: String(req?.name ?? code),
+    name,
     side,
     status: fillNow ? 'filled' : 'submitted',
     orderQty: qty,
     filledQty: fillNow ? qty : 0,
     avgFillPrice: fillNow ? fillPrice : null,
     limitPrice: Number.isFinite(limitPrice) && limitPrice > 0 ? limitPrice : null,
-    source: req?.source === 'candidate' || req?.source === 'signal' ? req.source : 'manual',
-    note: String(req?.note ?? ''),
+    source,
+    note: `${baseNote}｜RMS=${verdict.rule}`.trim(),
     at,
   });
-  log.info(`[order] 建单 #${id} ${code} ${side} ${qty} 股（paper 台账，非实盘成交）`);
-  return { ok: id > 0, id, error: id > 0 ? null : '写入失败（数据库被占用？）' };
+  if (id <= 0) return { ok: false, id: 0, error: '写入失败（数据库被占用？）' };
+
+  const draft = orderDraftFromUi({
+    code, name, side, qty, refPrice,
+    signalDate: opts.signalDate ?? at.slice(0, 10),
+    verdict, stopLossPct: e.risk.stopLossPct,
+  });
+  const sub = e.oms.submit(draft);
+  if (!sub.accepted) {
+    // 仿真接口拒收就把刚写的 DB 单撤掉，绝不留「本地有单、发送端没有」的孤儿
+    dataService.orderDelete(id);
+    return { ok: false, id: 0, error: `仿真接口拒收：${sub.reason}` };
+  }
+  e.byDbOrder.set(id, sub.orderId);
+  e.audit.append({
+    component: 'ENGINE', kind: 'ui.order.bridged', decision: 'INFO',
+    reason: 'UI 建单已接入 RMS 闸门 + OMS 事件流水（paper）',
+    orderId: sub.orderId, mode: 'simulation',
+    summary: { dbOrderId: id, code, side, qty, refPrice, riskRule: verdict.rule, source },
+  });
+  if (fillNow) e.oms.fill(sub.orderId, qty, fillPrice, '建单即成交（paper）');
+  persistBroker(e);
+  log.info(`[order] 建单 #${id} ${code} ${side} ${qty} 股（paper 台账 + OMS ${sub.orderId}，非实盘成交）`);
+  return { ok: true, id, error: null };
 }
 
 function advance(req: OrderAdvanceInput | undefined): {
@@ -139,6 +322,41 @@ function advance(req: OrderAdvanceInput | undefined): {
   });
   const updated = dataService.orderById(id);
   log.info(`[order] #${id} ${order.status} → ${r.core.status}（${type}）`);
+
+  // ★ v0.9.50：DB 台账推进成功后同步 OMS 事件流水（同一套 applyEvent 规则，不另写状态机）
+  const action = omsActionOf(type);
+  if (action) {
+    const e = engine();
+    const omsId = findOmsId(e, id);
+    if (omsId) {
+      const reason = String(req?.reason ?? '');
+      const omsQty = Number(req?.qty) || (type === 'fill' || type === 'partialFill' ? order.orderQty - order.filledQty : 0);
+      const omsPrice = Number.isFinite(price) && price > 0 ? price : 0;
+      let sr: { ok: boolean; error: string | null };
+      switch (action) {
+        case 'fill': sr = e.oms.fill(omsId, omsQty, omsPrice, reason || '全部成交（paper）'); break;
+        case 'partialFill': sr = e.oms.partialFill(omsId, omsQty, omsPrice, reason || '部分成交（paper）'); break;
+        case 'cancel': sr = e.oms.cancel(omsId, reason || '撤单（paper）'); break;
+        case 'reject': sr = e.oms.reject(omsId, reason || '拒绝（paper）'); break;
+      }
+      if (!sr.ok) {
+        // 不回滚 DB：两本账的差异要能被看见并留痕，静默回滚才是真危险
+        e.audit.append({
+          component: 'ENGINE', kind: 'ui.oms.sync-failed', decision: 'WARN',
+          reason: sr.error ?? 'OMS 同步失败', orderId: omsId, mode: 'simulation',
+          summary: { dbOrderId: id, type, from: order.status, to: r.core.status },
+        });
+      }
+      persistBroker(e);
+    } else {
+      e.audit.append({
+        component: 'ENGINE', kind: 'ui.oms.no-mapping', decision: 'WARN',
+        reason: 'DB 订单无 OMS 映射（v0.9.50 之前创建），本次状态变更未进 OMS 流水',
+        orderId: String(id), mode: 'simulation',
+        summary: { type, from: order.status, to: r.core.status },
+      });
+    }
+  }
   return { ok: true, order: updated, error: null };
 }
 
@@ -243,7 +461,7 @@ function placeFromSignals(input: PlaceFromSignalsInput | undefined): PlaceFromSi
       limitPrice: price > 0 ? price : null,
       source,
       note: `${baseNote}｜被闸门拦下：${reason}`,
-    });
+    }, { skipRisk: true });
     if (c.ok) {
       advance({ orderId: c.id, type: 'reject', reason });
     }
@@ -305,7 +523,7 @@ function placeFromSignals(input: PlaceFromSignalsInput | undefined): PlaceFromSi
       limitPrice: price,
       source,
       note: `${baseNote}｜闸门口径：${gate.reason}`,
-    });
+    }, { limits, capital, maxVolumePct });
     if (!c.ok) {
       rejected += 1;
       results.push({ code, name, ok: false, orderId: 0, qty: 0, price, reason: c.error ?? '写入失败' });
@@ -417,6 +635,43 @@ function clearBrokerFills(): { ok: boolean; note: string } {
   return { ok: true, note: '已清空的只是导入的外部流水，本机 paper 台账一字未动。' };
 }
 
+/* ===================== v0.9.50：可审计查询入口 ===================== */
+
+/** 一笔 DB 订单的完整引擎层轨迹（RMS 决策 + OMS 状态变更 + 对账），按订单 ID 查询 */
+function engineTrace(dbOrderId: number): {
+  dbOrderId: number;
+  omsOrderId: string | null;
+  entries: AuditEntry[];
+  note: string;
+} {
+  const e = engine();
+  const omsId = findOmsId(e, Number(dbOrderId));
+  const entries = omsId ? e.audit.trace(omsId) : [];
+  return {
+    dbOrderId: Number(dbOrderId),
+    omsOrderId: omsId,
+    entries,
+    note: omsId
+      ? `轨迹来自独立审计日志（${e.audit.file}），按 OMS 订单 ID ${omsId} 过滤；全程 paper/仿真。`
+      : '该 DB 订单没有 OMS 映射（v0.9.50 之前创建），无引擎层轨迹。',
+  };
+}
+
+/** 两本账按订单 ID 对账：OMS 本地态 vs 仿真接口 + DB 台账覆盖度 */
+function engineReconcile() {
+  const e = engine();
+  const omsReport = e.oms.reconcile();
+  const orders = dataService.orders();
+  const dbUnmapped = orders.filter((o) => !findOmsId(e, o.id)).map((o) => o.id);
+  return {
+    ...omsReport,
+    dbOrders: orders.length,
+    dbUnmapped,
+    ok: omsReport.ok && dbUnmapped.length === 0,
+    note: omsReport.note + ` DB 台账 ${orders.length} 笔，其中 ${dbUnmapped.length} 笔无 OMS 映射（v0.9.50 之前创建）。`,
+  };
+}
+
 export const orderService = {
   list,
   create,
@@ -427,6 +682,8 @@ export const orderService = {
   canAdvance,
   account,
   placeFromSignals,
+  engineTrace,
+  engineReconcile,
   importBrokerFills,
   reconcileBroker,
   brokerFillList,
