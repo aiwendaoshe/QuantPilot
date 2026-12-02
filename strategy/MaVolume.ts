@@ -16,7 +16,9 @@ export class MaVolume extends StrategyBase {
     id: 'maVolume',
     name: '均线放量突破',
     type: 'trend',
-    description: '均线多头排列且全部向上，成交量突破 5 日均量 1.5 倍，收盘价站上 MA20。',
+    description: '与「均线多头」同源（判定逐字等价，阶段零审计 r=1.0000，delta 仅为文案/无效占位参数）。本条目保留仅为兼容既有配置与 UI 下拉，统计口径已按 1 个独立策略计入。原始描述：均线多头排列且全部向上，成交量突破 5 日均量 1.5 倍，收盘价站上 MA20。',
+    // v0.9.53 阶段一去重：仅声明同源，不改判定 —— 改判定会动历史回测数值与六项作弊检测锚点
+    aliasOf: 'maBullish',
     defaultParams: {
       maShort: 5,
       maMid: 10,

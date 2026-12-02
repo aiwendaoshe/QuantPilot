@@ -43,4 +43,16 @@ export interface StrategyMeta {
   description: string;
   defaultParams: Record<string, ParamValue>;
   paramSchema: ParamField[];
+  /**
+   * v0.9.53 阶段一去重：指向同源策略的 id。
+   *
+   * 阶段零审计实证 `MaBullish.generateSignal` 与 `MaVolume.generateSignal` 判定逐字等价
+   * （766 日日收益 r=1.0000）：差异只在 reason 文案与无效 holdDays 占位，
+   * 二者是同一策略的马甲。为**不改动任何判定逻辑/历史回测数值**，
+   * 这里用元数据显式声明同源关系，统计口径按「独立策略」去重为 6 个，
+   * 实体仍保留以兼容已保存的用户配置与 UI 下拉。
+   *
+   * 缺省（undefined）= 独立策略；aliasOf 只能是**已存在**的其它策略 id。
+   */
+  aliasOf?: StrategyId;
 }

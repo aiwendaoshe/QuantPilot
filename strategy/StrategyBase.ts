@@ -20,6 +20,13 @@ import { runBacktest, type BacktestRange } from './backtest';
 export abstract class StrategyBase {
   abstract readonly id: StrategyId;
   abstract readonly meta: StrategyMeta;
+  /**
+   * 无持久化配置时的默认启用状态。
+   * ★ v0.9.53：实验策略覆盖为 false —— 否则老用户升级后（store.configs 里没有该 id）
+   *   buildStrategies 会按基类默认 true 把它悄悄启用，等于未经实测就上了新策略。
+   *   既有七个策略保持 true，行为零变化。
+   */
+  protected readonly defaultEnabled: boolean = true;
 
   // 延迟初始化：避免基类构造时读取尚未赋值的子类字段 meta
   private _config: StrategyConfig | null = null;
@@ -43,7 +50,7 @@ export abstract class StrategyBase {
     }
     this._config = {
       id: this.id,
-      enabled: this._partial?.enabled ?? true,
+      enabled: this._partial?.enabled ?? this.defaultEnabled,
       params,
     };
     return this._config;

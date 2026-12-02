@@ -47,6 +47,19 @@ rebalance:
   maxPositions: 8
   positionPct: 0.10          # topN 模式下单票占权益比例
 
+# ③-b 市场状态 → 启用策略集（v0.9.53 阶段一，接口预留；默认关闭，不改变现有行为）
+#     ★ 阶段零审计：路由层缺失 + 硬编码；此处先把规则外置，新增策略不必再改四处代码。
+#     ★ enabled=false 时 resolveRoute 返回 null，调用方完全沿用 config.enabled 逐项开关。
+#     ★ 本配置只是「将来怎么用」的骨架，不表示按状态切换能救回旧策略——阶段零实证旧策略逐年全负。
+routing:
+  enabled: false
+  unknownState: keep   # keep = 未命中规则时沿用当前 enabled；none = 全部停用
+  rules: []
+  # rules 示例（state 标签由调用方传入，本模块不自己判状态）：
+  #   - state: trend
+  #     enabled: [maBullish]
+  #     note: 趋势态示例（未启用，仅示范格式）
+
 # ④ 风控阈值（详细参数在 config/risk.yaml，这里只放引用 + 关键覆盖值）
 risk:
   configPath: config/risk.yaml

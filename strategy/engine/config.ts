@@ -1,6 +1,7 @@
-import type { Signal } from '../../src/shared/types/signal';
+import type { Signal, StrategyId } from '../../src/shared/types/signal';
 import type { ParamValue } from '../../src/shared/types/strategy';
 import { loadYamlFile, safeNum } from './yaml';
+import type { RoutingConfig } from '../routing';
 
 /**
  * 策略资产化配置（实现 4）：把「股票池 / 因子权重 / 调仓频率 / 风控阈值 / 成本假设」
@@ -31,6 +32,8 @@ export interface StrategySpec {
     maxPositions: number;
     positionPct: number;
   };
+  /** v0.9.53：市场状态路由（默认关闭，不改变现有 enabled 行为） */
+  routing: RoutingConfig;
   risk: {
     configPath: string;
     maxSinglePct: number;
@@ -59,6 +62,7 @@ export const DEFAULT_STRATEGY_SPEC: StrategySpec = {
     weights: { trend: 0.2, volume: 0.15, fund: 0.1, sector: 0.05, pattern: 0.2, volatility: 0.15, strength: 0.15 },
   },
   rebalance: { frequency: 'daily', selectionMode: 'topN', maxPositions: 8, positionPct: 0.1 },
+  routing: { enabled: false, unknownState: 'keep', rules: [] },
   risk: { configPath: 'config/risk.yaml', maxSinglePct: 0.3, maxDrawdownLiquidatePct: 0.15, stopLossPct: 0.05 },
   cost: {
     initialCapital: 100000, commissionRate: 0.00025, minCommission: 5, stampTaxRate: 0.001,
@@ -74,7 +78,7 @@ function mergeSpec(raw: unknown, base: StrategySpec): StrategySpec {
   const m = (k: string): Record<string, unknown> =>
     (o[k] && typeof o[k] === 'object' && !Array.isArray(o[k]) ? o[k] : {}) as Record<string, unknown>;
   const s = m('strategy'), u = m('universe'), f = m('factors'), r = m('rebalance');
-  const rk = m('risk'), c = m('cost'), b = m('backtest'), e = m('experiment');
+  const rt = m('routing'), rk = m('risk'), c = m('cost'), b = m('backtest'), e = m('experiment');
   const br = (b.range && typeof b.range === 'object' ? b.range : {}) as Record<string, unknown>;
   const w = (f.weights && typeof f.weights === 'object' ? f.weights : {}) as Record<string, unknown>;
   return {
@@ -104,6 +108,22 @@ function mergeSpec(raw: unknown, base: StrategySpec): StrategySpec {
       selectionMode: r.selectionMode === 'firstCome' ? 'firstCome' : 'topN',
       maxPositions: Math.round(safeNum(r.maxPositions, base.rebalance.maxPositions, 1, 1000)),
       positionPct: safeNum(r.positionPct, base.rebalance.positionPct),
+    },
+    routing: {
+      enabled: rt.enabled === true,
+      unknownState: rt.unknownState === 'none' ? 'none' : 'keep',
+      rules: Array.isArray(rt.rules)
+        ? rt.rules.flatMap((x): RoutingConfig['rules'] => {
+            if (!x || typeof x !== 'object') return [];
+            const y = x as Record<string, unknown>;
+            if (typeof y.state !== 'string' || !Array.isArray(y.enabled)) return [];
+            return [{
+              state: y.state,
+              enabled: y.enabled.filter((z): z is StrategyId => typeof z === 'string'),
+              ...(typeof y.note === 'string' ? { note: y.note } : {}),
+            }];
+          })
+        : [],
     },
     risk: {
       configPath: String(rk.configPath ?? base.risk.configPath),

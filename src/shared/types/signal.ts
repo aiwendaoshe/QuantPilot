@@ -11,7 +11,8 @@ export type StrategyId =
   | 'nShapeReversal'
   | 'turtleBreakout'
   | 'maVolume'
-  | 'uptrendLimitDown';
+  | 'uptrendLimitDown'
+  | 'shortTermReversal';
 
 /** 选股信号 */
 export interface Signal {
