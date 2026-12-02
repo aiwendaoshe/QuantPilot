@@ -730,6 +730,8 @@ export interface IpcRequestMap {
   'scheduler:get': void;
   'scheduler:set': { config: SchedulerConfig };
   'app:info': void;
+  /** v0.9.52：请求主进程弹出独立模态关于窗（不跳路由，点确定不关主窗） */
+  'app:about': void;
   /**
    * 关于窗：渲染层把「内容实测高度」上报给主进程，主进程据此 setContentSize。
    *
@@ -1060,6 +1062,7 @@ export interface IpcResponseMap {
   'scheduler:get': SchedulerConfig;
   'scheduler:set': { ok: boolean };
   'app:info': AppInfo;
+  'app:about': void;
   'window:fitContent': void;
   'watch:list': WatchlistRow[];
   'watch:upsert': { ok: boolean; error?: string | null };

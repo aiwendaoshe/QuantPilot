@@ -113,7 +113,8 @@ export function openAboutWindow(parent?: BrowserWindow | null): void {
     minWidth: 470,
     // 不再用 320 硬撑：内容变短时窗口要能跟着缩回去
     minHeight: 240,
-    backgroundColor: '#0b0f17',
+    // v0.9.52：仿 Windows 原生关于对话框的白底风格，加载首帧前不闪深色
+    backgroundColor: '#ffffff',
     title: '关于 QuantPilot',
     show: false,
     autoHideMenuBar: true,

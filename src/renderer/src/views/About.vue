@@ -11,7 +11,7 @@ const year = new Date().getFullYear();
 const rootEl = ref<HTMLElement | null>(null);
 
 /**
- * 版本行：严格对齐参考图的「版本 / Electron / Chrome / Node.js」四行，
+ * 版本行：对齐参考图的「版本 / Electron / Chrome / Node.js」四行，
  * 外加本项目的 Vue（渲染层框架，主进程 process.versions 里没有，从 vue 包直接读）。
  */
 const rows = computed(() => [
@@ -22,6 +22,10 @@ const rows = computed(() => [
   { label: 'Vue:', value: vueVersion },
 ]);
 
+/**
+ * v0.9.52：本页只存在于独立模态关于窗里，window.close() 关的是关于窗本身，
+ * 不再是「主窗跳 /about 路由后把主窗关掉」（那是老 bug 的根因）。
+ */
 function close(): void {
   window.close();
 }
@@ -36,10 +40,7 @@ let rafId = 0;
 
 /**
  * 把「内容真实高度」上报给主进程，由它 setContentSize 把窗口调到刚好放下。
- *
- * 为什么不靠 CSS 自适应：窗口尺寸只有主进程能改。硬编码高度在换字体/DPI 时
- * 一定会溢出（→ 滚动条）或留白，所以高度必须**实测回传**。
- * rAF 合并：ResizeObserver 和字体加载可能一帧内触发多次，避免重复 IPC。
+ * 硬编码高度在换字体/DPI 时一定会溢出或留白，所以高度必须实测回传。
  */
 function reportHeight(): void {
   if (rafId) cancelAnimationFrame(rafId);
@@ -55,11 +56,9 @@ function reportHeight(): void {
 onMounted(async () => {
   window.addEventListener('keydown', onKey);
 
-  // ① 先量一次（此刻版本行还是「…」占位，但行数已定，高度基本不差）
   await nextTick();
   reportHeight();
 
-  // ② 内容尺寸任何变化都重报：系统缩放、字体回退、免责声明换行都会改变高度
   if (rootEl.value && typeof ResizeObserver !== 'undefined') {
     ro = new ResizeObserver(() => reportHeight());
     ro.observe(rootEl.value);
@@ -71,7 +70,6 @@ onMounted(async () => {
     err.value = e instanceof Error ? e.message : String(e);
   }
 
-  // ③ 版本号落到真实值、字体加载完成后各补一次，确保窗口不多不少
   await nextTick();
   reportHeight();
   void document.fonts?.ready.then(reportHeight);
@@ -87,88 +85,199 @@ onUnmounted(() => {
 
 <template>
   <!--
-    根节点刻意**不写 h-full**：它必须回到「内容高度」，scrollHeight 才是内容实需。
-    max-h-screen + overflow-y-auto 只是极小屏（主进程把高度钳到工作区 90%）时的兜底，
-    正常情况窗口高度由主进程按实测值撑开，永不出现滚动条。
+    v0.9.52：仿 Windows 原生「关于」对话框风格（白底 + 蓝色 i 图标 + 蓝色标题 + 版本行 +
+    右下确定按钮），在此基础上加公众号二维码与免责声明全文。
+    根节点刻意不写 h-full：scrollHeight 必须是内容实需，主进程据此 setContentSize。
   -->
   <div
     ref="rootEl"
     data-about-root
-    class="flex max-h-screen flex-col overflow-y-auto bg-panel text-gray-200"
+    class="about-native"
+    style="background: #fff; color: #1b1b1b"
   >
-    <!-- 主体：紧凑对话框版式（图标 + 名称 + 版本行 + 免责声明） -->
-    <div class="px-5 py-4">
-      <div class="flex items-start gap-3">
-        <svg width="40" height="40" viewBox="0 0 72 72" class="shrink-0 mt-0.5">
-          <rect x="6" y="6" width="60" height="60" rx="16" fill="#11161f" stroke="#f59e0b" stroke-width="2" />
-          <polyline
-            points="18,50 28,38 38,44 54,20"
-            fill="none"
-            stroke="#f59e0b"
-            stroke-width="3.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-          <circle cx="28" cy="38" r="3" fill="#ef4444" />
-          <circle cx="38" cy="44" r="3" fill="#ef4444" />
-          <circle cx="54" cy="20" r="3.5" fill="#f59e0b" />
-        </svg>
+    <div class="about-body">
+      <div class="about-head">
+        <!-- 蓝色圆形 i 图标（仿图2） -->
+        <span class="about-info-icon" aria-hidden="true">i</span>
 
-        <div class="min-w-0 flex-1">
-          <div class="text-lg font-bold leading-tight text-accent">QuantPilot</div>
-          <p class="mt-0.5 text-[11px] text-gray-500">A 股短线选股引擎 · 本地离线计算</p>
+        <div class="about-head-main">
+          <div style="color: #0067c0; font-size: 18px; font-weight: 700; line-height: 1.25">QuantPilot</div>
+          <p style="margin: 2px 0 0; color: #6b7280; font-size: 11px">A 股短线选股引擎 · 本地离线计算 · 非投资建议</p>
 
           <!-- 版本行：label 定宽对齐，值超出不换行截断 -->
-          <dl class="mt-2.5 grid grid-cols-[62px_1fr] gap-x-2 gap-y-[3px] text-[11px] leading-snug">
+          <dl class="about-rows">
             <template v-for="r in rows" :key="r.label">
-              <dt class="text-gray-500">{{ r.label }}</dt>
-              <dd class="text-gray-300 truncate">{{ r.value }}</dd>
+              <dt>{{ r.label }}</dt>
+              <dd>{{ r.value }}</dd>
             </template>
           </dl>
         </div>
 
-        <!--
-          右上角：公众号二维码（主子指定）。
-          alt/figcaption 统一用「AI问道社」——alt 是给读屏与图片加载失败兜底的文案。
-          图片本体是白底黑块（JPG 无透明通道），与深色面板叠加时用圆角 + 细描边收边，
-          避免一块纯白方块显得突兀。
-        -->
-        <figure class="flex shrink-0 flex-col items-center">
+        <!-- 右上角：公众号二维码（主子指定，原生对话框基础上新增） -->
+        <figure class="about-qr">
           <img
             :src="qrUrl"
             alt="AI问道社 公众号二维码"
-            width="84"
-            height="84"
+            width="82"
+            height="82"
             draggable="false"
-            class="h-[84px] w-[84px] rounded-md ring-1 ring-white/15"
           />
-          <figcaption class="mt-1 text-[10px] leading-none text-gray-500">AI问道社</figcaption>
+          <figcaption>AI问道社</figcaption>
         </figure>
       </div>
 
-      <!-- 免责声明（主子硬要求：务必保留全文） -->
-      <div class="mt-3.5 rounded-lg border border-warn/40 bg-warn/5 px-3 py-2.5">
-        <div class="text-[11px] font-semibold text-warn">免责声明</div>
-        <p class="mt-1 text-[11px] leading-[1.7] text-gray-400">
+      <!-- 免责声明（主子硬要求：务必保留全文；原生对话框基础上新增） -->
+      <div class="about-disclaimer">
+        <div class="about-disclaimer-title">免责声明</div>
+        <p>
           本软件为个人技术演示与量化研究工具，所有选股信号、评分与回测结果均由本地算法生成，
-          <span class="text-gray-300">不构成任何投资建议或买卖要约</span>。股市有风险，据此操作，风险自担。
+          <b>不构成任何投资建议或买卖要约</b>。股市有风险，据此操作，风险自担。
         </p>
       </div>
 
-      <p v-if="err" class="mt-2.5 text-[11px] text-bear">读取应用信息失败：{{ err }}</p>
+      <p v-if="err" class="about-err">读取应用信息失败：{{ err }}</p>
     </div>
 
-    <!-- 底栏：左版权（极简一行，不占额外高度）+ 右「确定」 -->
-    <div class="flex shrink-0 items-center justify-between gap-3 border-t border-edge px-5 py-2.5">
-      <span class="text-[11px] text-gray-600">© {{ year }} AI问道社</span>
-      <button
-        type="button"
-        class="min-w-[76px] rounded border border-edge bg-panel2 px-4 py-1 text-xs text-gray-200 outline-none transition-colors hover:border-accent/60 hover:text-accent focus:border-accent focus:ring-1 focus:ring-accent/40"
-        autofocus
-        @click="close"
-      >
-        确定
-      </button>
+    <!-- 底栏：左版权 + 右「确定」（仿原生按钮：浅灰底、细边框、蓝色聚焦环） -->
+    <div class="about-footer">
+      <span class="about-copyright">© {{ year }} AI问道社</span>
+      <button type="button" class="about-ok" autofocus @click="close">确定</button>
     </div>
   </div>
 </template>
+
+<style scoped>
+.about-native {
+  box-sizing: border-box;
+  font-family: 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+  font-size: 12px;
+  max-height: 100vh;
+  overflow-y: auto;
+}
+.about-body {
+  padding: 16px 18px 12px;
+}
+.about-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.about-info-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  margin-top: 1px;
+  border-radius: 50%;
+  background: #0067c0;
+  color: #fff;
+  font-family: Georgia, 'Times New Roman', serif;
+  font-size: 22px;
+  font-style: italic;
+  font-weight: 700;
+  line-height: 1;
+}
+.about-head-main {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.about-rows {
+  display: grid;
+  grid-template-columns: 62px 1fr;
+  gap: 2px 8px;
+  margin: 9px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+}
+.about-rows dt {
+  color: #4b5563;
+}
+.about-rows dd {
+  margin: 0;
+  color: #1b1b1b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.about-qr {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 0;
+}
+.about-qr img {
+  width: 82px;
+  height: 82px;
+  display: block;
+  border: 1px solid #d1d5db;
+  border-radius: 4px;
+  background: #fff;
+}
+.about-qr figcaption {
+  margin-top: 3px;
+  color: #6b7280;
+  font-size: 10px;
+  line-height: 1;
+}
+.about-disclaimer {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid #fcd34d;
+  border-radius: 5px;
+  background: #fffbeb;
+}
+.about-disclaimer-title {
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 700;
+}
+.about-disclaimer p {
+  margin: 3px 0 0;
+  color: #4b5563;
+  font-size: 11px;
+  line-height: 1.65;
+}
+.about-disclaimer b {
+  color: #1b1b1b;
+}
+.about-err {
+  margin: 8px 0 0;
+  color: #dc2626;
+  font-size: 11px;
+}
+.about-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px 10px;
+  border-top: 1px solid #e5e7eb;
+}
+.about-copyright {
+  color: #9ca3af;
+  font-size: 11px;
+}
+.about-ok {
+  min-width: 78px;
+  padding: 4px 14px;
+  border: 1px solid #7a7a7a;
+  border-radius: 2px;
+  background: linear-gradient(#fff, #f0f0f0);
+  color: #1b1b1b;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  outline: none;
+}
+.about-ok:hover {
+  background: linear-gradient(#f8f8f8, #e6e6e6);
+  border-color: #0067c0;
+}
+.about-ok:focus {
+  outline: 2px solid #0067c0;
+  outline-offset: 1px;
+}
+</style>

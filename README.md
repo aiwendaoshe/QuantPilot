@@ -10,8 +10,9 @@
 
 > 想参与开发？见 [CONTRIBUTING.md](CONTRIBUTING.md)；构建与发版由 GitHub Actions 自动完成——给仓库打 `v*` tag 即自动构建并发布 Release 安装包。
 
-> 当前版本：**v0.9.51 · paper 每日自动建单接入 RMS/OMS 版**（闭合 v0.9.50「有条件具备」的最后一条写入路径：① 每日收盘自动建单 `paperDailyService` 复用 v0.9.50 的**同一套** RMS / OMS / SimBroker 会话，不另建第二本账；② 买单先过旧 `gateBuy` 再过新 `RiskManager.check`，按「paper 参数 ∩ YAML」取严（YAML 单票 30% → 实际 10%、持仓 8 → 6），保留在途挂单同口径，回撤清仓 / 单日熔断真拒绝、超额缩量；③ 结算事件、退出卖单、买入建单三处旁路同步 OMS 事件流水，DB 台账仍是主账（带 fee 与历史业务时刻），仿真接口拒收则撤销刚写的 DB 单不留孤儿；④ 历史补跑用短窗口时间戳覆盖，OMS 事件落业务日收盘时刻，窗口结束立刻清空不污染 UI 路径；⑤ 接入前的历史 DB 单写 WARN 并汇总进 notes，不伪造轨迹。**专项冒烟 22/22**（14 真联动 + 8 源码锚点）+ 引擎 36/36 + UI 桥接 19/19 + 六套回归 541 项 + 附加 19 项全过，typecheck / lint / build 全 0，六项动态作弊检测数值与 v0.9.50 逐字一致。**残余**：v0.9.51 前历史单无 OMS 映射、SimBroker 未接真实柜台、回测撮合未动、新引擎尚无 UI 展示。全程 paper，不连券商、不动真实资金、不构成投资建议。）
+> 当前版本：**v0.9.52 · 关于对话框原生化 + 审计加固 Skill 版**（① 顶部「非投资建议」按钮不再跳 `/about` 路由（点确定会把主窗关掉的老 bug），改为经新 IPC `app:about` 弹**独立模态关于窗**：仿 Windows 原生对话框白底/蓝色 i 图标/蓝色标题/版本行/右下确定按钮，并保留公众号二维码与免责声明全文；确定/Esc/Enter 只关关于窗、主窗不受影响；菜单 F1 与托盘入口共用同一窗。② 把前三阶段的静态审计/作弊检测/工程能力封装为 WorkBuddy Skill `quant-audit-and-guard`（四阶段 A/B/C/D 不可跳步 + 三条硬约束 + 四区块输出模板），落盘 `~/.workbuddy/skills/quant-audit-and-guard/SKILL.md`。**专项冒烟 18/18**（入口/IPC 四处登记/独立模态/二维码+免责声明/构建产物），typecheck/lint/build 全 0；回测与引擎代码一行未动。全程 paper/仿真，不构成投资建议。）
 >
+> 历史版本：**v0.9.51 · paper 每日自动建单接入 RMS/OMS 版**（闭合最后一条 DB 写入路径；专项冒烟 22/22，六项作弊检测数值与 v0.9.50 逐字一致。详见 `docs/PAPER_DAILY_ENGINE_INTEGRATION_2026-12-02.md`。）
 > 历史版本：**v0.9.50 · UI 主下单接入 RMS/OMS 版**（`orderService.create` 主下单路径统一经 `RiskManager.check`，采纳 YAML 按「YAML ∩ UI 上限」取严，绝不把 UI 默认 10% 静默放宽到 30%；`advance` 同步 OMS 事件流水；新增只读查询 `order:engineTrace` / `order:engineReconcile`；冒烟 19/19。详见 `docs/UI_ORDER_ENGINE_INTEGRATION_2026-12-02.md`。）
 > 历史版本：**v0.9.49 · 四项工程能力补全版**（基于阶段一静态审计 + 阶段二动态作弊检测的发现，补全 ① **前置风控闸门 RMS**：独立 `RiskManager` 类，订单发送前执行，四条必配规则（单票 30% / 总仓位 / 单日亏损熔断 / 最大回撤清仓 15%）+ 单笔止损 5%，参数从独立 `config/risk.yaml` 加载，所有决策（通过/拒绝 + 原因 + 订单摘要）写独立 JSONL 审计日志；② **OMS 最小闭环**：`Submitted→Accepted→PartiallyFilled→Filled/Cancelled/Rejected`，每次状态变更事件驱动 `on_order`/`on_trade` 落盘可查询，重启/断连后**按订单 ID 与仿真接口对账**，能识别「本地已成交但远端未成交」及其反向，附真实跑出的完整状态轨迹样例 `docs/examples/oms-order-trace.jsonl`；③ **回测-实盘一致性层**：抽取纯函数 `generate_signals(data)` 与 `signals_to_orders(signals, portfolio_state, risk_manager)`，回测与仿真共用，8 个模式适配点全部集中在 `strategy/engine/adapters.ts`（策略逻辑零 `mode` 分支），`runBacktest` 信号段已改为调用 `generate_signals` 并显式传 `rankScoreOf`，**净值/计数与 v0.9.48 一字不差**；④ **策略资产化**：一份 `config/strategy.yaml` 覆盖股票池/因子权重/调仓频率/风控阈值/成本假设，每次运行写入 `data/engine-runs/{策略名}-v{版本号}-{时间戳}/`（配置快照 + 净值曲线 + 绩效指标 + 成交明细 + 审计流水 + manifest），无 MLflow → 文件系统 `experiments.jsonl` 实验追踪。未接 AKQuant/掘金/QMT，按用户要求**只接仿真/纸面模式、不碰真实资金**。**冒烟 36 项全过**（生产库 12 只真实股票 / 177 交易日，真实 MaBullish 逐日 60 天两模式信号输出逐字节一致、累计命中 22 次）；**541 项历史回归 + 附加 19 项 + typecheck / lint 全 0**；六项动态作弊检测数值与 v0.9.48 完全一致（PASS4/WARN2/FAIL0、`pause=false`）。另修打包级真问题：`js-yaml` 原是 dev 间接依赖、打包版会缺模块 → 正式声明为 production 依赖；`config/**` 纳入 electron-builder files。**「是否具备进入可审计封装阶段」判断：有条件具备（CONDITIONAL GO）** —— 四项能力本身已闭环可复现、可追溯、可核对；但现有 UI 主下单路径尚未切到新 RMS/OMS，不能宣布「全应用全链路可审计」。详见 `docs/ENGINE_CAPABILITIES_2026-12-02.md`。**全部 paper，不连券商、不动真实资金、不构成投资建议。**）
 >
@@ -58,7 +59,7 @@ npm run dist:win   # 产物位于 release/QuantPilot-Setup-<version>.exe
 
 > 数据说明：首次运行会从公开行情源（腾讯 / 新浪）拉取 A 股日 K 与名单，存于**本机 SQLite，不上传任何数据**。
 
-## 功能总览（v0.9.51）
+## 功能总览（v0.9.52）
 
 ### 行情数据层
 | 能力 | 说明 |

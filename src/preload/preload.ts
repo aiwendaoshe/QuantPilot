@@ -20,6 +20,10 @@ const api = {
   getAppInfo(): Promise<AppInfo> {
     return ipcRenderer.invoke(IPC.APP_INFO);
   },
+  /** v0.9.52：弹出原生风格「关于」模态对话框（不跳路由） */
+  openAbout(): Promise<void> {
+    return ipcRenderer.invoke(IPC.APP_ABOUT);
+  },
   /**
    * 上报「内容实测高度」，主进程据此把窗口调到刚好放下（去滚动条）。
    * 仅关于窗生效：主进程会校验 sender，主窗口调用一律忽略。

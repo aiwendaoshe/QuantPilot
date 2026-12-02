@@ -20,7 +20,7 @@ import { financialService } from '../services/financialService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
-import { fitAboutWindow } from '../about';
+import { fitAboutWindow, openAboutWindow } from '../about';
 import { IPC, IPC_EVENT } from '@shared/constants/channels';
 
 type Handler<C extends IpcChannel> = (
@@ -96,6 +96,11 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   'scheduler:get': () => schedulerService.getConfig(),
   'scheduler:set': (_e, req) => schedulerService.setConfig(req.config),
   'app:info': () => getAppInfo(),
+  // v0.9.52：渲染层按钮 → 主进程弹独立模态关于窗；用 sender 反查主窗作 parent，
+  // 保证「确定」只关关于窗，绝不误关主窗（修复 RouterLink 跳转 + window.close() 关主窗的老 bug）。
+  [IPC.APP_ABOUT]: (e) => {
+    openAboutWindow(BrowserWindow.fromWebContents(e.sender));
+  },
   // 关于窗把「内容实测高度」报上来，主进程据此把窗口调到刚好放下（去滚动条的正解）。
   // 只认关于窗的 sender，主窗口误调一律忽略（内部已校验 webContents.id）。
   [IPC.FIT_WINDOW]: (e, req) => {

@@ -14,6 +14,11 @@ let offNavigate: (() => void) | null = null;
 /** 关于页（模态窗口内）独占整窗：不渲染侧栏与顶部状态栏，只显示内容本身 */
 const fullscreen = computed(() => Boolean(route.meta.fullscreen));
 
+/** v0.9.52：「非投资建议」按钮弹原生风格关于对话框（不再跳路由把主窗关掉） */
+function openAbout(): void {
+  void window.quantApi.openAbout();
+}
+
 /** 侧栏折叠状态持久化（专业终端常见习惯，用户偏好跨会话保留） */
 const SIDEBAR_KEY = 'qp.sidebarCollapsed';
 const collapsed = ref(window.localStorage.getItem(SIDEBAR_KEY) === '1');
@@ -192,14 +197,15 @@ onUnmounted(() => offNavigate?.());
                 <span class="w-1.5 h-1.5 rounded-full bg-accent inline-block animate-pulse" />
                 {{ busyLabel }}
               </div>
-              <RouterLink
-                to="/about"
+              <button
+                type="button"
                 title="关于 / 免责声明"
                 class="status-chip text-gray-500 hover:text-accent hover:border-accent/40 transition-colors"
+                @click="openAbout"
               >
                 <AppIcon name="shield" :size="13" />
                 <span class="hidden xl:inline">非投资建议</span>
-              </RouterLink>
+              </button>
             </div>
           </header>
 

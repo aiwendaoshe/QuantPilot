@@ -116,6 +116,8 @@ export const IPC = {
   SET_SOURCE_PREFERENCE: 'data:setSourcePreference',
   SET_PULL_ENGINE: 'data:setPullEngine',
   APP_INFO: 'app:info',
+  /** v0.9.52：渲染层「非投资建议」按钮 → 主进程弹独立模态关于窗（原生风格） */
+  APP_ABOUT: 'app:about',
   /** 关于窗：渲染层实测内容高度 → 主进程按需调整窗口尺寸（去滚动条的正解） */
   FIT_WINDOW: 'window:fitContent',
   /** M4 自选股 */

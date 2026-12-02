@@ -20,6 +20,8 @@ export interface QuantApi {
   onPullProgress(cb: (p: PullProgress) => void): () => void;
   /** 应用版本 / 版权信息（关于页） */
   getAppInfo(): Promise<AppInfo>;
+  /** v0.9.52：弹出原生风格「关于」模态对话框（不跳路由） */
+  openAbout(): Promise<void>;
   /** 关于窗上报内容实测高度，主进程据此把窗口调到刚好放下（仅关于窗生效） */
   fitWindowHeight(height: number): Promise<void>;
   /** 订阅主进程路由跳转（托盘菜单 / 应用菜单），返回取消订阅函数 */
