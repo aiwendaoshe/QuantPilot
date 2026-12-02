@@ -180,6 +180,12 @@ export interface BacktestResult {
   liquidityBlockedSells?: number;
   /** v0.9.45：非整理期因连续跌停缩量只能部分卖出的次数 */
   liquidityPartialSells?: number;
+  /**
+   * v0.9.48：收盘后决策的强平（holdTimeout / endOfRange / endOfData）改用 T 日开盘价成交后，
+   * 因开盘价缺失/非正而**退化用收盘价结算**的笔数。0 = 本次全部按可实盘复现的开盘价成交；
+   * > 0 = 数据异常边界，notes 会如实披露，不静默当正常成交。
+   */
+  exitOpenFallbacks?: number;
   /** v0.9.39：实际使用的选择模式（firstCome = 历史口径，不可实盘复现） */
   selectionMode: 'firstCome' | 'topN';
   /** v0.9.39：本次实际生效的风控上限（原样回传，供 UI 显示） */

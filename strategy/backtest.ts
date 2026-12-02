@@ -257,6 +257,11 @@ export function runBacktest(
   let delistForcedExits = 0;
   /** 被迫清算的股数合计 */
   let delistTrappedQty = 0;
+  /**
+   * v0.9.48：开盘价缺失/非正时退化用收盘价结算的笔数。
+   * 这是**数据异常边界**，必须如实计数并写进 notes，不静默把「退化」当正常开放价成交。
+   */
+  let exitOpenFallbacks = 0;
 
   /* ---------- v0.9.40 回测内部订单台账 ---------- */
   const emitOrders = options.emitOrders !== false;
@@ -438,6 +443,33 @@ export function runBacktest(
    */
   const forcedExitPrice = (bm: DailyBar): number =>
     Math.max(0.01, bm.close * (1 - options.slippage) * delistRecoveryRate);
+
+  /**
+   * v0.9.48（阶段二测试 4 WARN 的诚实性修复）：可实盘复现的**收盘后决策退出价**。
+   *
+   * 原实现 holdTimeout / endOfRange / endOfData 一律按 `bm.close`（T 日收盘价）成交：
+   * 「持有到期 / 区间末日 / 数据末根」都是**收盘后**才判定、却按那个收盘价记账 ——
+   * 收盘前根本不知道收盘价，属不可实盘复现的理想假设（阶段一 B3、阶段二测试 4 点名）。
+   *
+   * 改为 `bm.open`（T 日开盘价）的依据：
+   *  · 三者的触发条件分别是「持有天数到期」「回测区间末日」「个股数据末根」，
+   *    全部由交易日历 / 数据边界决定，在 T 日**开盘前即已知**，不依赖任何 T 日盘中或收盘信息；
+   *  · 开盘价在开盘瞬间可知，按它挂单成交做得到，与买入腿「T+1 开盘」、
+   *    止损「min(open, 止损价)」、跌停顺延重试「open」同属一类可复现口径；
+   *  · 相比「延迟到 T+1 开盘」方案，不需要新增延迟队列、不改持仓跨日状态、
+   *    不与次日止损/止盈优先级冲突；且**末根也有开盘价**，「无次日 bar」的退化边界不存在。
+   *
+   * ⚠️ 残余边界（如实披露，不伪装成真实策略卖出）：endOfData / endOfRange 的末根平仓是
+   *    回测数据边界的**记账动作**，隐含「提前知道这是最后一根 K 线」这一无法消除的回测近似；
+   *    delistForced 仍按 forcedExitPrice（最后收盘价 × 残值率）记账，口径不同、不动。
+   *
+   * qfq 极端价 / 开盘价缺失时退化为收盘价并计数（没有开盘价就不编数字）。
+   */
+  const exitOpenPrice = (bm: DailyBar): number => {
+    const usable = Number.isFinite(bm.open) && bm.open > 0;
+    if (!usable) exitOpenFallbacks += 1;
+    return (usable ? bm.open : bm.close) * (1 - options.slippage);
+  };
 
   /**
    * 平仓结算（含印花税 + 最低佣金 + netPnl 口径），支持**部分成交**。
@@ -658,10 +690,11 @@ export function runBacktest(
       let reason: ExitReason | '' = '';
 
       if (date === lastBarDate.get(code)) {
-        exitPrice = bm.close * (1 - options.slippage);
+        // v0.9.48：末根平仓改 T 日开盘价（数据末根是开盘前已知的日历/数据事实，不是收盘后才知道的收盘价）
+        exitPrice = exitOpenPrice(bm);
         reason = 'endOfData';
       } else if (date === lastRangeDate && range) {
-        exitPrice = bm.close * (1 - options.slippage);
+        exitPrice = exitOpenPrice(bm);
         reason = 'endOfRange';
       } else if (bm.low <= stopPrice) {
         // 止损额外滑点：跳空低开取 open（保守），否则理想止损价再打折
@@ -673,7 +706,7 @@ export function runBacktest(
         exitPrice = Math.max(bm.open, tpPrice) * (1 + options.slippage);
         reason = 'takeProfit';
       } else if (idxOf(date) - idxOf(pos.entryDate) >= holdDays) {
-        exitPrice = bm.close * (1 - options.slippage);
+        exitPrice = exitOpenPrice(bm);
         reason = 'holdTimeout';
       }
 
@@ -811,12 +844,13 @@ export function runBacktest(
     }
   }
 
-  // 区间结束时若仍有持仓（range 的末根与个股末根不一致的边界），按收盘强平并写 Trade
+  // 区间结束时若仍有持仓（range 的末根与个股末根不一致的边界），按**开盘价**强平并写 Trade
+  // v0.9.48：与 2a 的 endOfRange 同口径，不再用收盘后才知道的收盘价。
   if (range && lastRangeDate) {
     for (const [code, pos] of [...positions]) {
       const bm = barByDate.get(code)?.get(lastRangeDate);
       if (bm && bm.close > 0) {
-        closePosition(code, pos, lastRangeDate, bm.close * (1 - options.slippage), 'endOfRange');
+        closePosition(code, pos, lastRangeDate, exitOpenPrice(bm), 'endOfRange');
       }
     }
   }
@@ -832,7 +866,7 @@ export function runBacktest(
         delistForcedExits++;
         delistTrappedQty += pos.qty;
       }
-      settleExit(code, pos, last, forced ? forcedExitPrice(bm) : bm.close * (1 - options.slippage), pos.qty, forced ? 'delistForced' : 'endOfData');
+      settleExit(code, pos, last, forced ? forcedExitPrice(bm) : exitOpenPrice(bm), pos.qty, forced ? 'delistForced' : 'endOfData');
     } else {
       // 连一根可用收盘价都没有 → 无法结算。如实记入台账问题，不让账悄悄不平。
       ledgerIssues.push(`持仓 ${code} 无可用收盘价，未能结算 ${pos.qty} 股（账实不符，需检查数据完整性）`);
@@ -848,7 +882,7 @@ export function runBacktest(
     {
       unfillableBuys, blockedSells, signalsGenerated, riskBlockedBuys, capacityCapped, capacityUnknown,
       delistBuyBlocked, delistBlockedSells, delistPartialSells, delistForcedExits, delistTrappedQty,
-      liquidityBlockedSells, liquidityPartialSells,
+      liquidityBlockedSells, liquidityPartialSells, exitOpenFallbacks,
     },
     {
       selectionMode, riskLimits, positionPct, maxPositions, maxVolumePct,
@@ -942,6 +976,8 @@ interface Counters {
   /* v0.9.45 恐慌缩量（非整理期的连续跌停） */
   liquidityBlockedSells: number;
   liquidityPartialSells: number;
+  /** v0.9.48：开盘价缺失/非正，退化用收盘价结算的笔数（数据异常边界，如实计数） */
+  exitOpenFallbacks: number;
 }
 
 interface ModeInfo {
@@ -1035,10 +1071,17 @@ function buildResult(
         + '夹在 [0.5, 3] 之间；σ 按「上一交易日」取（开盘前已知，不用当日收盘），样本不足按 1.0 不施加'
       : '（冲击成本已关闭，波动率项随之不生效）',
     '止损价为日线理想成交假设（已加额外滑点惩罚）；qfq 前复权序列随除权重绘，历史绝对价位非当时实盘价',
-    // v0.9.46（阶段二动态作弊检测测试 4 WARN 的如实披露）：不静默把「收盘价成交」当真实成交。
-    '⚠️ 退出价口径（v0.9.46）：holdTimeout / endOfData / endOfRange 按 T 日**收盘价**成交，'
-      + '收盘前无法知道收盘价，属理想假设、不可实盘复现；止损/止盈按 T 日开盘与触发价的组合成交，'
-      + '同属盘中触发假设。买入腿为 T+1 开盘价，是本次回测里唯一实盘可复现的口径。',
+    // v0.9.48（阶段二动态作弊检测测试 4 WARN→PASS 的诚实性修复）：收盘后决策的强平不再用收盘价成交。
+    '退出价口径（v0.9.48）：holdTimeout / endOfData / endOfRange 由 T 日**收盘价**改为 T 日**开盘价**成交 —— '
+      + '「持有到期 / 区间末日 / 数据末根」均为开盘前已知的日历与数据边界事实，开盘价在开盘瞬间可知，'
+      + '不依赖任何 T 日盘中/收盘信息；与买入腿「T+1 开盘」、止损 min(open, 止损价)、跌停顺延「open」'
+      + '同属可实盘复现口径。收盘价成交（收盘前不可知）已从常规退出中消除。'
+      + '止损/止盈仍按 T 日开盘与触发价的组合成交，属盘中条件单假设（日线无法验证盘中触及与滑点）。',
+    '⚠️ 退出价残余边界（v0.9.48）：endOfData / endOfRange 的末根平仓是**回测数据边界的记账动作**，'
+      + '不是策略在实盘中会发出的卖出信号，隐含「提前知道这是最后一根 K 线」这一无法消除的回测近似；'
+      + '末根平仓仍不判跌停封板（数据结束无处顺延），属既有边界；'
+      + 'delistForced 被迫清算仍按「最后收盘价 × 残值回收率」虚拟记账（一字跌停卖不掉之后，口径不同、已有专门披露）。'
+      + `开盘价缺失/非正退化收盘价 ${c.exitOpenFallbacks} 笔（如实计数，不静默编数字）。`,
   ];
   if (m.selectionMode === 'topN') {
     notes.push(
@@ -1148,6 +1191,8 @@ function buildResult(
     delistCount: m.delistCount,
     liquidityBlockedSells: c.liquidityBlockedSells,
     liquidityPartialSells: c.liquidityPartialSells,
+    /** v0.9.48：开盘价缺失退化为收盘价的笔数（0 = 全部按可复现开盘价成交） */
+    exitOpenFallbacks: c.exitOpenFallbacks,
     selectionMode: m.selectionMode,
     riskLimits: m.riskLimits,
     configSnapshot: ctx?.configSnapshot,
