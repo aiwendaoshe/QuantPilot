@@ -66,6 +66,7 @@ export function riskManagerForUi(
   yaml: RiskManager,
   audit: AuditLog | undefined,
   limits: RiskLimits,
+  path = 'UI_ORDER_CREATE',
 ): RiskManager {
   const base: RiskConfig = yaml.config;
   const dailyFromUi = Number(limits.maxDailyLossPct);
@@ -89,8 +90,8 @@ export function riskManagerForUi(
     component: 'ENGINE',
     kind: 'ui.risk.effective-limits',
     decision: 'INFO',
-    reason: 'UI 主下单路径按「YAML 参数 ∩ UI 上限」取严，未因加载 YAML 放宽既有上限',
-    summary: { yaml: base, ui: limits, effective: rm.config },
+    reason: `${path} 按「YAML 参数 ∩ 调用方上限」取严，未因加载 YAML 放宽既有上限`,
+    summary: { path, yaml: base, ui: limits, effective: rm.config },
   });
   return rm;
 }

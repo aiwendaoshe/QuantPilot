@@ -3,6 +3,13 @@ import Store from 'electron-store';
 import { Notification } from 'electron';
 import { dataService } from './dataService';
 import { strategyService } from './strategyService';
+// v0.9.51：最后一条 DB 写入路径接入 v0.9.50 已建好的同一套 RMS/OMS 会话（不另建第二本账）
+import {
+  dailyOrderEvent,
+  dailyOrderSubmitted,
+  dailyRiskCheck,
+} from './orderService';
+import { portfolioStateFromAccount } from '../../../strategy/engine/uiOrderBridge';
 import { persistRunLog } from './runLog';
 import { buildPaperAccount, applyEvent } from '../../../strategy/orderMachine';
 import { evaluateFill, limitPriceOf } from '../../../strategy/paperFill';
@@ -179,6 +186,50 @@ function limitsOf(params: PaperParams): RiskLimits {
 
 const OPEN_STATUS = new Set(['submitted', 'accepted', 'partiallyFilled']);
 
+/* ===================== v0.9.51：RMS / OMS 旁路同步辅助 ===================== */
+
+/** 权益快照一次读入并缓存；同一轮 backfill 多日复用，避免每天扫库 */
+let peakRowsCache: PaperEquityRow[] | null = null;
+
+/**
+ * 截至 tradeDate **之前**的纸面权益峰值。
+ * ★ 0 = 没有可用快照 → 最大回撤清仓规则「不判定」，不是「已判定通过」；
+ *   初始资金作为峰值起点，避免第一天就把初始入金当成回撤。
+ */
+function peakEquityBefore(tradeDate: string, capital: number): number {
+  try {
+    if (!peakRowsCache) peakRowsCache = dataService.paperEquitySeries(2000);
+    let peak = Number(capital) > 0 ? Number(capital) : 0;
+    for (const r of peakRowsCache) {
+      if (r.tradeDate >= tradeDate) break; // paperEquitySeries 升序
+      const eq = Number(r.equity);
+      if (Number.isFinite(eq) && eq > peak) peak = eq;
+    }
+    return Number.isFinite(peak) ? peak : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** 本轮没有 OMS 映射的 DB 事件数（接入前创建的历史单），如实汇总进 notes */
+let omsUnmappedCount = 0;
+
+/** DB 结算成功后旁路同步 OMS；DB 台账是主账（带 fee / 历史业务时刻），OMS 是第二本账 */
+function syncOmsEvent(
+  o: OrderRecord,
+  type: 'accept' | 'partialFill' | 'fill' | 'cancel' | 'reject',
+  qty: number,
+  price: number | null,
+  reason: string,
+  tradeDate: string,
+  at: string,
+): void {
+  const r = dailyOrderEvent({
+    dbOrderId: o.id, type, qty, price, reason, tradeDate, at,
+  });
+  if (!r.ok) omsUnmappedCount += 1;
+}
+
 /** 构建「每个持仓的最近买入日」映射（本项目不做加仓，所以它同时是持有起点） */
 function buildHoldDates(): Map<string, string> {
   const orders = dataService.orders();
@@ -328,6 +379,8 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
     }
   }
 
+  peakRowsCache = null;
+  omsUnmappedCount = 0;
   log.info(`[paperDaily] ${tradeDate} 开始（${trigger}${backfill ? '·补跑' : ''}）`);
 
   let filledBuysToday = new Set<string>();
@@ -460,6 +513,7 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
                 filledQty: r.core.filledQty,
                 avgFillPrice: r.core.avgFillPrice,
               });
+              syncOmsEvent(o, 'reject', 0, null, '现金不足被拒单', tradeDate, at);
             }
             settlements.push({
               orderId: o.id, code: o.code, name: o.name, side: o.side,
@@ -484,6 +538,7 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
                 filledQty: r.core.filledQty,
                 avgFillPrice: r.core.avgFillPrice,
               });
+              syncOmsEvent(o, 'reject', 0, null, '持仓不足被拒单', tradeDate, at);
             }
             settlements.push({
               orderId: o.id, code: o.code, name: o.name, side: o.side,
@@ -545,6 +600,7 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         filledQty: r.core.filledQty,
         avgFillPrice: r.core.avgFillPrice,
       });
+      syncOmsEvent(o, type, d.action === 'fill' ? d.qty : 0, d.action === 'fill' ? d.price : null, d.reason, tradeDate, at);
 
       settlements.push({
         orderId: o.id,
@@ -626,11 +682,30 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         at: atCloseOf(tradeDate),
         clientId,
       });
+      let sellOk = id > 0;
+      if (id > 0) {
+        // v0.9.51：退出卖单不经过买入预算闸门，但要留下 OMS 事件轨迹（与 UI 卖单同一口径）
+        const bridge = dailyOrderSubmitted({
+          dbOrderId: id, code: p.code, name, side: 'sell', qty: p.qty, refPrice: limit,
+          signalDate: tradeDate, tradeDate,
+          verdict: {
+            allowed: true, maxQty: p.qty, budget: limit * p.qty,
+            rule: 'sell-not-buy-gate',
+            reason: '卖单不经过买入预算闸门（gateBuy 只判买入），如实留痕',
+          },
+          at: atCloseOf(tradeDate),
+        });
+        if (!bridge.ok) {
+          dataService.orderDelete(id);
+          sellOk = false;
+          notes.push(`${p.code} 退出卖单 OMS 同步失败，已撤销 DB 单：${bridge.error}`);
+        }
+      }
       exitOrders.push({
         code: p.code,
         name,
-        ok: id > 0,
-        orderId: id,
+        ok: sellOk,
+        orderId: sellOk ? id : 0,
         qty: p.qty,
         price: limit,
         reason,
@@ -789,8 +864,32 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         continue;
       }
 
+      /* v0.9.51 第二道闸门（新引擎 RMS）：与 UI 主下单同口径 —— YAML 参数 ∩ paper 上限取严。
+         旧 gateBuy 保留为第一道，DB 行为与历史净值口径不变；这里只做前置拒绝 / 缩量。 */
+      const state = portfolioStateFromAccount(acc2, {
+        limits,
+        capital: params.initialCapital,
+        maxVolumePct: params.maxVolumePct,
+        priceByCode: { [code]: limit },
+        volumeByCode: { [code]: Number(bar.volume) || 0 },
+        dayStartEquity,
+        peakEquity: peakEquityBefore(tradeDate, params.initialCapital),
+        lotSize: LOT_SIZE,
+      });
+      // gateBuy 已把在途挂单算进 reserved*，RMS 必须同口径，否则两道闸门互相打架
+      state.positionValue += reservedValue;
+      state.positionCount += reservedCount;
+      const verdict = dailyRiskCheck({
+        code, refPrice: limit, requestedQty: gate.maxQty, state, limits,
+        signalDate: tradeDate, tradeDate, at: atCloseOf(tradeDate),
+      });
+      if (!verdict.allowed) {
+        push(false, 0, 0, limit, `RMS 拒绝建仓：${verdict.reason}`);
+        continue;
+      }
+
       const maxByCash = Math.floor(cashLeft / (limit * LOT_SIZE)) * LOT_SIZE;
-      const qty = Math.min(gate.maxQty, maxByCash);
+      const qty = Math.min(gate.maxQty, maxByCash, verdict.maxQty > 0 ? verdict.maxQty : Number.POSITIVE_INFINITY);
       if (qty < LOT_SIZE) {
         push(false, 0, 0, limit, `可用现金 ${cashLeft.toFixed(0)} 元买不起 1 手（限价 ${limit} × ${LOT_SIZE} 股）`);
         continue;
@@ -819,11 +918,22 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
         push(false, 0, 0, limit, '写入订单失败（数据库被占用？）');
         continue;
       }
+      const bridge = dailyOrderSubmitted({
+        dbOrderId: id, code, name, side: 'buy', qty, refPrice: limit,
+        signalDate: tradeDate, tradeDate, verdict,
+        stopLossPct: params.stopLossPct, at: atCloseOf(tradeDate),
+      });
+      if (!bridge.ok) {
+        // 与 UI 主下单同一口径：仿真接口拒收就撤掉刚写的 DB 单，绝不留「本地有单、发送端没有」的孤儿
+        dataService.orderDelete(id);
+        push(false, 0, 0, limit, `OMS 同步失败，已撤销 DB 单：${bridge.error}`);
+        continue;
+      }
       reservedValue += qty * limit;
       reservedCount += 1;
       cashLeft -= qty * limit;
       openBuyCodes.add(code);
-      push(true, id, qty, limit, `放行 ${qty} 股 @ ${limit}（次日结算）｜${gate.reason}`);
+      push(true, id, qty, limit, `放行 ${qty} 股 @ ${limit}（次日结算）｜gate.maxQty=${gate.maxQty}｜RMS=${verdict.rule}`);
     }
 
     /* ================= Step 4：记账（当日收盘快照） ================= */
@@ -831,6 +941,12 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
       notes.push(
         `建单前第二道拦截：${riskBlockedCandidates} 只候选因 ST/退市整理/财报口径被拒（选股层已拦一次，`
         + '这里是防「缓存里的旧口径结果」和「参数中途被改」的兜底）',
+      );
+    }
+    if (omsUnmappedCount > 0) {
+      notes.push(
+        `本轮有 ${omsUnmappedCount} 笔结算事件来自引擎接入前创建的历史订单：DB 台账照常记账，`
+        + 'OMS 无映射（未伪造轨迹），可在「引擎对账」的 dbUnmapped 中查到。',
       );
     }
     // ★ v0.9.45：财报未知必须如实写出来。「没排除」有两种完全不同的含义，

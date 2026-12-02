@@ -20,7 +20,7 @@ import {
   portfolioStateFromAccount,
   riskManagerForUi,
 } from '../../../strategy/engine/uiOrderBridge';
-import type { AuditEntry, RiskVerdict } from '../../../strategy/engine/types';
+import type { AuditEntry, PortfolioState, RiskVerdict } from '../../../strategy/engine/types';
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, DEFAULT_RISK_LIMITS, type RiskLimits } from '../../shared/riskGate';
 import { parseBrokerCsv, reconcileWithBroker, rangeOfFills } from '../../../strategy/brokerReconcile';
 import type {
@@ -57,6 +57,8 @@ import type {
 
 interface UiEngineSession {
   audit: AuditLog;
+  /** v0.9.51：原始 YAML 风控配置保留在会话里，paper 日常化按自身上限重新取严（不放宽） */
+  yamlRisk: RiskManager;
   risk: RiskManager;
   broker: SimBroker;
   oms: OrderManager;
@@ -111,7 +113,7 @@ function engine(): UiEngineSession {
     mode: 'simulation',
     summary: { configPath: yamlRisk.configPath, configSource: yamlRisk.source, restored, riskSource: risk.source },
   });
-  uiEngine = { audit, risk, broker, oms, byDbOrder: new Map(), snapshotFile };
+  uiEngine = { audit, yamlRisk, risk, broker, oms, byDbOrder: new Map(), snapshotFile };
   return uiEngine;
 }
 
@@ -633,6 +635,163 @@ function clearBrokerFills(): { ok: boolean; note: string } {
   dataService.brokerFillClear();
   log.info('[order] 券商流水已清空');
   return { ok: true, note: '已清空的只是导入的外部流水，本机 paper 台账一字未动。' };
+}
+
+/* ===================== v0.9.51：paper 日常化复用同一引擎会话 ===================== */
+
+/**
+ * ★ 为什么直接复用 orderService 的 engine()：
+ *   paper 每日自动建单是**最后一条 DB 写入路径**。若另建一个 AuditLog / SimBroker，
+ *   审计与仿真快照就会分裂成两本互不相干的账，engineReconcile 永远显示「没有漂移」——
+ *   那正是静态审计点名的假绿。这里只加薄适配函数，DB 台账写入仍留在 paperDailyService
+ *   （它带 fee 与历史业务时刻，不能改走 advance() 丢字段）。
+ */
+
+export interface DailyRiskCheckInput {
+  code: string;
+  refPrice: number;
+  requestedQty: number;
+  state: PortfolioState;
+  limits: RiskLimits;
+  signalDate: string;
+  tradeDate: string;
+  at?: string;
+}
+
+/** 每日自动建单的前置风控：与 UI 一样按「YAML ∩ paper 参数上限」取严，绝不静默放宽 */
+export function dailyRiskCheck(input: DailyRiskCheckInput): RiskVerdict {
+  const e = engine();
+  const limits = sanitizeRiskLimits(input.limits);
+  const risk = riskManagerForUi(e.yamlRisk, e.audit, limits, 'PAPER_DAILY_BUY');
+  if (input.at) e.audit.setAtOverride(input.at);
+  try {
+    return risk.check({
+      code: input.code,
+      side: 'buy',
+      refPrice: Number(input.refPrice),
+      requestedQty: Number(input.requestedQty),
+      state: input.state,
+      summary: {
+        path: 'PAPER_DAILY_BUY',
+        tradeDate: input.tradeDate,
+        signalDate: input.signalDate,
+        source: 'paperDaily',
+      },
+    });
+  } finally {
+    if (input.at) e.audit.clearAtOverride();
+  }
+}
+
+export interface DailyOrderSubmittedInput {
+  dbOrderId: number;
+  code: string;
+  name: string;
+  side: 'buy' | 'sell';
+  qty: number;
+  refPrice: number;
+  signalDate: string;
+  tradeDate: string;
+  verdict: RiskVerdict;
+  stopLossPct?: number;
+  at?: string;
+}
+
+/** DB 建单成功后同步 OMS：kind 沿用 ui.order.bridged，保证重启后 findOmsId 仍能反查 */
+export function dailyOrderSubmitted(input: DailyOrderSubmittedInput): {
+  ok: boolean; orderId: string; error: string | null;
+} {
+  const e = engine();
+  const draft = orderDraftFromUi({
+    code: input.code,
+    name: input.name,
+    side: input.side,
+    qty: Number(input.qty),
+    refPrice: Number(input.refPrice),
+    signalDate: input.signalDate,
+    verdict: input.verdict,
+    stopLossPct: Number(input.stopLossPct) || e.risk.stopLossPct,
+  });
+  if (input.at) e.audit.setAtOverride(input.at);
+  try {
+    const sub = e.oms.submit(draft);
+    if (!sub.accepted) {
+      e.audit.append({
+        component: 'ENGINE', kind: 'daily.order.rejected-by-broker', decision: 'REJECT',
+        reason: `仿真接口拒收：${sub.reason}`, mode: 'simulation',
+        summary: { dbOrderId: input.dbOrderId, tradeDate: input.tradeDate, code: input.code, qty: input.qty },
+      });
+      return { ok: false, orderId: '', error: sub.reason };
+    }
+    e.byDbOrder.set(input.dbOrderId, sub.orderId);
+    e.audit.append({
+      component: 'ENGINE', kind: 'ui.order.bridged', decision: 'INFO',
+      reason: 'paper 日常建单已接入 RMS 闸门 + OMS 事件流水（paper/仿真）',
+      orderId: sub.orderId, mode: 'simulation',
+      summary: {
+        dbOrderId: input.dbOrderId, code: input.code, side: input.side, qty: input.qty,
+        refPrice: input.refPrice, riskRule: input.verdict.rule,
+        source: 'paperDaily', path: input.side === 'buy' ? 'PAPER_DAILY_BUY' : 'PAPER_DAILY_EXIT',
+        tradeDate: input.tradeDate, signalDate: input.signalDate,
+      },
+    });
+    persistBroker(e);
+    return { ok: true, orderId: sub.orderId, error: null };
+  } finally {
+    if (input.at) e.audit.clearAtOverride();
+  }
+}
+
+export interface DailyOrderEventInput {
+  dbOrderId: number;
+  type: OrderEventType;
+  qty?: number;
+  price?: number | null;
+  reason?: string;
+  tradeDate: string;
+  at?: string;
+}
+
+/** DB 结算事件成功后同步 OMS；历史单无映射时如实 WARN，不伪造轨迹 */
+export function dailyOrderEvent(input: DailyOrderEventInput): { ok: boolean; error: string | null } {
+  const e = engine();
+  const omsId = findOmsId(e, Number(input.dbOrderId));
+  const action = omsActionOf(input.type);
+  if (!action) return { ok: true, error: null }; // accept 由 submit 自动产生，不重复同步
+  if (!omsId) {
+    e.audit.append({
+      component: 'ENGINE', kind: 'daily.oms.unmapped', decision: 'WARN',
+      reason: 'DB 订单没有 OMS 映射（引擎接入前创建），本次只记 DB 台账，不伪造引擎轨迹',
+      mode: 'simulation',
+      summary: { dbOrderId: input.dbOrderId, type: input.type, tradeDate: input.tradeDate },
+    });
+    return { ok: false, error: '无 OMS 映射（接入前创建）' };
+  }
+  if (input.at) e.audit.setAtOverride(input.at);
+  try {
+    const qty = Number(input.qty) || 0;
+    const price = Number(input.price) || 0;
+    const reason = String(input.reason ?? '');
+    let sr: { ok: boolean; error: string | null };
+    switch (action) {
+      case 'fill': sr = e.oms.fill(omsId, qty, price, reason || 'paper 日常结算（全部成交）'); break;
+      case 'partialFill': sr = e.oms.partialFill(omsId, qty, price, reason || 'paper 日常结算（部分成交）'); break;
+      case 'cancel': sr = e.oms.cancel(omsId, reason || 'paper 日常结算（撤单）'); break;
+      case 'reject': sr = e.oms.reject(omsId, reason || 'paper 日常结算（拒单）'); break;
+    }
+    if (!sr.ok) {
+      // 不回滚 DB：两本账的差异必须能被看见，静默回滚才是真危险
+      e.audit.append({
+        component: 'ENGINE', kind: 'daily.oms.sync-failed', decision: 'WARN',
+        reason: sr.error ?? 'OMS 同步失败', orderId: omsId, mode: 'simulation',
+        summary: { dbOrderId: input.dbOrderId, type: input.type, tradeDate: input.tradeDate },
+      });
+    }
+    persistBroker(e);
+    return sr;
+  } finally {
+    if (input.at) e.audit.clearAtOverride();
+  }
 }
 
 /* ===================== v0.9.50：可审计查询入口 ===================== */

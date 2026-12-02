@@ -34,6 +34,12 @@ export class AuditLog {
   private seq = 0;
   private readonly rows: AuditEntry[] = [];
   private badLines = 0;
+  /**
+   * v0.9.51：短窗口时间戳覆盖。paper 日常化按历史交易日补跑时，DB 事件时刻是业务日收盘，
+   * 而 OMS 内部 emit() 默认取「审计写入时刻」。同步期间覆盖为业务时刻，保证两本账的
+   * 时间证据一致；窗口结束后必须 clear，绝不允许泄漏到 UI 主下单路径。
+   */
+  private atOverride: string | null = null;
 
   constructor(dir: string, name = 'audit.jsonl', opts: { reset?: boolean; memoryOnly?: boolean } = {}) {
     this.memoryOnly = opts.memoryOnly === true;
@@ -68,7 +74,7 @@ export class AuditLog {
   append(input: Omit<AuditEntry, 'seq' | 'at'> & { at?: string }): AuditEntry {
     const entry: AuditEntry = {
       seq: ++this.seq,
-      at: input.at ?? new Date().toISOString(),
+      at: input.at ?? this.atOverride ?? new Date().toISOString(),
       component: input.component,
       kind: input.kind,
       decision: input.decision,
@@ -80,6 +86,18 @@ export class AuditLog {
     this.rows.push(entry);
     if (!this.memoryOnly) appendFileSync(this.file, `${JSON.stringify(entry)}\n`, 'utf8');
     return entry;
+  }
+
+  /**
+   * 仅在同步调用窗口内覆盖时间戳（历史补跑的 paper 日常化用业务日收盘时刻）。
+   * ★ 调用方必须 try/finally clearAtOverride()；JS 单线程且窗口内无 await，不会串到别的路径。
+   */
+  setAtOverride(at: string): void {
+    this.atOverride = at;
+  }
+
+  clearAtOverride(): void {
+    this.atOverride = null;
   }
 
   /** 可查询：按组件/事件/决策/订单号/时间过滤，默认按 seq 升序返回 */
