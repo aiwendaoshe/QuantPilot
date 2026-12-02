@@ -101,7 +101,15 @@
   - F 真实库结构不变量 10 条（含深物业A/浦发银行修正前后对照）
   - G 源码锚点 20 条、H 历史订单名称可回填 1 条、I 版本号 2 条
 - `typecheck` / `lint` / `build` 全 0
-- 全量回归：见文末结果（含历史遗留项，逐条注明是否为本次引入）
+- 全量回归：**41 套（`ls _smoke/verify-*.mjs` 实数）· 37 PASS / 4 FAIL**，4 个 FAIL 与 v0.9.59 基线**逐字一致**：
+  - `verify-journal-v0931`（3 条：旧锚点已迁 `journalFacts`）
+  - `verify-journal-v0932`（1 条：共享编排锚点）
+  - `verify-journal`（崩溃：`screeningSql is not a function`）
+  - `verify-ui-v0937`（6 条：导航分组写死 6 组 / 19 项 / `/guide` 未入侧栏）
+  - 本次改动文件清单里**不含** `navigation.ts` 与 `signalJournalService.ts`（`git diff --name-only` 可核），
+    即这 4 个失败与本次改动无关，属历史遗留。
+- ★ 更正：v0.9.60 的提交信息里写成「42 套 38 PASS」，**是错的**（实际 41 套 / 37 PASS）。
+  按「发现口径错误必须如实更正、不改历史结论」的规矩，在这里逐字订正，不回写 git 历史。
 
 ---
 
