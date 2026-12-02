@@ -9,6 +9,9 @@ import type {
   SentimentResult,
   ResonanceRankResult,
   ScreenFilter,
+  StrategyBoardBucket,
+  ResonanceEntry,
+  MarketRegime,
 } from '../../shared/types/ipc';
 import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
 import type { ParamRobustnessConfig, ParamRobustnessResult } from '../../shared/types/paramRobustness';
@@ -43,6 +46,11 @@ export interface ScreenerPayload {
    * false = v0.9.58 的全局聚合 + 全局 topN（纸面流水线 / 定时通知 / 信号冻结用）。
    */
   familySplit?: boolean;
+  /**
+   * v0.9.61：仪表盘榜单口径。'strategy' = 每个启用策略一个独立桶（各自 Top10）+ 共振池；
+   * 缺省/'family' = v0.9.59 的两族榜单。`familySplit:false`（资金路径）优先，仍是单榜。
+   */
+  board?: 'strategy' | 'family';
   /**
    * v0.9.44 口径过滤：排除 ST / 退市整理标的。
    * 在**池扫描阶段**就过滤，而不是选完 TopN 再筛 —— 后者会让 `topN=5` 实际只出 2 只。
@@ -253,6 +261,10 @@ export type WorkerResponse =
       /** v0.9.59：分族截断前的候选数 + 本次启用的家族（决定前端显示几个视图） */
       familyTotals?: Record<'trend' | 'reversal', number>;
       activeFamilies?: Array<'trend' | 'reversal'>;
+      /** v0.9.61：分策略榜单 + 共振池 + 市场宽度（前两项仅 board==='strategy'） */
+      buckets?: StrategyBoardBucket[];
+      resonance?: ResonanceEntry[];
+      marketRegime?: MarketRegime | null;
     }
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }
   | { kind: 'limitup'; id: number; ok: true; result: LimitUpPoolResult }

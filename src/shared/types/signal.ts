@@ -62,6 +62,18 @@ export interface Signal {
   familyScore?: number;
   familyFactors?: FamilyFactor[];
   /**
+   * v0.9.61 策略专属分。
+   * 每个策略有自己的维度与权重（见 strategy/strategyScore.ts 的 STRATEGY_PROFILES），
+   * **只在同一策略的 Tab 内可比**；跨策略比大小没有意义（两把尺子量两件事）。
+   * `score`（7 因子总分）继续保留给雷达/日志/回测，不再作为榜单排序键。
+   */
+  strategyScore?: number;
+  strategyFactors?: FamilyFactor[];
+  /** 分数标签（如「多头动量分」「断板反包分」），UI 直接展示 */
+  strategyScoreLabel?: string;
+  /** 该策略的评分口径一句话（UI 原样展示） */
+  strategyScoreMethod?: string;
+  /**
    * 「板块」评分轴是否用了真实板块数据（M2）。
    * true = 该股所属板块有当日涨幅真值（M2 板块已刷新）；false/undefined = 回退价格派生代理值
    * （板块未刷新 / 该股无板块 / 回测场景）。UI 据此如实标注，不让用户误以为板块轴总是真的。

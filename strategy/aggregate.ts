@@ -1,6 +1,13 @@
-import type { Signal, StrategyFamily } from '../src/shared/types/signal';
+import type { Signal, StrategyFamily, StrategyId } from '../src/shared/types/signal';
+import type {
+  ResonanceEntry,
+  ResonanceHit,
+  StrategyBoardBucket,
+} from '../src/shared/types/ipc';
+import { STRATEGY_LABELS } from '../src/shared/constants/strategies';
 import { rankScoreOf } from './scoring';
 import { familyOfType, familyScoreOf } from './familyScore';
+import { strategyScoreOf } from './strategyScore';
 
 /**
  * 同一只票在同一天被多个策略命中时，聚合成一条。
@@ -115,4 +122,135 @@ export function aggregateByFamily(input: Signal[], topN = 20): FamilyAggregate {
 export function hitCount(sig: Pick<Signal, 'extra'>): number {
   const h = sig.extra?.hits;
   return typeof h === 'number' ? h : 1;
+}
+
+/** 每个策略榜单的默认名额（v0.9.61：Top 10，不再凑 20） */
+export const STRATEGY_BUCKET_SIZE = 10;
+/** 共振池默认展示条数 */
+export const RESONANCE_LIMIT = 10;
+
+export interface StrategyBoard {
+  buckets: StrategyBoardBucket[];
+  resonance: ResonanceEntry[];
+  /** 各族/各策略被截断的合计（如实告诉用户「另有 N 只未展示」） */
+  truncated: number;
+}
+
+/**
+ * v0.9.61 分策略聚合（替代「分家族聚合」作为仪表盘口径）。
+ *
+ * ★ 为什么还要再拆一层：v0.9.59 把榜单拆成两族后，同族内两个策略仍然共用一把尺子 ——
+ *   「海龟突破」的候选被按「均线多头」的权重排序，界面上还写着趋势分。
+ *   这里给**每个策略一个独立桶**：桶内只放该策略选出的票、按该策略自己的维度排序、
+ *   各自保留 Top N。跨桶不比较、不合并，从根本上消除「不同逻辑混在一个总分榜」。
+ *
+ * ★ 0 信号必须如实为 0：`strategyOrder` 里给了的策略即使一条没命中也要出桶，
+ *   否则界面上会「这个 Tab 消失了」，用户会以为策略没启用而不是今天没机会。
+ *
+ * ★ 共振池从**未截断**的全量信号里算：某只票在两个策略里都排第 15 名也是共振，
+ *   不能因为单策略只展示前 10 就被悄悄丢掉。
+ */
+export function aggregateByStrategy(
+  input: Signal[],
+  opts?: {
+    bucketSize?: number;
+    strategyOrder?: StrategyId[];
+    resonanceLimit?: number;
+    /**
+     * 策略 → 家族（来自注册表 meta.type）。0 信号桶没有 signal 可反推家族，
+     * 必须由调用方注入，否则空桶会被默认成 trend、界面上把反转策略列进趋势组。
+     */
+    familyOf?: (id: StrategyId) => StrategyFamily;
+  },
+): StrategyBoard {
+  const bucketSize = Math.max(1, opts?.bucketSize ?? STRATEGY_BUCKET_SIZE);
+  const resonanceLimit = Math.max(0, opts?.resonanceLimit ?? RESONANCE_LIMIT);
+
+  // ① 按策略分组（组内按 code 去重，保留专属分更高的一条）
+  const byStrategy = new Map<StrategyId, Map<string, Signal>>();
+  const order: StrategyId[] = [];
+  for (const id of opts?.strategyOrder ?? []) {
+    if (!order.includes(id)) order.push(id);
+  }
+  for (const sig of input) {
+    if (!sig?.code || !sig.date) continue;
+    const id = sig.strategyId;
+    if (!byStrategy.has(id)) {
+      byStrategy.set(id, new Map());
+      if (!order.includes(id)) order.push(id);
+    }
+    const m = byStrategy.get(id)!;
+    const prev = m.get(sig.code);
+    if (!prev || strategyScoreOf(sig) > strategyScoreOf(prev)) m.set(sig.code, sig);
+  }
+
+  // ② 每桶排序 + 截断
+  const buckets: StrategyBoardBucket[] = [];
+  let truncated = 0;
+  for (const id of order) {
+    const rows = Array.from(byStrategy.get(id)?.values() ?? []);
+    rows.sort((a, b) => strategyScoreOf(b) - strategyScoreOf(a) || a.code.localeCompare(b.code));
+    const kept = rows.slice(0, bucketSize);
+    truncated += Math.max(0, rows.length - kept.length);
+    buckets.push({
+      strategyId: id,
+      name: STRATEGY_LABELS[id] ?? String(id),
+      family:
+        rows[0]?.family
+        ?? (rows[0] ? familyOfType(rows[0].type) : opts?.familyOf?.(id) ?? 'trend'),
+      total: rows.length,
+      signals: kept,
+    });
+  }
+
+  // ③ 共振池：同一 code|date 被 ≥2 个**不同**策略命中
+  interface Acc {
+    best: Signal;
+    hits: Map<StrategyId, ResonanceHit>;
+  }
+  const byCode = new Map<string, Acc>();
+  for (const sig of input) {
+    if (!sig?.code || !sig.date) continue;
+    const key = `${sig.code}|${sig.date}`;
+    const cur = byCode.get(key);
+    const family = sig.family ?? familyOfType(sig.type);
+    const hit: ResonanceHit = {
+      strategyId: sig.strategyId,
+      name: STRATEGY_LABELS[sig.strategyId] ?? String(sig.strategyId),
+      score: strategyScoreOf(sig),
+      family,
+    };
+    if (!cur) {
+      byCode.set(key, { best: sig, hits: new Map([[sig.strategyId, hit]]) });
+      continue;
+    }
+    const prev = cur.hits.get(sig.strategyId);
+    if (!prev || hit.score > prev.score) cur.hits.set(sig.strategyId, hit);
+    if (strategyScoreOf(sig) > strategyScoreOf(cur.best)) cur.best = sig;
+  }
+
+  const resonance: ResonanceEntry[] = [];
+  for (const acc of byCode.values()) {
+    const hits = Array.from(acc.hits.values());
+    if (hits.length < 2) continue;
+    // 排序看「命中策略数」优先，其次看代表信号的专属分（同分按代码稳定排序）
+    hits.sort((a, b) => b.score - a.score || String(a.strategyId).localeCompare(String(b.strategyId)));
+    resonance.push({
+      code: acc.best.code,
+      name: acc.best.name,
+      date: acc.best.date,
+      price: acc.best.price,
+      strategies: hits,
+      signal: acc.best,
+      crossFamily: new Set(hits.map((h) => h.family)).size > 1,
+    });
+  }
+  resonance.sort(
+    (a, b) =>
+      b.strategies.length - a.strategies.length
+      || strategyScoreOf(b.signal) - strategyScoreOf(a.signal)
+      || a.code.localeCompare(b.code),
+  );
+
+  return { buckets, resonance: resonance.slice(0, resonanceLimit), truncated };
 }

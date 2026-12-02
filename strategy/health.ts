@@ -16,7 +16,7 @@ import type {
   ToolSnapshot,
 } from '../src/shared/types/strategyHealth';
 import type { StrategyMeta } from '../src/shared/types/strategy';
-import { buildFamilyHealth, applyFamilyGate } from './familyHealth';
+import { buildFamilyHealth, applyFamilyGate, buildStrategyHealthViews } from './familyHealth';
 
 /** 数据过期阈值（自然日）：超过就标黄，含周末故取宽松值 */
 const STALE_DAYS = 10;
@@ -601,6 +601,12 @@ export function buildStrategyHealth(input: {
         paramRobustness: pr,
       }),
     ),
+    // v0.9.61：逐策略结论（Tab 上的红灯必须来自该策略自己，不借用同族兄弟的证据）
+    strategies: buildStrategyHealthViews({
+      strategies: input.strategies ?? [],
+      walkForward: wf,
+      paramRobustness: pr,
+    }),
     method: METHOD,
     disclaimer: DISCLAIMER,
   };

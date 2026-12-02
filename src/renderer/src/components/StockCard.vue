@@ -3,28 +3,43 @@ import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import type { Signal } from '@shared/types/signal';
 import { STRATEGY_LABELS } from '@shared/constants/strategies';
+import { profileOf } from '@strategy/strategyScore';
 import SignalTag from './SignalTag.vue';
-import ScoreRadar from './ScoreRadar.vue';
+import FactorRadar from './FactorRadar.vue';
 
 /**
- * v0.9.59：卡片跟随「家族口径」。
- * - 反转族**不画 7 因子雷达**：那套雷达里趋势 0.25 + 强度 0.15 正是把反转票压下去的尺子，
- *   在反转榜里继续展示它，等于自己打自己的脸。改画家族四因子条（超跌/企稳/缩量/位置）。
- * - 分数显示家族分（列表按它排序），总分放 title 里保留可追溯性。
+ * v0.9.61 卡片跟随「策略口径」。
+ * - 分数：该策略**自己的** 0~100 分（不是 7 因子总分，也不是家族分）；
+ * - 雷达：维度取自该策略的 profile（4~5 轴），**不再共用含趋势/强度的 7 轴雷达**；
+ * - 门禁：红灯 → 高风险标；红灯 + 市场不适配 → 整卡「高风险 / 不建议实盘」水印。
  */
-const props = defineProps<{ signal: Signal; rank: number; highRisk?: boolean }>();
-const hasBreakdown = computed(() => props.signal.breakdown !== undefined);
-const isReversal = computed(
-  () => props.signal.family === 'reversal' || props.signal.type === 'reversal' || props.signal.type === 'limitdown',
-);
-const showRadar = computed(() => hasBreakdown.value && !isReversal.value);
-const factors = computed(() => props.signal.familyFactors ?? []);
-const score = computed(() =>
-  typeof props.signal.familyScore === 'number' ? props.signal.familyScore : props.signal.score,
-);
-const scoreLabel = computed(() => (isReversal.value ? '反转分' : '趋势分'));
+const props = defineProps<{
+  signal: Signal;
+  rank: number;
+  /** 该策略历史检验亮红灯 */
+  highRisk?: boolean;
+  /** 红灯 + 当前市场状态不适配 → 剥夺交易优先级 */
+  blocked?: boolean;
+  /** 水印文案（blocked 时后端/前端统一给「高风险 / 不建议实盘」） */
+  watermark?: string | null;
+}>();
 
-/** 同一只票被几个策略命中（aggregateSignals 已合并成一条，这里只做提示） */
+const profile = computed(() => profileOf(props.signal.strategyId, props.signal.type));
+const factors = computed(() => props.signal.strategyFactors ?? []);
+const score = computed(() =>
+  typeof props.signal.strategyScore === 'number'
+    ? props.signal.strategyScore
+    : typeof props.signal.familyScore === 'number'
+      ? props.signal.familyScore
+      : props.signal.score,
+);
+const scoreLabel = computed(() => props.signal.strategyScoreLabel ?? profile.value.label);
+const dims = computed(() =>
+  factors.value.map((f) => ({ label: f.label, value: f.score })),
+);
+const radarColor = computed(() => (props.blocked ? '#f87171' : '#f59e0b'));
+
+/** 同一只票被几个策略命中（共振在「共振池」里单独展示，这里只作提示） */
 const hits = computed(() => {
   const h = props.signal.extra?.hits;
   return typeof h === 'number' && h > 1 ? h : null;
@@ -34,10 +49,22 @@ const hits = computed(() => {
 <template>
   <RouterLink :to="`/stock/${props.signal.code}`" class="block">
     <div
-      class="bg-panel2 border rounded-xl p-4 flex flex-col gap-2 hover:border-accent/60 transition cursor-pointer h-full"
-      :class="props.highRisk ? 'border-bear/40' : 'border-edge'"
+      class="relative overflow-hidden bg-panel2 border rounded-xl p-4 flex flex-col gap-2 hover:border-accent/60 transition cursor-pointer h-full"
+      :class="props.blocked ? 'border-bear/60' : props.highRisk ? 'border-bear/40' : 'border-edge'"
     >
-      <!-- 身份行：排名 · 代码 · 中文名（代码后紧跟名称，名称只出现一次，避免与标题重复） -->
+      <!-- 强制水印：红灯 + 市场状态不适配时才出现，斜压全卡，避免被误读成可买清单 -->
+      <div
+        v-if="props.blocked"
+        class="pointer-events-none absolute inset-0 flex items-center justify-center select-none"
+        aria-hidden="true"
+      >
+        <span
+          class="text-[15px] font-black tracking-widest text-bear/35 border-y-2 border-bear/25 px-3 py-1"
+          style="transform: rotate(-16deg)"
+        >{{ props.watermark ?? '高风险 / 不建议实盘' }}</span>
+      </div>
+
+      <!-- 身份行 -->
       <div class="flex items-center justify-between gap-3">
         <div class="flex items-baseline gap-2 min-w-0">
           <span class="text-xs text-gray-600 shrink-0">{{ props.rank }}</span>
@@ -49,8 +76,8 @@ const hits = computed(() => {
         <div class="text-right shrink-0">
           <div
             class="text-2xl font-extrabold"
-            :class="isReversal ? 'text-purple-300' : 'text-accent'"
-            :title="`7 因子总分 ${props.signal.score}（家族分才是本榜排序键）`"
+            :class="props.blocked ? 'text-bear/80' : 'text-accent'"
+            :title="`${scoreLabel}（本策略专属口径，跨策略不可比）｜7 因子总分 ${props.signal.score}`"
           >
             {{ score }}
           </div>
@@ -66,47 +93,31 @@ const hits = computed(() => {
           class="text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent"
           :title="String(props.signal.extra?.strategyIds ?? '')"
         >
-          +{{ hits - 1 }} 策略
+          另被 {{ hits - 1 }} 个策略选中
         </span>
         <span
           v-if="props.highRisk"
           class="text-[10px] px-1.5 py-0.5 rounded bg-bear/15 text-bear border border-bear/40"
-          title="本族历史检验亮红灯，按高风险处理"
+          title="本策略历史检验亮红灯，按高风险处理"
           >高风险</span
+        >
+        <span
+          v-else-if="!props.blocked"
+          class="text-[10px] px-1.5 py-0.5 rounded bg-panel1 text-gray-500"
+          title="该策略未见红灯证据（绿灯 ≠ 能赚钱）"
+          >未见红线</span
         >
       </div>
 
       <p class="text-xs text-gray-400 leading-relaxed line-clamp-2">{{ props.signal.reason }}</p>
 
-      <!-- 反转族：家族四因子条（不含趋势/强度） -->
-      <div v-if="isReversal && factors.length" class="mt-1 space-y-1">
-        <div v-for="f in factors" :key="f.key" class="flex items-center gap-2">
-          <span class="text-[10px] text-gray-500 w-[52px] shrink-0">{{ f.label }}</span>
-          <span class="h-1.5 flex-1 rounded-full bg-panel1 overflow-hidden">
-            <span
-              class="block h-full rounded-full bg-purple-400"
-              :style="{ width: `${Math.max(3, f.score)}%` }"
-            />
-          </span>
-          <span class="text-[10px] text-gray-400 num w-6 text-right shrink-0">{{ f.score }}</span>
-          <span class="text-[9px] text-gray-600 truncate max-w-[110px]" :title="f.value">{{ f.value }}</span>
-        </div>
-        <p class="text-[9px] text-gray-600 leading-tight">
-          反转口径：超跌 35% + 企稳 30% + 缩量 25% + 位置 10%，刻意不含趋势/强度
-        </p>
+      <!-- 专属因子雷达：维度随策略变化 -->
+      <div v-if="dims.length" class="mt-1">
+        <FactorRadar :dims="dims" :height="dims.length > 4 ? '150px' : '136px'" :color="radarColor" />
+        <p class="text-[9px] text-gray-500 leading-tight mt-0.5">{{ profile.method }}</p>
       </div>
+      <div v-else class="text-[10px] text-gray-600">（该策略未提供因子明细，仅有总分）</div>
 
-      <div v-else-if="showRadar" class="mt-1">
-        <ScoreRadar :breakdown="props.signal.breakdown!" height="148px" />
-        <p class="text-[9px] text-gray-500 leading-tight mt-0.5">
-          <template v-if="props.signal.sectorReal">
-            板块为该股所属板块当日真实涨幅（M2）· 资金仍为价格派生估算值
-          </template>
-          <template v-else>
-            资金·板块为价格派生估算值（板块数据未刷新或该股无板块）
-          </template>
-        </p>
-      </div>
       <div class="text-[10px] text-gray-600 truncate">
         {{ STRATEGY_LABELS[props.signal.strategyId] ?? props.signal.strategyId }} · {{ props.signal.date }}
       </div>

@@ -1,5 +1,4 @@
-import type { Signal, StrategyFamily } from './signal';
-import type { StrategyConfig, StrategyMeta } from './strategy';
+import type { Signal, StrategyFamily } from './signal';import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
 import type { StrategyHealthResult } from './strategyHealth';
@@ -116,6 +115,63 @@ export interface WatchUpsert {
  * 这里如实回传 cached / computedAt / dataDate，让 UI 能回答「这排结果是几号算的」，
  * 绝不让旧结果冒充新结果。
  */
+/**
+ * v0.9.61 市场宽度状态（等权横截面统计，**不是指数点位预测**）。
+ *
+ * 用选股池里「收盘在 MA20 上方的比例 + 20 日收益中位数」判当前是普涨、震荡还是普跌。
+ * 只做「这个环境适合哪类逻辑」的参考，不回答「明天涨还是跌」。
+ */
+export interface MarketRegime {
+  state: '多头' | '震荡' | '偏空';
+  /** 收盘在 MA20 上方的标的占比（0~1） */
+  aboveMa20Ratio: number;
+  /** 收盘在 MA60 上方的标的占比（0~1） */
+  aboveMa60Ratio: number;
+  /** 20 日收益中位数（小数） */
+  medianRet20: number;
+  /** 参与统计的标的数（<30 视为样本不足，state 由调用方按 null 处理） */
+  sample: number;
+  /** 判定依据（UI 原样展示） */
+  basis: string;
+  disclaimer: string;
+}
+
+/**
+ * 单策略榜单（v0.9.61）。
+ * 每个启用策略一个桶，桶内**只放该策略自己选出的票**，各自 Top N，互不抢名额。
+ */
+export interface StrategyBoardBucket {
+  strategyId: StrategyId;
+  name: string;
+  family: StrategyFamily;
+  /** 截断前的候选数（> signals.length 时 UI 必须显示「另有 N 只未展示」） */
+  total: number;
+  /** 已按本策略专属分排序、截断到 Top N */
+  signals: Signal[];
+}
+
+/** 共振池里某一票被某个策略选中（带该策略给它的专属分） */
+export interface ResonanceHit {
+  strategyId: StrategyId;
+  name: string;
+  score: number;
+  family: StrategyFamily;
+}
+
+/** 多策略共振：同一交易日被 ≥2 个**不同**策略同时选中 */
+export interface ResonanceEntry {
+  code: string;
+  name: string;
+  date: string;
+  price: number;
+  /** 命中的不同策略（长度 ≥2） */
+  strategies: ResonanceHit[];
+  /** 代表信号（专属分最高的那条，带完整因子明细供卡片展示） */
+  signal: Signal;
+  /** 跨族共振（趋势类 + 反转类同时选中）—— 两套逻辑互不相关，交集更值得看 */
+  crossFamily: boolean;
+}
+
 export interface ScreenResult {
   signals: Signal[];
   /** true = 命中缓存直接返回，本次没有真的跑计算 */
@@ -149,6 +205,15 @@ export interface ScreenResult {
    * 用来决定前端显示哪几个视图 —— 「没启用任何趋势策略」时不该给一个空榜单。
    */
   activeFamilies?: StrategyFamily[];
+  /**
+   * v0.9.61：分策略榜单（每个启用策略一个桶，桶内 Top 10）与多策略共振池。
+   * 只有 `board === 'strategy'`（仪表盘）才返回；资金路径（flat）不产生，
+   * 避免「每天买什么」跟着界面改版一起变。
+   */
+  buckets?: StrategyBoardBucket[];
+  resonance?: ResonanceEntry[];
+  /** v0.9.61：本次选股池的等权市场宽度（样本不足时 null，不猜状态） */
+  marketRegime?: MarketRegime | null;
 }
 
 /**
@@ -570,7 +635,14 @@ export interface IpcRequestMap {
   'strategy:listPresets': void;
   // force=true 强制重算（「重新选股」按钮）；缺省 = 让主进程按指纹决定要不要真跑
   // scope='watchlist' 时只扫自选池（M4）；缺省/'all' = 全市场
-  'screener:run': { date?: string; force?: boolean; scope?: ScreenScope; filter?: ScreenFilter };
+  'screener:run': {
+    date?: string;
+    force?: boolean;
+    scope?: ScreenScope;
+    filter?: ScreenFilter;
+    /** v0.9.61：'strategy' = 分策略榜单（每策略 Top10 + 共振池）；缺省仍是 v0.9.59 两族口径 */
+    board?: 'strategy' | 'family';
+  };
   'backtest:run': {
     strategyId: StrategyId;
     startDate: string;

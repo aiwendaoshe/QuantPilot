@@ -399,3 +399,40 @@ export function buildEquityOption(
     ],
   } as EChartsOption;
 }
+
+/**
+ * v0.9.61 策略专属因子雷达：维度与标签由调用方传入。
+ * ★ 不再固定 7 轴 —— 反转类策略若被画上「趋势/强度」两轴，等于用趋势的尺子给它打分，
+ *   正是本版要废掉的那套口径。几个维度就画几轴，颜色随策略家族变。
+ */
+export function buildFactorRadarOption(
+  dims: Array<{ label: string; value: number }>,
+  color: string,
+): EChartsOption {
+  const safe = dims.length >= 3 ? dims : [...dims, ...dims].slice(0, 3);
+  return {
+    backgroundColor: 'transparent',
+    tooltip: {},
+    radar: {
+      radius: '60%',
+      indicator: safe.map((d) => ({ name: d.label, max: 100 })),
+      axisName: { color: C.text, fontSize: 9 },
+      splitLine: { lineStyle: { color: C.grid } },
+      splitArea: { areaStyle: { color: ['transparent', 'transparent'] } },
+      axisLine: { lineStyle: { color: C.grid } },
+    },
+    series: [
+      {
+        type: 'radar',
+        data: [
+          {
+            value: safe.map((d) => d.value),
+            areaStyle: { color: 'rgba(255,255,255,0.06)' },
+            lineStyle: { color },
+            itemStyle: { color },
+          },
+        ],
+      },
+    ],
+  };
+}

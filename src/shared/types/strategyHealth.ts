@@ -28,6 +28,28 @@ export interface FamilyHealthView extends FamilyHealth {
 }
 
 /**
+ * 单策略健康度（v0.9.61）：每个策略自己的检验结论，供「按策略分 Tab」的榜单做门禁。
+ *
+ * ★ 与 FamilyHealthView 并存而非替代：家族视图回答「这一类逻辑整体亮没亮红灯」，
+ *   策略视图回答「这个 Tab 该不该打标」。一个策略没有自己的证据时是 `unknown`，
+ *   绝不借用同族另一个策略的结论 —— 那正是「用 A 的红灯降级 B」的错配。
+ */
+export interface StrategyHealthView {
+  strategyId: StrategyId;
+  name: string;
+  family: StrategyFamily;
+  status: HealthStatus;
+  /** 亮红灯 → 该 Tab 顶部红色警告 + 候选打高风险标 */
+  highRisk: boolean;
+  /** 是否有该策略自己的检验证据 */
+  assessed: boolean;
+  evidence: string[];
+  evidenceFrom: string[];
+  /** 一句话依据（UI 原样展示） */
+  reason: string;
+}
+
+/**
  * 策略健康度总览（v0.9.27）
  *
  * ⚠️ 定位：把三个已有诊断工具（共振榜 / 样本外检验 / 参数稳健性）的**已算结论**
@@ -142,4 +164,9 @@ export interface StrategyHealthResult {
    * 缺省（老调用/离线测试未注入策略表）= 两族都 unknown，前端据此不启用门禁。
    */
   families?: Record<StrategyFamily, FamilyHealthView>;
+  /**
+   * v0.9.61：逐策略健康度（按 strategyId 归集**自己的**样本外/参数稳健性证据）。
+   * 缺省 = 没有策略表或没跑过检验，前端据此不降级、不冒充合格。
+   */
+  strategies?: Partial<Record<StrategyId, StrategyHealthView>>;
 }

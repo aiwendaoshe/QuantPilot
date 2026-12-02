@@ -6,9 +6,12 @@ import { runBacktest } from '../../../strategy/backtest';
 import { buildReport } from '@shared/reportCore';
 import { buildXlsx } from '../../../strategy/xlsx';
 import { writeFileSync } from 'node:fs';
-import { aggregateSignals, aggregateByFamily } from '../../../strategy/aggregate';
+import { aggregateSignals, aggregateByFamily, aggregateByStrategy } from '../../../strategy/aggregate';
 // v0.9.59：家族分注解（与 Worker 同一份纯函数，两条链路必须同口径）
 import { annotateFamily, familyOfType } from '../../../strategy/familyScore';
+// v0.9.61：策略专属分 + 市场宽度（兜底路径与 Worker 必须同口径，否则 Worker 一挂就换算法）
+import { annotateStrategyScore } from '../../../strategy/strategyScore';
+import { buildMarketRegime, breadthSampleOf } from '../../../strategy/marketRegime';
 // v0.9.44 口径过滤：与 Worker、回测共用同一份退市/ST 判定
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 // v0.9.45 财报口径：与 Worker 共用同一份纯函数（各写一套必然分叉且不报错）
@@ -54,7 +57,7 @@ const store = new Store<StoreSchema>({ defaults: { configs: [] } });
 
 /** 选股任务并发锁：托盘「重新选股」连点 / 与仪表盘同时触发时只跑一次 */
 // v0.9.59：并发锁要记住口径（familySplit），否则两种口径的请求会互相复用结果
-let screenTask: { p: Promise<ScreenResult>; familySplit: boolean } | null = null;
+let screenTask: { p: Promise<ScreenResult>; familySplit: boolean; board: 'strategy' | 'family' } | null = null;
 
 /** 涨停池任务并发锁：防止连点重复扫全池 */
 let limitUpTask: Promise<LimitUpPoolResult> | null = null;
@@ -86,6 +89,10 @@ interface ScreenCacheEntry {
   /** v0.9.59：分族候选数 + 启用家族；缓存命中时必须一并还原，否则视图退化 */
   familyTotals?: Record<'trend' | 'reversal', number>;
   activeFamilies?: Array<'trend' | 'reversal'>;
+  /** v0.9.61：分策略桶 / 共振池 / 市场宽度；缓存命中时一并还原，否则 Tab 全空 */
+  buckets?: ScreenResult['buckets'];
+  resonance?: ScreenResult['resonance'];
+  marketRegime?: ScreenResult['marketRegime'];
 }
 
 /**
@@ -116,6 +123,7 @@ function screenKeyOf(
   scope: ScreenScope = 'all',
   filter?: Required<ScreenFilter>,
   familySplit = true,
+  board: 'strategy' | 'family' = 'family',
 ): string {
   const st = dataService.getStatus();
   const enabled = buildStrategies()
@@ -147,7 +155,8 @@ function screenKeyOf(
           + `:${financialVersion()}`,
         // v0.9.59：打分层换代必须换 key。旧缓存里没有 familyScore，
         // 命中后会退化成「按旧总分排序 + 单视图」，等于安静地回到改造前。
-        `family-score-v1:${familySplit ? 'split' : 'flat'}`,
+        // v0.9.61：再升一代 —— 旧缓存没有 strategyScore/buckets，命中后 Tab 会全空。
+        `strategy-score-v1:${familySplit ? 'split' : 'flat'}:${board}`,
         enabled.join('|'),
       ].join('\x1f'),
     )
@@ -283,7 +292,14 @@ export const strategyService = {
    * Worker 不可用或失败时回退主进程同步计算。
    */
   async runScreener(
-    req: { date?: string; force?: boolean; scope?: ScreenScope; filter?: ScreenFilter } | undefined,
+    req: {
+      date?: string;
+      force?: boolean;
+      scope?: ScreenScope;
+      filter?: ScreenFilter;
+      /** v0.9.61：'strategy' = 仪表盘分策略榜单（每策略 Top10 + 共振池） */
+      board?: 'strategy' | 'family';
+    } | undefined,
     topN = 20,
     /**
      * v0.9.59：榜单口径。
@@ -296,7 +312,13 @@ export const strategyService = {
      */
     opts?: { familySplit?: boolean },
   ): Promise<ScreenResult> {
-    const familySplit = opts?.familySplit !== false;    const scope: ScreenScope = req?.scope ?? 'all';
+    const familySplit = opts?.familySplit !== false;
+    /**
+     * v0.9.61 仪表盘口径：`board: 'strategy'` = 每个启用策略一个独立桶（各自 Top10）+ 共振池。
+     * 资金路径（familySplit:false）仍是单榜，且**不受 board 影响** —— 优先级在 Worker 里已写死。
+     */
+    const board: 'strategy' | 'family' = req?.board === 'strategy' ? 'strategy' : 'family';
+    const scope: ScreenScope = req?.scope ?? 'all';
     /**
      * v0.9.44 策略口径：默认**两项都排除**（ST / 退市整理）。
      * 之所以给默认值而不是强制：这是「策略口径」选择，用户有权放宽；
@@ -313,11 +335,11 @@ export const strategyService = {
     // 指纹必须含 scope：全市场 vs 自选池是**两份不同结果**，不进 key 会互相命中缓存显示错数据
     // v0.9.59：familySplit 同样进 key —— 「分族每族 topN」与「全局 topN」是两份不同结果，
     // 混用会让模拟盘吃到 2 倍候选、或让仪表盘吃到被截断的单榜，都是静默错误。
-    const key = screenKeyOf(req?.date, scope, filter, familySplit);
+    const key = screenKeyOf(req?.date, scope, filter, familySplit, board);
 
     // ① 并发锁放在缓存**之前**：连点「重新选股」时连缓存判定都别绕过去，直接复用进行中的任务
     if (screenTask) {
-      if (screenTask.familySplit === familySplit) {
+      if (screenTask.familySplit === familySplit && screenTask.board === board) {
         log.warn('[strategyService] 已有选股任务在进行中，本次点击复用它');
         return screenTask.p;
       }
@@ -343,6 +365,9 @@ export const strategyService = {
         financialExcluded: hit.financialExcluded,
         familyTotals: hit.familyTotals,
         activeFamilies: hit.activeFamilies,
+        buckets: hit.buckets,
+        resonance: hit.resonance,
+        marketRegime: hit.marketRegime,
       };
     }
 
@@ -358,16 +383,19 @@ export const strategyService = {
     financialExcluded = 0,
     familyTotals?: Record<'trend' | 'reversal', number>,
     activeFamilies?: Array<'trend' | 'reversal'>,
+    boardPayload?: Pick<ScreenResult, 'buckets' | 'resonance' | 'marketRegime'>,
   ): ScreenResult => {
     const entry: ScreenCacheEntry = {
       key, signals, computedAt: new Date().toISOString(), dataDate, filteredCount,
       financialUnknown, financialExcluded, familyTotals, activeFamilies,
+      ...(boardPayload ?? {}),
     };
     screenCache = entry;
     dataService.saveScreenCache(entry);
     return {
       signals, cached, computedAt: entry.computedAt, dataDate, key,
       filteredCount, financialUnknown, financialExcluded, familyTotals, activeFamilies,
+      ...(boardPayload ?? {}),
     };
   };
   // 选股池跟随「数据范围」设置：只取每只最近 N 根 K 线，池子放大到上千只也不会吃爆内存。
@@ -390,8 +418,9 @@ export const strategyService = {
     asOf: asOfDate,
     topN,
     filter,
-    // v0.9.59：榜单口径随请求下传，Worker 与服务层各走同一分支，默认（undefined）按分族
+    // v0.9.59/v0.9.61：榜单口径随请求下传，Worker 与服务层各走同一分支
     familySplit,
+    board,
     ...(watchPool ? { pool: watchPool } : {}),
   });
   if (res && res.ok && res.kind === 'screener') {
@@ -408,6 +437,7 @@ export const strategyService = {
       res.financialExcluded ?? 0,
       res.familyTotals,
       res.activeFamilies,
+      { buckets: res.buckets, resonance: res.resonance, marketRegime: res.marketRegime },
     );
   }
   if (res && !res.ok) log.warn('[strategyService] Worker 选股失败，回退主进程:', res.error);
@@ -418,6 +448,13 @@ export const strategyService = {
   const asOf = asOfDate;
   const strategies = buildStrategies();
   const signals: Signal[] = [];
+  /**
+   * v0.9.61：兜底路径也要产市场宽度与分策略桶。
+   * 少一样就会「Worker 一挂，界面从 8 个 Tab 退回 1 个榜」—— 那是最难察觉的降级。
+   */
+  const breadth: Array<{ ret20: number; aboveMa20: boolean; aboveMa60: boolean }> = [];
+  const typeOf = new Map(strategies.map((x) => [x.id, x.meta.type] as const));
+  const enabledIds = strategies.filter((x) => x.getConfig().enabled).map((x) => x.id);
   // v0.9.44：兜底路径必须与 Worker 同一份口径，否则「Worker 挂了 → 结果里冒出 ST 股」这种
   // 只在降级时才出现的差异，最难被发现。
   let fallbackFiltered = 0;
@@ -458,17 +495,19 @@ export const strategyService = {
     }
     const bars = asOf ? series.bars.filter((b) => b.date <= asOf) : series.bars;
     if (bars.length === 0) continue;
+    const sample = breadthSampleOf(bars);
+    if (sample) breadth.push(sample);
     for (const strat of strategies) {
       if (!strat.getConfig().enabled) continue;
       const sig = strat.generateSignal(bars, series.meta);
       if (sig) {
-        // v0.9.59：兜底路径与 Worker 同一份注解，否则 Worker 挂掉时视图会退化成旧口径
+        // v0.9.59/v0.9.61：兜底路径与 Worker 同一份注解，否则 Worker 挂掉时视图会退化成旧口径
         annotateFamily(sig, bars);
+        annotateStrategyScore(sig, bars);
         signals.push(sig);
       }
     }
   }
-      const agg = aggregateByFamily(signals, topN);
       // 兜底路径的启用家族：与 Worker 同一判据（enabled + meta.type 映射）
       const activeFamilies: Array<'trend' | 'reversal'> = [];
       for (const s of strategies) {
@@ -476,19 +515,49 @@ export const strategyService = {
         const fam = familyOfType(s.meta.type);
         if (!activeFamilies.includes(fam)) activeFamilies.push(fam);
       }
+      const regime = buildMarketRegime(breadth);
       // v0.9.59：纸面流水线/定时任务走 flat 口径 —— 与 v0.9.58 逐字一致，不悄悄改资金路径
-      const out = familySplit
-        ? agg.signals
-        : aggregateSignals(signals).slice(0, topN);
+      if (!familySplit) {
+        const flat = aggregateSignals(signals).slice(0, topN);
+        log.info(
+          `[strategyService] 选股(主进程) 完成：${flat.length} 只（单榜口径，含同股多策略合并）`
+          + `，口径排除 ${fallbackFiltered} 只，财报口径排除 ${fallbackFinExcluded} 只、财报未知 ${fallbackFinUnknown} 只`,
+        );
+        return pack(flat, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded, undefined, undefined, {
+          marketRegime: regime,
+        });
+      }
+      if (board === 'strategy') {
+        const sb = aggregateByStrategy(signals, {
+          strategyOrder: enabledIds,
+          familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+        });
+        log.info(
+          `[strategyService] 选股(主进程) 完成：${sb.buckets.length} 个策略桶，`
+          + `${sb.buckets.reduce((n, b) => n + b.signals.length, 0)} 只展示、共振 ${sb.resonance.length} 条，`
+          + `口径排除 ${fallbackFiltered} 只，财报口径排除 ${fallbackFinExcluded} 只、财报未知 ${fallbackFinUnknown} 只`,
+        );
+        return pack(
+          sb.buckets.flatMap((b) => b.signals),
+          false,
+          fallbackFiltered,
+          fallbackFinUnknown,
+          fallbackFinExcluded,
+          undefined,
+          activeFamilies,
+          { buckets: sb.buckets, resonance: sb.resonance, marketRegime: regime },
+        );
+      }
+      const agg = aggregateByFamily(signals, topN);
       log.info(
-        `[strategyService] 选股(主进程) 完成：${out.length} 只（${familySplit ? `分族：趋势 ${agg.totals.trend} / 反转 ${agg.totals.reversal} 只候选` : '单榜口径'}，含同股多策略合并）`
+        `[strategyService] 选股(主进程) 完成：${agg.signals.length} 只（分族：趋势 ${agg.totals.trend} / 反转 ${agg.totals.reversal} 只候选，含同股多策略合并）`
         + `，口径排除 ${fallbackFiltered} 只，财报口径排除 ${fallbackFinExcluded} 只、财报未知 ${fallbackFinUnknown} 只`,
       );
-      return familySplit
-        ? pack(out, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded, agg.totals, activeFamilies)
-        : pack(out, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded);
+      return pack(agg.signals, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded, agg.totals, activeFamilies, {
+        marketRegime: regime,
+      });
     })();
-    screenTask = { p: task, familySplit };
+    screenTask = { p: task, familySplit, board };
     try {
       return await task;
     } finally {

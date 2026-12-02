@@ -1,13 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { useStockStore, UNIVERSE_OPTIONS } from '../stores/stockStore';
 import { quantApi } from '../api/quantApi';
-import type { StrategyHealthResult, FamilyHealthView } from '@shared/types/strategyHealth';
+import type { StrategyHealthResult } from '@shared/types/strategyHealth';
 import StockCard from '../components/StockCard.vue';
-import type { FamilyFactor, Signal, StrategyFamily } from '@shared/types/signal';
-// v0.9.59：排序键与家族归属必须与后端同一份实现，前端不另写一套（否则「看到的顺序」与「算出来的顺序」两张皮）
-import { familyOfType, familyScoreOf } from '@strategy/familyScore';
+import type { FamilyFactor, Signal, SignalType, StrategyFamily, StrategyId } from '@shared/types/signal';
+import type { MarketRegime, ResonanceEntry, StrategyBoardBucket } from '@shared/types/ipc';
+import { STRATEGY_LABELS } from '@shared/constants/strategies';
+// v0.9.59/v0.9.61：家族归属、策略专属分、市场门禁**必须与后端同一份实现**，
+// 前端不另写一套（否则「看到的排序/水印」与「后端算出来的」两张皮）
+import { familyOfType } from '@strategy/familyScore';
+import { profileOf, strategyScoreOf } from '@strategy/strategyScore';
+import { describeStrategyGate, type StrategyGate } from '@strategy/marketRegime';
 
 const store = useStockStore();
 
@@ -50,97 +55,164 @@ async function loadStrategyHealth(): Promise<void> {
     health.value = null;
   }
 }
-const signals = computed(() => store.signals);
-/** 同一只票被几个策略命中（>1 才显示徽章） */
-function hitsOf(s: Signal): number {
-  const h = s.extra?.hits;
-  return typeof h === 'number' && h > 1 ? h : 0;
+/**
+ * v0.9.61 分策略榜单状态。
+ *
+ * 为什么从「两个家族视图」再拆成「每个策略一个 Tab」：
+ * 家族视图解决了「趋势票碾压反转票」，但同族里两个策略仍共用一把尺子 ——
+ * 海龟突破的候选被按均线多头的权重排序，界面上还写着「趋势分」。
+ * 现在每个 Tab 只放该策略自己选出的票、按该策略自己的维度排序，跨 Tab 不比较。
+ */
+interface TabModel {
+  id: StrategyId;
+  name: string;
+  type: SignalType;
+  family: StrategyFamily;
+  enabled: boolean;
+  /** 截断前候选数（> signals.length 时提示「另有 N 只未展示」） */
+  total: number;
+  signals: Signal[];
 }
+
+/** 逐策略健康度（v0.9.61）：Tab 上的红灯必须来自这个策略自己 */
+function healthOf(id: StrategyId) {
+  return health.value?.strategies?.[id] ?? null;
+}
+/** 市场宽度（本次选股池等权统计；样本不足为 null） */
+const regime = computed<MarketRegime | null>(() => store.screenMeta?.marketRegime ?? null);
+const regimeText = computed(() => {
+  const r = regime.value;
+  if (!r) return '市场宽度：样本不足，未判状态（不拿没数据当有问题）';
+  return `市场宽度 ${r.state} · 站上MA20 ${(r.aboveMa20Ratio * 100).toFixed(0)}%`
+    + ` · 20日中位数 ${(r.medianRet20 * 100).toFixed(2)}%`;
+});
+
+/** 后端分策略桶；老缓存没有 buckets 时按 strategyId 现场分组兜底（不重排） */
+const buckets = computed<StrategyBoardBucket[]>(() => {
+  const b = store.screenMeta?.buckets;
+  if (b && b.length) return b;
+  const map = new Map<StrategyId, Signal[]>();
+  for (const s of store.signals) {
+    const arr = map.get(s.strategyId) ?? [];
+    arr.push(s);
+    map.set(s.strategyId, arr);
+  }
+  return Array.from(map.entries()).map(([id, list]) => ({
+    strategyId: id,
+    name: STRATEGY_LABELS[id] ?? String(id),
+    family: familyOfType(list[0].type),
+    total: list.length,
+    signals: list.slice(0, 10),
+  }));
+});
 
 /**
- * v0.9.59 家族视图状态。
- *
- * 为什么是「两个独立榜单」而不是「一个榜单加筛选」：
- * 趋势票和反转票的可比性建立在不同维度上（动量 vs 超跌），同一个分数榜必然有一方被压。
- * 分视图后，每族只在本族内排名，跨族不产生「谁分高谁上」的伪竞争。
+ * Tab 列表：以**注册表全量策略**为准（8 个），不是「今天有信号的策略」——
+ * 否则某个策略今天 0 命中就会从界面上消失，用户会以为它没启用。
  */
-const TAB_KEY = 'qp.dashFamilyTab';
-const savedTab = window.localStorage.getItem(TAB_KEY);
-const chosenTab = ref<StrategyFamily | null>(
-  savedTab === 'trend' || savedTab === 'reversal' ? savedTab : null,
-);
-
-/** 本次选股真正启用的家族（后端回报）；缺省两个都算，避免老缓存把视图吞掉 */
-const activeFamilies = computed<StrategyFamily[]>(() => {
-  const a = store.screenMeta?.activeFamilies;
-  return a && a.length ? a : ['trend', 'reversal'];
+const tabList = computed<TabModel[]>(() => {
+  const configsLoaded = store.configs.length > 0;
+  const enabledOf = (id: StrategyId): boolean => {
+    if (!configsLoaded) return true; // 配置还没读到时先按启用展示，避免把 Tab 全藏了
+    return store.configs.find((c) => c.id === id)?.enabled === true;
+  };
+  const out: TabModel[] = [];
+  if (store.strategies.length) {
+    for (const m of store.strategies) {
+      const b = buckets.value.find((x) => x.strategyId === m.id);
+      out.push({
+        id: m.id,
+        name: m.name,
+        type: m.type,
+        family: familyOfType(m.type),
+        enabled: enabledOf(m.id),
+        total: b?.total ?? 0,
+        signals: b?.signals ?? [],
+      });
+    }
+    return out;
+  }
+  // 兜底：策略元信息没加载到 → 至少把已有桶画出来
+  for (const b of buckets.value) {
+    out.push({
+      id: b.strategyId,
+      name: b.name,
+      type: b.family === 'trend' ? 'trend' : 'reversal',
+      family: b.family,
+      enabled: true,
+      total: b.total,
+      signals: b.signals,
+    });
+  }
+  return out;
 });
 
-/** 分族健康度 + 门禁结论（health:strategy 返回，后端算好规则，前端只渲染） */
-const famHealth = computed<Record<StrategyFamily, FamilyHealthView | undefined>>(() => ({
-  trend: health.value?.families?.trend,
-  reversal: health.value?.families?.reversal,
-}));
-const gateApplied = computed(
-  () => !!famHealth.value.trend?.gateApplied || !!famHealth.value.reversal?.gateApplied,
-);
-/** 门禁生效且只有一族红灯 → 另一族置顶 */
-const familyOrder = computed<StrategyFamily[]>(() => {
-  const list = activeFamilies.value;
-  if (!gateApplied.value) return list;
-  const pinned = list.find((f) => famHealth.value[f]?.pinnedFirst);
-  return pinned ? [pinned, ...list.filter((f) => f !== pinned)] : list;
+const TAB_KEY = 'qp.dashStrategyTab';
+const savedTab = window.localStorage.getItem(TAB_KEY) as StrategyId | null;
+const chosenTab = ref<StrategyId | null>(savedTab);
+const currentTab = computed<TabModel | null>(() => {
+  const list = tabList.value;
+  if (!list.length) return null;
+  const hit = chosenTab.value ? list.find((t) => t.id === chosenTab.value) : null;
+  if (hit) return hit;
+  // 默认落在「已启用且有信号」的第一个，其次「已启用」，最后第一个
+  return list.find((t) => t.enabled && t.signals.length) ?? list.find((t) => t.enabled) ?? list[0];
 });
-const currentTab = computed<StrategyFamily>(() => {
-  if (chosenTab.value && activeFamilies.value.includes(chosenTab.value)) return chosenTab.value;
-  return familyOrder.value[0] ?? 'trend';
-});
-function pickTab(f: StrategyFamily): void {
-  chosenTab.value = f;
-  window.localStorage.setItem(TAB_KEY, f);
+function pickTab(id: StrategyId): void {
+  chosenTab.value = id;
+  window.localStorage.setItem(TAB_KEY, String(id));
 }
-/** 门禁从「未生效」翻成「生效」时，默认视图强制切到置顶那一族（只翻一次，之后尊重用户选择） */
-watch(gateApplied, (now) => {
-  if (!now) return;
-  const first = familyOrder.value[0];
-  if (first) pickTab(first);
-});
 
-const FAMILY_TITLE: Record<StrategyFamily, string> = {
-  trend: '视图A · 趋势 / 突破',
-  reversal: '视图B · 反转 / 反包',
-};
-const FAMILY_SUB: Record<StrategyFamily, string> = {
-  trend: '族内排序：趋势 0.30 + 量能 0.25 + 强度 0.20 + 资金 0.10 + 形态 0.10 + 低波 0.05（板块轴不参与排序）',
-  reversal: '族内排序：超跌 0.35 + 企稳 0.30 + 缩量 0.25 + 位置 0.10（刻意不含趋势/强度，避免用趋势尺子量反转票）',
-};
-
-function signalsOf(fam: StrategyFamily): Signal[] {
-  return store.signals
-    .filter((s) => (s.family ?? familyOfType(s.type)) === fam)
-    .slice()
-    .sort((a, b) => familyScoreOf(b) - familyScoreOf(a) || a.code.localeCompare(b.code));
+/** 单策略门禁：健康度 + 市场适配性 → 红标 / 水印 / 剥夺交易优先级 */
+function gateOf(t: TabModel): StrategyGate {
+  return describeStrategyGate({
+    status: healthOf(t.id)?.status ?? 'unknown',
+    type: t.type,
+    regime: regime.value,
+  });
 }
-const trendList = computed(() => signalsOf('trend'));
-const reversalList = computed(() => signalsOf('reversal'));
-const listOf = computed<Signal[]>(() =>
-  currentTab.value === 'trend' ? trendList.value : reversalList.value,
+function gateOfId(id: StrategyId): StrategyGate {
+  const t = tabList.value.find((x) => x.id === id);
+  if (t) return gateOf(t);
+  const h = healthOf(id);
+  return describeStrategyGate({
+    status: h?.status ?? 'unknown',
+    type: h?.family === 'reversal' ? 'reversal' : 'trend',
+    regime: regime.value,
+  });
+}
+const currentGate = computed<StrategyGate | null>(() =>
+  currentTab.value ? gateOf(currentTab.value) : null,
 );
-/** 当前视图的分数条基准：族内最高分（跨族不可比，所以不能共用一个刻度） */
-const maxFamilyScore = computed(() =>
-  Math.max(1, ...listOf.value.map((s) => familyScoreOf(s))),
+const redTabs = computed(() => tabList.value.filter((t) => t.enabled && gateOf(t).highRisk));
+const blockedTabs = computed(() => tabList.value.filter((t) => t.enabled && gateOf(t).blocked));
+
+/**
+ * 共振池（v0.9.61 核心视图）：同一天被 ≥2 个**不同**策略选中。
+ * 被门禁剥夺交易优先级的条目（所有命中策略都被 block）直接剔除，并如实报数。
+ */
+const resonanceAll = computed<ResonanceEntry[]>(() => store.screenMeta?.resonance ?? []);
+const resonanceVisible = computed(() =>
+  resonanceAll.value.filter((e) => !e.strategies.every((h) => gateOfId(h.strategyId).blocked)),
 );
-const totalOf = computed<number | null>(() => {
-  const t = store.screenMeta?.familyTotals;
-  return t ? (t[currentTab.value] ?? null) : null;
-});
+const resonanceHidden = computed(() => resonanceAll.value.length - resonanceVisible.value.length);
+
+/** 当前策略的评分口径（列名与雷达维度都从这里取，保证与排序键同一把尺子） */
+const currentProfile = computed(() =>
+  currentTab.value ? profileOf(currentTab.value.id, currentTab.value.type) : null,
+);
+const scoreLabel = computed(() => currentProfile.value?.label ?? '策略分');
+const dims = computed(() => currentProfile.value?.dims ?? []);
+const maxScore = computed(() =>
+  Math.max(1, ...(currentTab.value?.signals ?? []).map((s) => strategyScoreOf(s))),
+);
 const hiddenCount = computed(() => {
-  const total = totalOf.value;
-  if (total === null) return 0;
-  return Math.max(0, total - listOf.value.length);
+  const t = currentTab.value;
+  if (!t) return 0;
+  return Math.max(0, t.total - t.signals.length);
 });
 function factorOf(s: Signal, key: string): FamilyFactor | undefined {
-  return s.familyFactors?.find((f) => f.key === key);
+  return s.strategyFactors?.find((f) => f.key === key);
 }
 function fScore(s: Signal, key: string): number | null {
   const f = factorOf(s, key);
@@ -150,63 +222,42 @@ function fTip(s: Signal, key: string): string {
   const f = factorOf(s, key);
   return f ? `${f.label}：${f.value} → ${f.score} 分（权重 ${Math.round(f.weight * 100)}%）` : '';
 }
-function isHighRisk(fam: StrategyFamily): boolean {
-  return !!famHealth.value[fam]?.highRisk;
+/** 同一只票被几个策略命中（共振池里已有专门视图，这里只做提示） */
+function hitsOf(s: Signal): number {
+  const h = s.extra?.hits;
+  return typeof h === 'number' && h > 1 ? h : 0;
 }
-/** 两族各自的因子列（视图B 刻意不出现「趋势 / 强度」两列） */
-const factorCols = computed<Array<{ key: string; label: string }>>(() =>
-  currentTab.value === 'trend'
-    ? [
-        { key: 'trend', label: '动量' },
-        { key: 'volume', label: '量能' },
-        { key: 'strength', label: '强度' },
-      ]
-    : [
-        { key: 'oversold', label: '超跌' },
-        { key: 'stabilize', label: '企稳' },
-        { key: 'shrink', label: '缩量' },
-        { key: 'room', label: '位置' },
-      ],
-);
-const scoreLabel = computed(() => (currentTab.value === 'trend' ? '趋势分' : '反转分'));
-/** 家族健康度的人话标签（unknown 必须显示成「未评估」，绝不显示成合格） */
-function statusText(fam: StrategyFamily): string {
-  const st = famHealth.value[fam]?.status;
-  if (st === 'red') return '历史检验亮红灯';
-  if (st === 'green') return '未见红线（≠能赚钱）';
-  if (st === 'yellow') return '证据存疑';
+/** 健康度人话标签：unknown 必须显示成「未评估」，绝不显示成合格 */
+function statusText(g: StrategyGate | null): string {
+  if (!g) return '未评估';
+  if (g.status === 'red') return '历史检验亮红灯';
+  if (g.status === 'green') return '未见红线（≠能赚钱）';
+  if (g.status === 'yellow') return '证据存疑';
   return '未评估';
 }
-function statusClass(fam: StrategyFamily): string {
-  const st = famHealth.value[fam]?.status;
-  if (st === 'red') return 'border-bear/50 text-bear bg-bear/10';
-  if (st === 'green') return 'border-emerald-500/40 text-emerald-300 bg-emerald-500/10';
-  if (st === 'yellow') return 'border-amber-500/40 text-amber-300 bg-amber-500/10';
+function statusClass(g: StrategyGate | null): string {
+  if (!g) return 'border-edge text-gray-500';
+  if (g.status === 'red') return 'border-bear/50 text-bear bg-bear/10';
+  if (g.status === 'green') return 'border-emerald-500/40 text-emerald-300 bg-emerald-500/10';
+  if (g.status === 'yellow') return 'border-amber-500/40 text-amber-300 bg-amber-500/10';
   return 'border-edge text-gray-500';
 }
-/** 门禁没生效时也要说清楚「为什么没生效」，不能静默 */
+/** 门禁为什么没生效，必须说清楚，不能静默 */
 const gateNote = computed(() => {
-  const t = famHealth.value.trend;
-  const r = famHealth.value.reversal;
-  if (!t && !r) return '健康度未加载：门禁未启用，两族平权展示';
-  if (gateApplied.value) return '';
-  if ((t?.status === 'unknown' || !t) && (r?.status === 'unknown' || !r)) {
-    return '两族都缺少检验证据：门禁不生效（没跑过样本外/参数稳健性就不降级）';
+  if (!health.value) return '健康度未加载：门禁未启用，各策略平权展示';
+  if (blockedTabs.value.length) return '';
+  if (redTabs.value.length) {
+    return `有 ${redTabs.value.length} 个策略亮红灯，但当前市场状态未判为不适配 → 只打标、不封杀`;
   }
-  return '未见红灯证据：门禁未生效，两族平权展示';
+  return '未见红灯证据：门禁未生效，各策略平权展示';
 });
-/** 本族已注册的策略名（来自 strategy:list，不手写名单，避免与注册表分叉） */
-const familyStrategyNames = computed<Record<StrategyFamily, string[]>>(() => {
-  const out: Record<StrategyFamily, string[]> = { trend: [], reversal: [] };
-  for (const m of store.strategies) out[familyOfType(m.type)].push(m.name);
-  return out;
-});
-const emptyHint = computed(() => {
-  const names = familyStrategyNames.value[currentTab.value].join(' / ');
-  const head = names ? `本族已注册策略：${names}。` : '';
-  return `${head}今天这批数据没有命中本族的信号。`;
-});
+const enabledCount = computed(() => tabList.value.filter((t) => t.enabled).length);
+const shownCount = computed(() =>
+  tabList.value.filter((t) => t.enabled).reduce((n, t) => n + t.signals.length, 0),
+);
+
 const loading = computed(() => store.loading);
+
 const confirmFull = ref(false);
 const isMock = computed(() => store.dbStatus.dataSource === 'mock');
 const universeHint = computed(
@@ -301,8 +352,10 @@ const progressPct = computed(() => {
 
 onMounted(async () => {
   void loadStrategyHealth(); // 不 await：健康度读缓存毫秒级，但绝不能挡住选股
-  // v0.9.59：拿策略元信息只为「空榜提示里点名本族策略」，失败不影响主流程
+  // v0.9.61：策略元信息（8 个 Tab 的名字/类型）+ 配置（哪些启用）都要先拿到；
+  // 读失败也不挡选股，界面会退回「按已有桶展示」。
   void store.loadStrategies().catch(() => undefined);
+  void store.loadConfig().catch(() => undefined);
   await store.refreshStatus();
   void store.loadHealth();
   await store.runScreener();
@@ -352,15 +405,16 @@ function doFillMissing(): void {
     <div class="flex items-center justify-between mb-4">
       <div>
         <h1 class="text-xl font-bold">
-          今日选股 · 分族榜单
+          今日选股 · 策略分列榜单
           <span class="text-xs font-normal text-gray-500 ml-1">
-            趋势 {{ trendList.length }} / 反转 {{ reversalList.length }}
+            启用 {{ enabledCount }} 个策略 · 展示 {{ shownCount }} 只 · 共振 {{ resonanceVisible.length }} 只
           </span>
         </h1>
         <p class="text-xs text-gray-500 mt-0.5">
           <template v-if="screenStamp">结果基于 <b class="text-gray-300">{{ screenStamp }}</b></template>
           <template v-else>
-            收盘后运行全部启用策略，按「策略家族」分成两个独立榜单，各自用各自的尺子排序，跨族分数不可比。
+            每个策略一个独立榜单，只放该策略自己选出的票（Top 10），按该策略自己的维度排序；
+            跨策略分数不可比，也不再把不同逻辑混进同一个总分榜。
           </template>
           <!-- v0.9.44：口径排除了多少只要说出来，否则「今天怎么只选出 2 只」无法解释 -->
           <span v-if="store.screenMeta && store.screenMeta.filteredCount" class="text-warn">
@@ -594,83 +648,166 @@ function doFillMissing(): void {
     </div>
 
     <div v-if="store.screening || store.pulling" class="text-gray-500 py-20 text-center">正在运行策略引擎…</div>
-    <div v-else-if="signals.length === 0" class="text-gray-500 py-20 text-center">
-      <template v-if="store.screenMeta">暂无信号（可点击「增量更新数据」拉取行情，或点「重新选股」）</template>
-      <template v-else>还没有选股结果，点「重新选股」跑一次；或先「增量更新数据」把行情拉下来。</template>
+    <div v-else-if="!store.screenMeta" class="text-gray-500 py-20 text-center">
+      还没有选股结果，点「重新选股」跑一次；或先「增量更新数据」把行情拉下来。
     </div>
     <div v-else>
-      <!-- ① 优先级门禁横幅（v0.9.59）：只有真的出现红灯才出现，不制造「系统在管你」的幻觉 -->
-      <div v-if="gateApplied" class="mb-3 rounded-xl border border-bear/40 bg-bear/5 px-3 py-2">
-        <div class="flex items-center gap-2 flex-wrap">
-          <span class="text-xs font-bold text-bear">优先级门禁已生效</span>
-          <span class="text-[11px] text-gray-400">
-            规则：某族历史检验亮红灯 → 该族候选全部标「高风险」并后置，另一族置顶
+      <!-- ① 多策略共振池（置顶）：同一天被 ≥2 个不同策略选中 -->
+      <!-- 始终渲染：0 条共振也要说出来，否则用户会以为功能没做 -->
+      <section
+        v-if="tabList.length"
+        class="mb-4 rounded-xl border overflow-hidden"
+        :class="resonanceVisible.length ? 'border-accent/40 bg-accent/5' : 'border-edge bg-panel2/30'"
+      >
+        <div class="flex items-center gap-2 flex-wrap px-3 py-2 border-b border-accent/20">
+          <span class="text-xs font-bold text-accent">多策略共振池</span>
+          <span class="num text-[10px] px-1.5 py-0.5 rounded bg-accent/20 text-accent">
+            {{ resonanceVisible.length }} 只
           </span>
-          <RouterLink to="/health" class="ml-auto text-[11px] text-accent hover:underline shrink-0">
-            查看检验依据 →
-          </RouterLink>
+          <span class="text-[11px] text-gray-400">
+            同一交易日被 <b class="text-gray-200">两个及以上不同策略</b>同时选中 —— 只说明多套独立逻辑给出同向结论，不构成买入建议
+          </span>
+          <span v-if="resonanceHidden > 0" class="text-[11px] text-bear">
+            （{{ resonanceHidden }} 条因门禁剥夺交易优先级被剔除）
+          </span>
         </div>
-        <ul class="mt-1 space-y-0.5">
-          <li
-            v-for="f in familyOrder"
-            :key="f"
-            class="text-[11px] leading-relaxed"
-            :class="famHealth[f]?.highRisk ? 'text-bear/90' : 'text-emerald-300/90'"
-          >
-            · {{ famHealth[f]?.label ?? FAMILY_TITLE[f] }}：{{ famHealth[f]?.gateReason }}
-          </li>
-        </ul>
+        <div
+          v-if="resonanceVisible.length === 0"
+          class="px-3 py-4 text-center text-[11px] text-gray-500"
+        >
+          本次没有股票被「两个及以上不同策略」同时选中 —— 这不是故障。
+          <span class="text-gray-600">共振少说明各策略的判断分歧大，本身也是一个信息。</span>
+        </div>
+        <table v-else class="w-full text-[12px] border-collapse">
+          <thead>
+            <tr class="bg-panel2/50 text-gray-500 text-[11px]">
+              <th class="w-9 px-2 py-1.5 text-right font-normal">#</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[92px]">代码</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[120px]">名称</th>
+              <th class="px-2 py-1.5 text-left font-normal">被哪些策略同时选中</th>
+              <th class="px-2 py-1.5 text-right font-normal w-[64px]">共振</th>
+              <th class="px-2 py-1.5 text-right font-normal w-[86px]">现价</th>
+              <th class="px-2 py-1.5 text-right font-normal w-[86px]">日期</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="(e, i) in resonanceVisible"
+              :key="e.code + e.date"
+              class="border-t border-edge/50 hover:bg-panel2/40 transition-colors"
+            >
+              <td class="px-2 py-1 text-right text-gray-600 num">{{ i + 1 }}</td>
+              <td class="px-2 py-1 font-mono text-gray-400 whitespace-nowrap">{{ e.code }}</td>
+              <td class="px-2 py-1 whitespace-nowrap">
+                <RouterLink :to="`/stock/${e.code}`" class="text-gray-100 font-medium hover:text-accent">
+                  {{ e.name || '—' }}
+                </RouterLink>
+                <span
+                  v-if="e.crossFamily"
+                  class="ml-1 text-[9px] px-1 rounded bg-purple-400/15 text-purple-300 align-middle"
+                  title="趋势类与反转类各有一个策略同时选中 —— 两套逻辑互不相关，交集更值得看"
+                  >跨族</span
+                >
+              </td>
+              <td class="px-2 py-1">
+                <span class="text-gray-300">被</span>
+                <span
+                  v-for="h in e.strategies"
+                  :key="h.strategyId"
+                  class="mx-1 px-1.5 py-0.5 rounded bg-panel1 text-[11px]"
+                  :class="gateOfId(h.strategyId).blocked ? 'text-bear' : 'text-gray-200'"
+                  :title="`${h.name} 给它 ${h.score} 分（该策略专属口径）`"
+                >{{ h.name }}<span class="text-gray-500 num"> {{ h.score }}</span></span>
+                <span class="text-gray-300">同时选中</span>
+              </td>
+              <td class="px-2 py-1 text-right num font-semibold text-accent">{{ e.strategies.length }}</td>
+              <td class="px-2 py-1 text-right num text-bull whitespace-nowrap">¥{{ e.price.toFixed(2) }}</td>
+              <td class="px-2 py-1 text-right text-gray-600 num whitespace-nowrap">{{ e.date }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- ② 门禁总览：只在真的有红灯时出现 -->
+      <div
+        v-if="redTabs.length"
+        class="mb-3 rounded-xl border border-bear/40 bg-bear/5 px-3 py-2 text-[11px] leading-relaxed"
+      >
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="text-xs font-bold text-bear">信号门禁：{{ redTabs.length }} 个策略历史检验亮红灯</span>
+          <span class="text-gray-400">{{ redTabs.map((t) => t.name).join(' / ') }}</span>
+          <RouterLink to="/health" class="ml-auto text-accent hover:underline shrink-0">查看检验依据 →</RouterLink>
+        </div>
+        <div v-if="blockedTabs.length" class="mt-1 text-bear/90">
+          <b>{{ blockedTabs.length }} 个策略同时「市场状态不适配」</b>（{{ blockedTabs.map((t) => t.name).join(' / ') }}）：
+          其候选已打「高风险 / 不建议实盘」水印，并**剥夺交易优先级**（共振池剔除、榜单置灰）。
+        </div>
+        <div v-else class="mt-1 text-gray-500">
+          当前市场状态未判为不适配 → 仅打「高风险」标，不剥夺优先级（红灯本身已足够说明问题）。
+        </div>
       </div>
 
-      <!-- ② 两族切换：顺序由门禁决定（置顶那族排第一个），不是固定写死 -->
+      <!-- ③ 策略 Tab：8 个（含未启用的，如实标注） -->
       <div class="flex items-center gap-1 mb-2 flex-wrap">
         <button
-          v-for="f in familyOrder"
-          :key="f"
+          v-for="t in tabList"
+          :key="t.id"
           type="button"
-          class="px-3 py-1.5 rounded-lg border text-xs transition-colors flex items-center gap-2"
+          class="px-2.5 py-1.5 rounded-lg border text-xs transition-colors flex items-center gap-1.5"
           :class="
-            currentTab === f
-              ? isHighRisk(f)
-                ? 'border-bear/60 bg-bear/10 text-bear'
-                : 'border-accent/60 bg-accent/10 text-accent'
+            currentTab?.id === t.id
+              ? gateOf(t).blocked
+                ? 'border-bear/70 bg-bear/10 text-bear'
+                : gateOf(t).highRisk
+                  ? 'border-bear/50 bg-bear/5 text-bear/90'
+                  : 'border-accent/60 bg-accent/10 text-accent'
               : 'border-edge text-gray-400 hover:bg-panel2'
           "
-          @click="pickTab(f)"
+          :title="t.enabled ? `${t.name}：本策略专属口径，跨 Tab 分数不可比` : `${t.name}：当前未启用`"
+          @click="pickTab(t.id)"
         >
-          <span class="font-medium">{{ FAMILY_TITLE[f] }}</span>
-          <span class="num px-1 rounded bg-panel1/80 text-[10px]">
-            {{ f === 'trend' ? trendList.length : reversalList.length }}
+          <span class="font-medium">{{ t.name }}</span>
+          <span
+            class="num px-1 rounded text-[10px]"
+            :class="t.enabled ? 'bg-panel1/80' : 'bg-panel1/40 text-gray-600'"
+          >
+            {{ t.enabled ? t.signals.length : '未启用' }}
           </span>
           <span
-            v-if="famHealth[f]?.pinnedFirst"
-            class="text-[9px] px-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-            >门禁置顶</span
+            v-if="gateOf(t).blocked"
+            class="text-[9px] px-1 rounded bg-bear/25 text-bear border border-bear/50"
+            >水印</span
           >
           <span
-            v-if="famHealth[f]?.highRisk"
-            class="text-[9px] px-1 rounded bg-bear/20 text-bear border border-bear/40"
-            >高风险</span
+            v-else-if="gateOf(t).highRisk"
+            class="text-[9px] px-1 rounded bg-bear/15 text-bear border border-bear/40"
+            >红灯</span
           >
         </button>
         <span v-if="gateNote" class="text-[10px] text-gray-600">{{ gateNote }}</span>
       </div>
 
-      <!-- ③ 当前族标题 + 口径说明 + 视图切换 -->
-      <div class="flex items-start justify-between gap-3 mb-2">
+      <!-- ④ 当前策略头：名字 + 健康度 + 口径 + 计数 + 视图 -->
+      <div v-if="currentTab" class="flex items-start justify-between gap-3 mb-2">
         <div class="min-w-0">
-          <h2 class="text-sm font-bold text-gray-100 flex items-center gap-2">
-            {{ FAMILY_TITLE[currentTab] }}
-            <span class="text-[10px] font-normal px-1.5 py-0.5 rounded border" :class="statusClass(currentTab)">
-              {{ statusText(currentTab) }}
+          <h2 class="text-sm font-bold text-gray-100 flex items-center gap-2 flex-wrap">
+            {{ currentTab.name }}
+            <span class="text-[10px] font-normal px-1.5 py-0.5 rounded border" :class="statusClass(currentGate)">
+              {{ statusText(currentGate) }}
+            </span>
+            <span class="text-[10px] font-normal px-1.5 py-0.5 rounded bg-panel2 text-gray-400">
+              {{ scoreLabel }}
             </span>
           </h2>
-          <p class="text-[11px] text-gray-500 mt-1">{{ FAMILY_SUB[currentTab] }}</p>
+          <p class="text-[11px] text-gray-500 mt-1">{{ currentProfile?.method }}</p>
+          <p class="text-[10px] text-gray-600 mt-0.5">{{ regimeText }}</p>
         </div>
         <div class="flex items-center gap-2 shrink-0">
           <span class="text-[11px] text-gray-500">
-            展示 <b class="text-gray-300">{{ listOf.length }}</b>
-            <template v-if="totalOf !== null"> / 候选 {{ totalOf }}</template> 只
+            展示 <b class="text-gray-300">{{ currentTab.signals.length }}</b>
+            <template v-if="currentTab.total > currentTab.signals.length">
+              / 候选 {{ currentTab.total }}
+            </template> 只
             <span v-if="hiddenCount > 0" class="text-warn">（另有 {{ hiddenCount }} 只未展示）</span>
           </span>
           <div class="flex items-center gap-0.5 rounded-lg border border-edge p-0.5">
@@ -694,38 +831,73 @@ function doFillMissing(): void {
         </div>
       </div>
 
-      <!-- ④ 本族红灯提示：贴在榜单头上，不需要用户自己去健康度页找 -->
+      <!-- ⑤ 本策略红灯横幅：贴在榜单头上，不需要用户自己去健康度页找 -->
       <div
-        v-if="isHighRisk(currentTab)"
-        class="mb-2 rounded-lg border border-bear/40 bg-bear/5 px-3 py-2 text-[11px] text-bear/90 leading-relaxed"
+        v-if="currentTab && currentGate?.highRisk"
+        class="mb-2 rounded-lg border border-bear/40 bg-bear/5 px-3 py-2 text-[11px] leading-relaxed"
       >
-        本族历史检验已亮红灯：下列候选<strong>全部</strong>标为高风险，仅作研究观察，不构成买入建议。
-        历史回测/参数网格没有给出稳定超额，别把「今天有信号」当成进场理由。
+        <div class="text-bear">
+          <b>本策略历史检验已亮红灯</b>：下列候选<strong>全部</strong>按高风险处理，仅作研究观察，不构成买入建议。
+          {{ healthOf(currentTab.id)?.reason }}
+        </div>
+        <div v-if="currentGate.unsuitable" class="mt-1 text-bear/90">
+          ⚠ 且当前市场为「{{ regime?.state }}」，与本策略逻辑不适配：已打
+          <b>「{{ currentGate.watermark }}」</b>强制水印，并<b>剥夺交易优先级</b>（共振池剔除、卡片置灰）。
+        </div>
+        <div v-else class="mt-1 text-gray-500">
+          当前市场状态未判为不适配 → 只打标，不剥夺优先级（水印只在「红灯 + 不适配」同时成立时出现）。
+        </div>
+      </div>
+      <!-- 仅市场不适配（策略本身未见红灯）：只提示，不降级 -->
+      <div
+        v-else-if="currentTab && currentGate?.unsuitable"
+        class="mb-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300/90 leading-relaxed"
+      >
+        当前市场为「{{ regime?.state }}」，与这类逻辑不完全适配 —— {{ currentGate.reason }}
       </div>
 
-      <!-- ⑤ 空榜：说清是「本族今天没命中」，不是「市场没机会」 -->
+      <!-- ⑥ 未启用 -->
       <div
-        v-if="listOf.length === 0"
+        v-if="currentTab && !currentTab.enabled"
         class="rounded-xl border border-edge bg-panel2/30 px-4 py-10 text-center text-xs text-gray-500"
       >
-        {{ emptyHint }}
+        本策略当前<strong>未启用</strong>：去「策略配置」打开后才会产生信号。
+        <span class="block mt-1 text-[11px] text-gray-600">
+          （未启用的策略不参与选股，所以这里不是「0 信号」，而是「没在跑」。）
+        </span>
       </div>
 
-      <!-- ⑥ 紧凑表格：列按族变化（视图B 不出「趋势 / 强度」列） -->
-      <div v-else-if="viewMode === 'table'" class="rounded-xl border border-edge overflow-hidden">
+      <!-- ⑦ 0 信号：必须说清是「今天没命中」，不是「系统坏了」 -->
+      <div
+        v-else-if="currentTab && currentTab.total === 0"
+        class="rounded-xl border border-edge bg-panel2/30 px-4 py-10 text-center"
+      >
+        <div class="text-2xl font-bold text-gray-500">0 信号</div>
+        <div class="text-xs text-gray-500 mt-2">
+          「{{ currentTab.name }}」在本次数据的 {{ store.dbStatus.poolCount || '—' }} 只标的里没有命中。
+        </div>
+        <div class="text-[11px] text-gray-600 mt-1">
+          这是「今天没有符合该策略条件的票」，不是故障；本榜单不会为了凑数放宽条件。
+        </div>
+      </div>
+
+      <!-- ⑧ 紧凑表格：列 = 该策略自己的维度（不同 Tab 列不同） -->
+      <div v-else-if="currentTab && viewMode === 'table'" class="rounded-xl border border-edge overflow-hidden">
         <table class="w-full text-[12px] border-collapse">
           <thead>
             <tr class="bg-panel2/70 text-gray-500 text-[11px]">
               <th class="w-9 px-2 py-1.5 text-right font-normal">#</th>
               <th class="px-2 py-1.5 text-left font-normal w-[92px]">代码</th>
-              <th class="px-2 py-1.5 text-left font-normal w-[128px]">名称</th>
-              <th class="px-2 py-1.5 text-left font-normal w-[140px]">{{ scoreLabel }}</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[132px]">名称</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[132px]">{{ scoreLabel }}</th>
               <th
-                v-for="c in factorCols"
-                :key="c.key"
-                class="px-2 py-1.5 text-right font-normal w-[62px]"
+                v-for="d in dims"
+                :key="d.key"
+                class="px-2 py-1.5 text-right font-normal"
+                :style="{ minWidth: '64px' }"
+                :title="`权重 ${Math.round(d.weight * 100)}%（本策略专属维度）`"
               >
-                {{ c.label }}
+                {{ d.label }}
               </th>
               <th class="px-2 py-1.5 text-right font-normal w-[78px]">现价</th>
               <th class="px-2 py-1.5 text-left font-normal">触发理由</th>
@@ -734,9 +906,10 @@ function doFillMissing(): void {
           </thead>
           <tbody>
             <tr
-              v-for="(s, i) in listOf"
+              v-for="(s, i) in currentTab.signals"
               :key="s.code + s.date"
               class="border-t border-edge/60 hover:bg-panel2/50 transition-colors"
+              :class="currentGate?.blocked ? 'opacity-70' : ''"
             >
               <td class="px-2 py-1 text-right text-gray-600 num">{{ i + 1 }}</td>
               <td class="px-2 py-1 font-mono text-gray-400 whitespace-nowrap">{{ s.code }}</td>
@@ -753,42 +926,48 @@ function doFillMissing(): void {
                   class="ml-1 text-[9px] px-1 rounded bg-accent/15 text-accent align-middle"
                   :title="String(s.extra?.strategyIds ?? '')"
                 >
-                  +{{ hitsOf(s) - 1 }}
+                  另被 {{ hitsOf(s) - 1 }} 策略选中
                 </span>
                 <span
-                  v-if="isHighRisk(currentTab)"
+                  v-if="currentGate?.blocked"
+                  class="ml-1 text-[9px] px-1 rounded bg-bear/20 text-bear align-middle"
+                  :title="currentGate?.reason"
+                  >{{ currentGate?.watermark }}</span
+                >
+                <span
+                  v-else-if="currentGate?.highRisk"
                   class="ml-1 text-[9px] px-1 rounded bg-bear/15 text-bear align-middle"
-                  title="本族历史检验亮红灯，按高风险处理"
+                  title="本策略历史检验亮红灯，按高风险处理"
                   >高风险</span
                 >
               </td>
               <td class="px-2 py-1">
                 <div class="flex items-center gap-1.5">
                   <span class="num font-semibold text-accent text-right w-7 shrink-0">
-                    {{ familyScoreOf(s) }}
+                    {{ strategyScoreOf(s) }}
                   </span>
                   <span class="h-1.5 flex-1 min-w-[36px] rounded-full bg-panel2 overflow-hidden">
                     <span
                       class="block h-full rounded-full"
-                      :class="currentTab === 'trend' ? 'bg-accent' : 'bg-purple-400'"
-                      :style="{ width: `${Math.max(6, Math.round((familyScoreOf(s) / maxFamilyScore) * 100))}%` }"
+                      :class="currentGate?.blocked ? 'bg-bear/70' : 'bg-accent'"
+                      :style="{ width: `${Math.max(6, Math.round((strategyScoreOf(s) / maxScore) * 100))}%` }"
                     />
                   </span>
                 </div>
               </td>
               <td
-                v-for="c in factorCols"
-                :key="c.key"
+                v-for="d in dims"
+                :key="d.key"
                 class="px-2 py-1 text-right num text-gray-300"
-                :title="fTip(s, c.key)"
+                :title="fTip(s, d.key)"
               >
-                {{ fScore(s, c.key) ?? '—' }}
+                {{ fScore(s, d.key) ?? '—' }}
               </td>
               <td class="px-2 py-1 text-right num text-bull whitespace-nowrap">
                 ¥{{ s.price.toFixed(2) }}
               </td>
               <td class="px-2 py-1 text-gray-500">
-                <span class="block truncate max-w-[400px]" :title="s.reason">{{ s.reason }}</span>
+                <span class="block truncate max-w-[380px]" :title="s.reason">{{ s.reason }}</span>
               </td>
               <td class="px-2 py-1 text-right text-gray-600 num whitespace-nowrap">{{ s.date }}</td>
             </tr>
@@ -796,14 +975,19 @@ function doFillMissing(): void {
         </table>
       </div>
 
-      <!-- ⑦ 卡片详情：反转族不画 7 因子雷达（那套含趋势/强度），改画家族因子条 -->
-      <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
+      <!-- ⑨ 卡片详情：雷达维度随策略变化，红灯/水印跟随门禁 -->
+      <div
+        v-else-if="currentTab"
+        class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3"
+      >
         <StockCard
-          v-for="(s, i) in listOf"
+          v-for="(s, i) in currentTab.signals"
           :key="s.code + s.date"
           :signal="s"
           :rank="i + 1"
-          :high-risk="isHighRisk(currentTab)"
+          :high-risk="currentGate?.highRisk"
+          :blocked="currentGate?.blocked"
+          :watermark="currentGate?.watermark"
         />
       </div>
     </div>

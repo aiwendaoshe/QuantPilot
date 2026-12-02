@@ -1,5 +1,10 @@
 import { defineStore } from 'pinia';
 import type { Signal, StrategyId, StrategyFamily } from '@shared/types/signal';
+import type {
+  MarketRegime,
+  ResonanceEntry,
+  StrategyBoardBucket,
+} from '@shared/types/ipc';
 import type { StrategyMeta, StrategyConfig } from '@shared/types/strategy';
 import type { StockDetail } from '@shared/types/stock';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from '@shared/types/backtest';
@@ -56,6 +61,14 @@ export interface ScreenMeta {
   familyTotals?: Record<StrategyFamily, number>;
   /** v0.9.59：本次启用的家族（决定显示哪几个视图，而不是永远画两个空榜） */
   activeFamilies?: StrategyFamily[];
+  /**
+   * v0.9.61：分策略桶（每个启用策略一个，桶内 Top10）与多策略共振池。
+   * ★ 原样保存后端结果，前端**不重排、不截断**：一旦本地再排一次，各策略自己的尺子就白算了。
+   */
+  buckets?: StrategyBoardBucket[];
+  resonance?: ResonanceEntry[];
+  /** v0.9.61：本次选股池的等权市场宽度（样本不足为 null） */
+  marketRegime?: MarketRegime | null;
 }
 
 interface StockState {
@@ -199,7 +212,13 @@ export const useStockStore = defineStore('stock', {
       this.screening = true;
       const useScope = scope ?? this.screenScope;
       try {
-        const res = await quantApi().invoke('screener:run', { force, scope: useScope });
+        // v0.9.61：显式要「分策略榜单」口径（每策略 Top10 + 共振池）。
+        // 不带 board 的话后端仍按 v0.9.59 的两族口径返回，界面会拿不到桶。
+        const res = await quantApi().invoke('screener:run', {
+          force,
+          scope: useScope,
+          board: 'strategy',
+        });
         // 命中缓存就立刻收起进度文案，别让用户看到一次无意义的「正在运行策略引擎…」
         this.screening = !res.cached;
         // v0.9.59：**前端不再重排、不再截断**。
@@ -214,6 +233,9 @@ export const useStockStore = defineStore('stock', {
           filteredCount: res.filteredCount,
           familyTotals: res.familyTotals,
           activeFamilies: res.activeFamilies,
+          buckets: res.buckets,
+          resonance: res.resonance,
+          marketRegime: res.marketRegime,
         };
       } finally {
         this.loading = false;

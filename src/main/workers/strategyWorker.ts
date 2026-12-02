@@ -9,9 +9,13 @@ import { parentPort } from 'node:worker_threads';
 import { allStrategies } from '../../../strategy/registry';
 import { runBacktest } from '../../../strategy/backtest';
 import { buildConfigSnapshot } from '../../../strategy/configSnapshot';
-import { aggregateSignals, aggregateByFamily } from '../../../strategy/aggregate';
+import { aggregateSignals, aggregateByFamily, aggregateByStrategy } from '../../../strategy/aggregate';
 // v0.9.59：家族分注解（在有 K 线的地方算，渲染层只消费）
 import { annotateFamily, familyOfType } from '../../../strategy/familyScore';
+// v0.9.61：策略专属分（每个策略自己的维度）+ 市场宽度状态（等权横截面，不预测）
+import { annotateStrategyScore } from '../../../strategy/strategyScore';
+import { buildMarketRegime, breadthSampleOf } from '../../../strategy/marketRegime';
+import type { StrategyBoardBucket, ResonanceEntry, MarketRegime } from '../../../src/shared/types/ipc';
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
@@ -90,6 +94,10 @@ function handleScreener(
   financialExcluded: number;
   familyTotals?: Record<'trend' | 'reversal', number>;
   activeFamilies?: Array<'trend' | 'reversal'>;
+  /** v0.9.61：分策略榜单 / 共振池 / 市场宽度（仅 board==='strategy' 时产出前两项） */
+  buckets?: StrategyBoardBucket[];
+  resonance?: ResonanceEntry[];
+  marketRegime?: MarketRegime | null;
 } {
   const strategies = allStrategies();
   for (const s of strategies) {
@@ -107,8 +115,22 @@ function handleScreener(
     const fam = familyOfType(s.meta.type);
     if (!activeFamilies.includes(fam)) activeFamilies.push(fam);
   }
-  /** 榜单口径：缺省 = 分族（仪表盘）；false = 单榜（资金路径，保持 v0.9.58） */
+  /** 榜单口径：缺省 = 分族；false = 单榜（资金路径，保持 v0.9.58 逐字行为） */
   const familySplit = req.familySplit !== false;
+  /**
+   * v0.9.61 仪表盘口径：strategy = 每个启用策略一个独立 Tab（各自 Top10）；
+   * family = v0.9.59 的两族榜单（保留兼容）。资金路径 familySplit:false 优先，仍是单榜。
+   */
+  const board: 'strategy' | 'family' = req.board === 'strategy' ? 'strategy' : 'family';
+  /** 策略 id → 家族/类型：空桶没有 signal 可反推，必须由注册表注入 */
+  const typeOf = new Map(strategies.map((x) => [x.id, x.meta.type] as const));
+  /** 本次启用的策略（顺序 = 注册表顺序），决定出几个 Tab、以及 0 信号也要出桶 */
+  const enabledIds = strategies.filter((x) => x.getConfig().enabled).map((x) => x.id);
+  /**
+   * 市场宽度样本：每只**通过口径过滤**的标的贡献一条（20 日收益 + 是否站上 MA20/MA60）。
+   * 只做横截面统计，不参与任何打分，也不回写信号。
+   */
+  const breadth: Parameters<typeof buildMarketRegime>[0][number][] = [];
   /* ---- v0.9.44 口径过滤：在池扫描阶段就排除，而不是选完 TopN 再筛 ---- */
   const exSt = req.filter?.excludeSt === true;
   const exDelist = req.filter?.excludeDelisting === true;
@@ -205,12 +227,15 @@ function handleScreener(
       }
       const bars = asOf ? series.bars.filter((b) => b.date <= asOf) : series.bars;
       if (bars.length === 0) continue;
+      const sample = breadthSampleOf(bars);
+      if (sample) breadth.push(sample);
       for (const strat of strategies) {
         if (!strat.getConfig().enabled) continue;
         const sig = strat.generateSignal(bars, withSector(series.meta));
         if (sig) {
           markSectorReal(sig, series.meta.code);
           annotateFamily(sig, bars);
+          annotateStrategyScore(sig, bars);
           signals.push(sig);
         }
       }
@@ -222,6 +247,23 @@ function handleScreener(
         filteredCount: filtered.size,
         financialUnknown,
         financialExcluded,
+        marketRegime: buildMarketRegime(breadth),
+      };
+    }
+    if (board === 'strategy') {
+      const sb = aggregateByStrategy(signals, {
+        strategyOrder: enabledIds,
+        familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+      });
+      return {
+        signals: sb.buckets.flatMap((b) => b.signals),
+        buckets: sb.buckets,
+        resonance: sb.resonance,
+        filteredCount: filtered.size,
+        financialUnknown,
+        financialExcluded,
+        activeFamilies,
+        marketRegime: buildMarketRegime(breadth),
       };
     }
     const agg = aggregateByFamily(signals, req.topN);
@@ -232,6 +274,7 @@ function handleScreener(
       financialExcluded,
       familyTotals: agg.totals,
       activeFamilies,
+      marketRegime: buildMarketRegime(breadth),
     };
   }
 
@@ -255,12 +298,15 @@ function handleScreener(
       }
       const slice = asOf ? bars.filter((b) => b.date <= asOf) : bars;
       if (slice.length === 0) return;
+      const sample = breadthSampleOf(slice);
+      if (sample) breadth.push(sample);
       for (const strat of strategies) {
         if (!strat.getConfig().enabled) continue;
         const sig = strat.generateSignal(slice, withSector(meta));
         if (sig) {
           markSectorReal(sig, meta.code);
           annotateFamily(sig, slice);
+          annotateStrategyScore(sig, slice);
           signals.push(sig);
         }
       }
@@ -272,6 +318,23 @@ function handleScreener(
       filteredCount,
       financialUnknown,
       financialExcluded,
+      marketRegime: buildMarketRegime(breadth),
+    };
+  }
+  if (board === 'strategy') {
+    const sb = aggregateByStrategy(signals, {
+      strategyOrder: enabledIds,
+      familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+    });
+    return {
+      signals: sb.buckets.flatMap((b) => b.signals),
+      buckets: sb.buckets,
+      resonance: sb.resonance,
+      filteredCount,
+      financialUnknown,
+      financialExcluded,
+      activeFamilies,
+      marketRegime: buildMarketRegime(breadth),
     };
   }
   const agg = aggregateByFamily(signals, req.topN);
@@ -282,6 +345,7 @@ function handleScreener(
     financialExcluded,
     familyTotals: agg.totals,
     activeFamilies,
+    marketRegime: buildMarketRegime(breadth),
   };
 }
 
@@ -666,6 +730,9 @@ function handle(req: WorkerRequest): WorkerResponse {
           // 无法区分「就这么多」与「还有 N 只没展示」，也没法决定显示哪个视图。
           familyTotals: out.familyTotals,
           activeFamilies: out.activeFamilies,
+          buckets: out.buckets,
+          resonance: out.resonance,
+          marketRegime: out.marketRegime,
         };
       }
     }
