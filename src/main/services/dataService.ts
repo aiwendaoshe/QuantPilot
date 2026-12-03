@@ -872,6 +872,10 @@ export const dataService = {
     dailySource: ProviderId;
     dailyBreaker: 'closed' | 'open' | 'half-open';
     degraded: boolean;
+    fallbackProvider: ProviderId | null;
+    fallbackUsed: number;
+    fallbackRejected: number;
+    fallbackAt: string | null;
   } {
     const d = getDb();
     const stockCount = (d.prepare('SELECT COUNT(*) c FROM stocks').get() as { c: number }).c;
@@ -890,8 +894,12 @@ export const dataService = {
     const range = { f: stat.barFrom || null, t: stat.barTo || null };
     const cov = getMeta('amountCoverage');
     const covN = cov === null ? NaN : Number(cov);
-    // M6：日 K 源健康快照（锁死腾讯 qfq、无兜底，熔断=停摆）
+    // M6/v0.9.72：主源健康快照 + 最近一次兜底统计（两者必须同时展示，不能互相替代）
     const daily = dailySourceHealth();
+    const fallbackProviderRaw = getMeta('dailyFallback.provider');
+    const fallbackUsedRaw = Number(getMeta('dailyFallback.used'));
+    const fallbackRejectedRaw = Number(getMeta('dailyFallback.rejected'));
+    const fallbackAtRaw = getMeta('dailyFallback.at');
     return {
       stockCount,
       poolCount,
@@ -908,6 +916,12 @@ export const dataService = {
       dailySource: daily.provider,
       dailyBreaker: daily.breaker,
       degraded: daily.breaker !== 'closed',
+      fallbackProvider:
+        fallbackProviderRaw === 'tickflow' ? ('tickflow' as ProviderId) : null,
+      fallbackUsed: Number.isFinite(fallbackUsedRaw) && fallbackUsedRaw > 0 ? fallbackUsedRaw : 0,
+      fallbackRejected:
+        Number.isFinite(fallbackRejectedRaw) && fallbackRejectedRaw > 0 ? fallbackRejectedRaw : 0,
+      fallbackAt: fallbackAtRaw && fallbackAtRaw.length > 0 ? fallbackAtRaw : null,
     };
   },
 
@@ -2649,6 +2663,19 @@ async function runNodePath(
   } finally {
     pullActive = false;
   }
+  // v0.9.72：兜底统计每次拉取都覆盖写 —— 主源恢复后必须归零，
+  // 绝不能让上一次的「TickFlow 兜底 1000 只」残留在界面上误导。
+  setMeta('dailyFallback.provider', stats.fallbackUsed > 0 ? 'tickflow' : '');
+  setMeta('dailyFallback.used', String(stats.fallbackUsed));
+  setMeta('dailyFallback.rejected', String(stats.fallbackRejected));
+  setMeta(
+    'dailyFallback.at',
+    stats.fallbackUsed > 0 || stats.fallbackRejected > 0 ? new Date().toISOString() : '',
+  );
+  if (stats.fallbackSamples.length > 0) {
+    setMeta('dailyFallback.samples', JSON.stringify(stats.fallbackSamples.slice(0, 5)));
+  }
+
   // 拉取结束后重算一次计数（≈744ms，一次拉取只付一次；此后 getStatus 全是毫秒级）
   refreshDataStat();
 

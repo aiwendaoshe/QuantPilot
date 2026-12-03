@@ -216,7 +216,8 @@ const providerLabel = (id: ProviderId): string =>
 /**
  * 日 K 锁死源的状态灯（M6）。
  * 之前这里写死一个永远绿的点 —— 腾讯真熔断了也照样显示「正常」，属误导。
- * 改为复用 lampOf 读真实 breaker 状态；日 K 无降级兜底，熔断=拉不到，要让用户看见。
+ * 改为复用 lampOf 读真实 breaker 状态；v0.9.72 起腾讯熔断会自动尝试 TickFlow 兜底，
+ * 但主源状态灯仍代表主源，兜底是否真的供数看 store.dbStatus.fallback*，不许混为一谈。
  */
 const dailyLamp = computed(() => lampOf(cfg.value?.dailyLock.provider ?? 'tencent'));
 
@@ -502,13 +503,24 @@ const okCls = (ok: boolean): string =>
                   <span class="w-1.5 h-1.5 rounded-full" :class="dailyLamp.cls" :title="dailyLamp.text" />
                   {{ providerLabel(cfg.dailyLock.provider) }} · 前复权（qfq）
                 </span>
-                <span class="text-[11px] text-gray-600">接口固定，不可切换</span>
+                <span class="text-[11px] text-gray-600">主源固定，不可切换</span>
                 <span
                   v-if="dailyLamp.text === '熔断' || dailyLamp.text === '探测中'"
                   class="text-[11px] text-amber-300/90"
                 >
-                  {{ dailyLamp.text === '熔断' ? '源已熔断，暂时拉不到新 K 线（无自动降级兜底）' : '源恢复探测中…' }}
+                  {{ dailyLamp.text === '熔断' ? '主源已熔断，将自动尝试 TickFlow 同口径兜底' : '源恢复探测中…' }}
                 </span>
+              </div>
+              <div
+                v-if="store.dbStatus.fallbackUsed > 0 || store.dbStatus.fallbackRejected > 0"
+                class="mt-1.5 text-[11px] text-amber-300/90"
+              >
+                最近一次拉取：TickFlow 兜底 {{ store.dbStatus.fallbackUsed }} 只 /
+                重叠根对拍拒绝 {{ store.dbStatus.fallbackRejected }} 只
+                <span v-if="store.dbStatus.fallbackAt">
+                  （{{ new Date(store.dbStatus.fallbackAt).toLocaleString('zh-CN') }}）
+                </span>
+                —— 仅追加通过同口径对拍的新根，历史不覆盖。
               </div>
 
               <div v-else class="mt-2 grid gap-2">

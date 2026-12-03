@@ -934,7 +934,7 @@ export interface IpcRequestMap {
  * 那是 R1 已经踩过的坑：换源后旧判据恒为 false，守卫形同虚设（见 services/mockGuard.ts）。
  * 除 'mock' 之外的都是真实行情，只是取的源不同。
  */
-export type DataSourceId = 'baostock' | 'tencent' | 'sina' | 'tdx' | 'mock';
+export type DataSourceId = 'baostock' | 'tencent' | 'sina' | 'tdx' | 'tickflow' | 'mock';
 
 /**
  * 能力层（P4）：界面上「数据源」分三层各自选源。
@@ -943,7 +943,7 @@ export type DataSourceId = 'baostock' | 'tencent' | 'sina' | 'tdx' | 'mock';
 export type Capability = 'universe' | 'snapshot' | 'dailyBars';
 
 /** 行情源标识（与 providers/types.ts 的 ProviderId 同名同源，渲染层直接复用） */
-export type ProviderId = 'tencent' | 'sina' | 'tdx';
+export type ProviderId = 'tencent' | 'sina' | 'tdx' | 'tickflow';
 
 /** 拉取引擎：node（默认，零依赖）/ python（旧 baostock 实验路径） */
 export type PullEngine = 'node' | 'python';
@@ -1040,18 +1040,26 @@ export interface DbStatus {
    */
   engine: PullEngine;
   /**
-   * 当前日 K 数据源（M6）：日 K 层锁死腾讯 qfq、无降级兜底，这个字段就是它。
-   * UI 用来明示「日 K 来自哪个源」，避免用户不知道数据出处。
+   * 当前日 K **主源**（M6）：锁死腾讯 qfq，用户不可切换；v0.9.72 起主源故障时可自动走
+   * TickFlow 同口径备用源（见 fallback* 字段），但 LOCKED 与主源标识都不变。
    */
   dailySource: ProviderId;
   /** 日 K 源熔断状态（M6）：closed=正常 / open=已熔断（日 K 暂不可用）/ half-open=试探中 */
   dailyBreaker: 'closed' | 'open' | 'half-open';
   /**
-   * 日 K 是否处于「降级/不可用」态（M6）。
-   * 日 K 无自动回退次源，所以 open/half-open 就等于腾讯在熔断 —— UI 应显式警示，
-   * 绝不能让用户在腾讯挂掉时还以为「只是没数据」。
+   * 日 K 主源是否处于「降级/不可用」态（M6）。
+   * open/half-open = 腾讯熔断；v0.9.72 起仍可能由 TickFlow 兜底，
+   * UI 必须同时展示 fallbackUsed/fallbackRejected，不能只说「拉不到」。
    */
   degraded: boolean;
+  /** 最近一次拉取实际兜底成功的源（null = 未走兜底）；目前只可能是 tickflow */
+  fallbackProvider: ProviderId | null;
+  /** 最近一次拉取由兜底源供数的标的数 */
+  fallbackUsed: number;
+  /** 因跨源重叠根对拍不一致被整只拒绝写入的标的数（保护历史库，不算失败） */
+  fallbackRejected: number;
+  /** 最近一次发生兜底的拉取时间（ISO） */
+  fallbackAt: string | null;
 }
 
 /** 数据健康（v0.9.2）：本地标的覆盖度——universeSize 缺失表示尚未跑过全市场口径回填 */

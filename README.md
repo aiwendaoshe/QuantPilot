@@ -263,7 +263,7 @@ npm run dist:win      # 仅 Windows：release/QuantPilot-Setup-0.9.9.exe
 ## 数据源说明
 
 - **默认 Node 内置源（v0.9.4 起弃用 Python/baostock 主链路）**：`pullRunner.ts` 的 `runNodePath()` 经腾讯财经 `proxy.finance.qq.com` 前复权日 K 接口拉取全市场约 5400 只（沪深主板/创业板/科创板，不含北交所）写入 SQLite，**无需本机安装 Python**。安装包已不再附带 Python 数据桥（`electron-builder.yml` 的 `extraResources.python` 已删除），Python/baostock 仅作为 dev 实验引擎（`meta.pullEngine='python'`）保留在源码层，切到该引擎时设置页会如实提示「安装包未附带 Python 数据桥」。
-- **三层 Provider 选源**：`MarketDataProvider` + 注册表 + 熔断（Breaker），按 `Capability='universe'|'snapshot'|'dailyBars'` 各自选源；`dailyBars` 层**锁死腾讯 qfq**（`LOCKED={dailyBars:'tencent'}`，非法切换直接 throw），用户偏好 `preferred` 持久化到 `meta.providerPref.<cap>`，某层熔断时自动回退次源。
+- **三层 Provider 选源**：`MarketDataProvider` + 注册表 + 熔断（Breaker），按 `Capability='universe'|'snapshot'|'dailyBars'` 各自选源；`dailyBars` 层**锁死腾讯 qfq**（`LOCKED={dailyBars:'tencent'}`，非法切换直接 throw），用户偏好 `preferred` 持久化到 `meta.providerPref.<cap>`。v0.9.72 起腾讯两个 host 都失败会自动回退 TickFlow（同为 qfq、免费层、盘中不更新）；仅追加与库内最近 3 个重叠交易日 OHLC 一致（容差 0.05 元）的新根，不一致整只跳过、历史不覆盖，统计经 `DbStatus.fallback*` 明示。
 - **写入语义（诚实、只续不重灌）**：`date < 库内最后一根` 跳过；`==` 执行 UPSERT（`amount` 用 `CASE WHEN daily.amount>0 THEN daily.amount ELSE excluded.amount` 保真）；`>` 才 INSERT；成交额缺口**如实暴露**（`meta.amountCoverage`），绝不 `volume×close` 估算；个别 `no-data`（如大比例除权股）单列统计、不重试、不计失败。
 - **已知口径偏差名单** `meta.knownAdjustBias`（4 条：3 条 `preClose` 未复权已修复 + 1 条 `missing-qfq` 已证伪留档）：`adjustBias.ts` 顶层不依赖 electron，解析失败降级为空名单；设置页黄框如实列出并注明「留档，非实时检测结果」。
 - **状态诚实标注**：`meta.dataSource` 区分「演示数据 / 真实行情」，状态条与 `DbStatus`（`provider/adjust/amountCoverage/engine`）显式可见，杜绝 mock 冒充真实更新时间或覆盖真实库。
@@ -1070,7 +1070,7 @@ v0.9.2 实机验收发现：全新安装后仪表盘**既没有黄条也没有�
 ### M6 · 数据韧性
 - **日K host 级 failover**（v0.9.12）：腾讯 fqkline 主源 `proxy.finance.qq.com` + 备用 `web.ifzq.gtimg.cn`（实测老 host 已恢复可用、与主源 qfq **逐字节一致**），传输层失败自动切换——**同源同口径，不碰 LOCKED、不污染 qfq 库**。
 - **明示数据源**：`DbStatus` 暴露 `dailySource/dailyBreaker/degraded`，仪表盘与设置页显示「日K源 腾讯财经·qfq 复权」，熔断时显式警示。
-- **诚实边界（实测证伪，如实放弃）**：日K**没有第二个 qfq 源**（sina/tdx 均不复权，强行开 LOCKED 只会造空候选）；`amount` 源**结构性不提供**（腾讯/新浪日K都只有 6 字段，163/东财本机不可用）——故 amount 历史缺口当前网络下无源可补，非代码问题。
+- **诚实边界（2026-10 实测结论，v0.9.72 部分更正）**：当时 sina/tdx 均不复权、东财本机不可用，故判定「日K没有第二个 qfq 源、amount 历史缺口无源可补」。**v0.9.72 实测发现此结论已过期**：TickFlow 免费层 `adjust=forward` 与 AshareAPI `/v1/kline` 都给前复权；前者已被接为同口径兜底源（30 只×20 根对拍，最新根 30/30 一致）。sina/tdx 仍不得进 qfq 库。`amount` 腾讯/新浪仍结构性不提供，历史缺口不估算、不伪造。
 
 ### ⚠️ 工程铁律修复：worker 静默打老产物
 出包核对时发现 **worker 产物长期停留在旧版本**——`dist:win` 的构建流程**从不编译 worker**（worker 由 `tsconfig.worker.json` 产出），导致改 worker/strategy 的代码进不了安装包。**已修**：`build = vite build && tsc -p tsconfig.worker.json`。此后改 worker 后须核对 `dist-electron/src/main/workers/strategyWorker.js` 时间戳。

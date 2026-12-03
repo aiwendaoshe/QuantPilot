@@ -17,7 +17,8 @@ export type AdjustMode = 'qfq' | 'hfq' | 'none';
 /** DB 主键市场前缀 */
 export type MarketCode = 'sh' | 'sz' | 'bj';
 
-export type ProviderId = 'tencent' | 'sina' | 'tdx';
+/** tickflow = v0.9.72 起的前复权备用源（仅日 K，免费层，需重叠根对拍后才写库） */
+export type ProviderId = 'tencent' | 'sina' | 'tdx' | 'tickflow';
 
 /** provider 归一后的单根日 K；单位见文件头 */
 export interface ProviderBar {

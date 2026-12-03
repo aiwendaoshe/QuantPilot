@@ -111,6 +111,12 @@ export interface NodePullStats {
   crossSourceDegraded: number;
   /** 被阻止写入的明细（code + date + 差异 + 两侧 close） */
   blocked: CrossSourceBlockRecord[];
+  /** v0.9.72：由 TickFlow 兜底供数的标的数（主源故障时） */
+  fallbackUsed: number;
+  /** v0.9.72：兜底源与库内重叠根对拍不一致、整只拒绝写入的标的数 */
+  fallbackRejected: number;
+  /** v0.9.72：兜底拒绝/通过的样例（最多 20 条，供日志与 UI 明示） */
+  fallbackSamples: string[];
 }
 
 export interface NodePullDeps {
@@ -303,6 +309,101 @@ async function filterBarsByCrossSource(
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// v0.9.72：跨源兜底的重叠根对拍闸门
+// ---------------------------------------------------------------------------
+
+/** 对拍只需要四个价格字段；由调用方从库内取最近 5 根 */
+export interface OverlapPriceBar {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+/** 兜底源允许的绝对价格偏差（元）：正常同口径只差 2 位小数四舍五入，1% 级别的复权因子漂移会被拦下 */
+export const FALLBACK_PRICE_TOL = 0.05;
+const FALLBACK_OVERLAP_DATES = 3;
+
+export interface FallbackOverlapInput {
+  provider: ProviderId;
+  dbBars: readonly OverlapPriceBar[];
+  fetchedBars: readonly ProviderBar[];
+  tolerance?: number;
+}
+
+export interface FallbackOverlapResult {
+  ok: boolean;
+  reason: string;
+  checkedDates: string[];
+  worstDiff: number;
+}
+
+/**
+ * 纯函数：兜底源写库前的重叠根对拍。
+ *
+ * 主源（tencent）直接放行 —— 它本来就是库内口径的定义者。
+ * 兜底源（tickflow）虽然同声明 qfq，但不同实现的复权因子会漂移（实测 sh.600882 约 1%）：
+ * 只有「与库内最近最多 3 个共同交易日的 OHLC 全部一致」才允许追加新根；
+ * 无重叠日 / 任一根超差 → 整只拒绝，绝不写库、绝不覆盖历史。
+ */
+export function checkFallbackOverlap(input: FallbackOverlapInput): FallbackOverlapResult {
+  const base: FallbackOverlapResult = { ok: true, reason: '', checkedDates: [], worstDiff: 0 };
+  if (input.provider !== 'tickflow') return { ...base, reason: '主源无需跨源对拍' };
+
+  const tol = Number.isFinite(input.tolerance) ? (input.tolerance as number) : FALLBACK_PRICE_TOL;
+  const dbByDate = new Map(input.dbBars.map((b) => [b.date, b]));
+  const fetchedByDate = new Map(input.fetchedBars.map((b) => [b.date, b]));
+  const common = [...dbByDate.keys()]
+    .filter((d) => fetchedByDate.has(d))
+    .sort()
+    .slice(-FALLBACK_OVERLAP_DATES);
+  if (common.length === 0) {
+    return {
+      ...base,
+      ok: false,
+      reason: '兜底源与库内无重叠交易日，无法证明同口径（整只跳过，历史未改动）',
+    };
+  }
+
+  let worstDiff = 0;
+  for (const date of common) {
+    const dbBar = dbByDate.get(date) as OverlapPriceBar;
+    const fb = fetchedByDate.get(date) as ProviderBar;
+    for (const key of ['open', 'high', 'low', 'close'] as const) {
+      const a = Number(dbBar[key]);
+      const b = Number(fb[key]);
+      if (!Number.isFinite(a) || !Number.isFinite(b)) {
+        return {
+          ...base,
+          ok: false,
+          checkedDates: common,
+          worstDiff,
+          reason: `${date} ${key} 非有限数值，口径无法确认（整只跳过）`,
+        };
+      }
+      const diff = Math.abs(a - b);
+      worstDiff = Math.max(worstDiff, diff);
+      if (diff > tol) {
+        return {
+          ...base,
+          ok: false,
+          checkedDates: common,
+          worstDiff: diff,
+          reason: `${date} ${key} 差异 ${diff.toFixed(4)} 元 > ${tol} 元，跨源口径不一致（整只跳过）`,
+        };
+      }
+    }
+  }
+  return {
+    ...base,
+    checkedDates: common,
+    worstDiff,
+    reason: `重叠根对拍通过（${common.join('、')}，最大偏差 ${worstDiff.toFixed(4)} 元）`,
+  };
+}
+
 /** 给任意 Promise 套一个硬超时（不取消底层请求，只看结果等不等得起） */
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) return p;
@@ -463,6 +564,9 @@ export async function runNodePull(
     crossSourceBlocked: 0,
     crossSourceDegraded: 0,
     blocked: [],
+    fallbackUsed: 0,
+    fallbackRejected: 0,
+    fallbackSamples: [],
   };
 
   // 自包含：registry 的 providers 初始为空，不装配会导致 fetchDailyBars 直接 'exhausted'。
@@ -520,6 +624,23 @@ export async function runNodePull(
       stats.noAdjust += 1;
       if (stats.failures.length < 20) stats.failures.push(`${code}: 无 ${adjust} 数据，保留库内原值`);
       return;
+    }
+
+    // v0.9.72：兜底源只允许在「与库内重叠根同口径」时追加新根。
+    // 对拍不过 = 整只跳过（不写锚点日、不覆盖历史），并如实计数给 UI。
+    if (r.provider === 'tickflow') {
+      const dbBars = db
+        .prepare('SELECT date AS date, open AS open, high AS high, low AS low, close AS close FROM daily WHERE code=? ORDER BY date DESC LIMIT 5')
+        .all(code) as OverlapPriceBar[];
+      const guard = checkFallbackOverlap({ provider: r.provider, dbBars, fetchedBars: bars });
+      if (!guard.ok) {
+        stats.fallbackRejected += 1;
+        if (stats.fallbackSamples.length < 20) stats.fallbackSamples.push(`${code}: ${guard.reason}`);
+        log('warn', `[fallback] ${code} 拒绝兜底写入：${guard.reason}`);
+        return;
+      }
+      stats.fallbackUsed += 1;
+      log('info', `[fallback] ${code} 由 TickFlow 兜底，${guard.reason}`);
     }
 
     // 跨源闸门：只挡本次待写的 code+date；历史日期在 writeOne 里本来就被跳过
@@ -622,11 +743,11 @@ export async function runNodePull(
     done: codes.length,
     total: codes.length,
     bars: stats.inserted + stats.updated,
-    message: `完成：新增 ${stats.inserted} 根 / 更新 ${stats.updated} 根 / 失败 ${stats.failed} 只 / 跨源阻止 ${stats.crossSourceBlocked} 根`,
+    message: `完成：新增 ${stats.inserted} 根 / 更新 ${stats.updated} 根 / 失败 ${stats.failed} 只 / 跨源阻止 ${stats.crossSourceBlocked} 根 / 兜底 ${stats.fallbackUsed} 只（对拍拒绝 ${stats.fallbackRejected}）`,
   });
   log(
     'info',
-    `[pullRunner] 完成 inserted=${stats.inserted} updated=${stats.updated} skipped=${stats.skippedExisting} failed=${stats.failed} noAdjust=${stats.noAdjust} amountBackfilled=${stats.amountBackfilled} crossChecked=${stats.crossSourceChecked} crossBlocked=${stats.crossSourceBlocked} crossDegraded=${stats.crossSourceDegraded}`,
+    `[pullRunner] 完成 inserted=${stats.inserted} updated=${stats.updated} skipped=${stats.skippedExisting} failed=${stats.failed} noAdjust=${stats.noAdjust} amountBackfilled=${stats.amountBackfilled} crossChecked=${stats.crossSourceChecked} crossBlocked=${stats.crossSourceBlocked} crossDegraded=${stats.crossSourceDegraded} fallbackUsed=${stats.fallbackUsed} fallbackRejected=${stats.fallbackRejected}`,
   );
   return stats;
 }

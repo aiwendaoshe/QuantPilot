@@ -19,6 +19,7 @@ import { Breaker } from './breaker';
 import { SinaProvider } from './sinaProvider';
 import { TdxProvider } from './tdxProvider';
 import { TencentProvider } from './tencentProvider';
+import { TickFlowProvider } from './tickflowProvider';
 import type { BreakerState } from './breaker';
 import type {
   AdjustMode,
@@ -72,6 +73,11 @@ export function register(provider: MarketDataProvider): void {
 /** 默认装配：腾讯（qfq 主力）+ 新浪（名单兜底）+ TDX（实时可选） */
 export function bootstrapDefaultProviders(): void {
   register(new TencentProvider());
+  // v0.9.72：同口径 qfq 备用源，注册顺序必须排在腾讯之后。
+  // pick() 会把 preferred('tencent') 顶到最前，所以腾讯正常时绝不会用兜底；
+  // 只有腾讯两 host 都传输失败（WAF 501/超时）才轮到它。LOCKED 仍锁 tencent，
+  // setPreferred 不接受 tickflow —— 兜底是故障路径，不是用户可选项。
+  register(new TickFlowProvider());
   register(new SinaProvider());
   register(new TdxProvider());
   // 幂等：上面 register 已去重，这里再钉一次锁死层的默认首选
@@ -269,8 +275,9 @@ export function candidatesOf(cap: Capability): ProviderId[] {
  *   - closed    → 正常，腾讯在服务
  *   - open      → 已熔断（连续失败触发），日 K 暂时拉不到 → UI 必须显示「降级/不可用」
  *   - half-open → 冷却后试探中
- * 换句话说：dailyBars 层现在**没有**「自动回退到次源」这回事（M6 只做指示，不放开 LOCKED），
- * 腾讯熔断就等于日 K 停摆，UI 要把这件事告诉用户而不是静默。
+ * v0.9.72 更正：fetchDailyBars 已能在腾讯失败时回退到 TickFlow（同为 qfq，且必须过重叠根对拍），
+ * 但 LOCKED 仍锁腾讯、本函数仍只报告**主源**健康度 —— 兜底是否真的供了数，看 DbStatus.fallback*。
+ * UI 不得把「腾讯熔断」直接翻译成「完全停摆」，也不得反过来把兜底说成无风险。
  */
 export function dailySourceHealth(): { provider: ProviderId; breaker: BreakerState } {
   const id = LOCKED.dailyBars ?? 'tencent';
