@@ -28,7 +28,20 @@ export default defineConfig({
           },
           build: {
             outDir: 'dist-electron',
-            rollupOptions: { output: { entryFileNames: 'main.js' } },
+            rollupOptions: {
+              // ★ v0.9.64 启动崩溃根因修复：electron-log v5 的 src/index.js 在**运行时**
+              //   按 process.type 分支 require('./main'|'./renderer'|'./node')，Rollup 编译期
+              //   判不出来，于是把三套实现全部内联，且会内联出多份副本；每份 src/main/index.js
+              //   的模块顶层都会 onIpcInvoke('__ELECTRON_LOG__') 注册一次 IPC handler，
+              //   第二份触发 Electron 的 "Attempted to register a second handler" 直接崩在主进程。
+              //   改为运行时 require：Node 模块缓存保证全主进程只有一个实例、只注册一次。
+              //   electron-log 已随 dependencies 打进 app.asar（实测 47 个文件），可正常解析。
+              external: [
+                /^electron-log(?:\/.*)?$/,
+                /[\\/]node_modules[\\/]electron-log[\\/]/,
+              ],
+              output: { entryFileNames: 'main.js' },
+            },
           },
         },
       },
@@ -43,7 +56,14 @@ export default defineConfig({
           },
           build: {
             outDir: 'dist-electron',
-            rollupOptions: { output: { entryFileNames: 'preload.js' } },
+            rollupOptions: {
+              // 与 main 保持同一 external 口径，防止 preload 侧日后引入 electron-log 时重现重复注册
+              external: [
+                /^electron-log(?:\/.*)?$/,
+                /[\\/]node_modules[\\/]electron-log[\\/]/,
+              ],
+              output: { entryFileNames: 'preload.js' },
+            },
           },
         },
       },
