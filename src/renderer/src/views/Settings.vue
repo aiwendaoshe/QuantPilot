@@ -12,6 +12,7 @@ import type {
 import type { FinancialCoverage, FinancialPullResult } from '@shared/types/financial';
 import type { SchedulerConfig } from '@shared/types/scheduler';
 import { DEFAULT_SCHEDULER } from '@shared/types/scheduler';
+import type { DisplayZoomState } from '@shared/types/display';
 
 const api = quantApi();
 const store = useStockStore();
@@ -24,13 +25,48 @@ const running = ref(false);
  * 顺序即用户动线：先进「数据源」（行情从哪来），再看「定时任务」（什么时候跑），
  * 最后「财报数据」（口径判定要用的基本面事实）—— 前两件不做好，财报也没处用。
  */
-type SettingsTab = 'source' | 'scheduler' | 'financial';
+type SettingsTab = 'source' | 'scheduler' | 'financial' | 'display';
 const TABS: { key: SettingsTab; label: string }[] = [
   { key: 'source', label: '数据源' },
   { key: 'scheduler', label: '定时任务' },
   { key: 'financial', label: '财报数据' },
+  { key: 'display', label: '显示与字号' },
 ];
 const tab = ref<SettingsTab>('source');
+
+/* ---------------- v0.9.63 显示与字号（护眼缩放） ---------------- */
+const zoom = ref<DisplayZoomState | null>(null);
+const zoomApplying = ref(false);
+const zoomError = ref('');
+const zoomSaved = ref(false);
+
+async function loadZoom(): Promise<void> {
+  try {
+    zoom.value = await api.getDisplayZoom();
+    zoomError.value = '';
+  } catch (e) {
+    zoomError.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function setZoom(factor: number): Promise<void> {
+  zoomApplying.value = true;
+  zoomError.value = '';
+  try {
+    const r = await api.setDisplayZoom(factor);
+    if (!r.ok) {
+      zoomError.value = r.error ?? '设置失败';
+      return;
+    }
+    if (zoom.value) zoom.value = { ...zoom.value, factor: r.factor };
+    zoomSaved.value = true;
+    setTimeout(() => (zoomSaved.value = false), 1600);
+  } catch (e) {
+    zoomError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    zoomApplying.value = false;
+  }
+}
 
 /* ---------------- v0.9.45 财报数据 ---------------- */
 const finCoverage = ref<FinancialCoverage | null>(null);
@@ -178,6 +214,7 @@ onMounted(async () => {
   await store.loadSourceConfig();
   pyPathInput.value = cfg.value?.pythonPath ?? '';
   await loadFinancial();
+  await loadZoom();
 });
 
 async function save(): Promise<void> {
@@ -308,7 +345,8 @@ async function runNow(): Promise<void> {
         </template>
 
         <!-- 数据源（P4）：后台是 Node Provider 层，用户只需在这三层里挑源 -->
-    <template v-else>
+        <!-- v0.9.63：显式写成 source 分支，避免 financial/display 时误把数据源块一并渲染 -->
+    <template v-else-if="tab === 'source'">
         <h1 class="text-xl font-bold mb-4">数据源</h1>
         <div class="bg-panel2 border border-edge rounded-xl p-5 flex flex-col gap-4">
           <div class="text-xs text-gray-500">
@@ -593,6 +631,50 @@ async function runNow(): Promise<void> {
           说明：财报是<b>外部事实</b>，不是本机推演。拉取失败不会静默 —— 失败的报告期/分页会逐条列出。
           拉完之后选股结果会变（原本「没数据判不了」的标的现在能判了），这是正常的，不是 bug。
         </p>
+      </template>
+
+      <!-- ===== v0.9.63 显示与字号（护眼缩放） ===== -->
+      <template v-if="tab === 'display'">
+        <h1 class="text-xl font-bold mb-4">显示与字号</h1>
+
+        <div class="bg-panel2 border border-edge rounded-xl p-5 flex flex-col gap-4">
+          <div class="text-xs text-gray-400 leading-relaxed">
+            主子反馈「整个软件文字太小，影响视力」。这里用<b class="text-gray-200">界面整体缩放</b>一次性放大
+            所有文字、表格、图表与 K 线标注 —— 不是逐行改几百处字号（那样必然漏改，也改不到图表里的字）。
+            选档后<b class="text-gray-200">立即生效、无需重启</b>，并对主窗口、操作必读、关于窗口全部生效；
+            档位会记住，下次打开依旧。
+          </div>
+
+          <div v-if="!zoom" class="text-xs text-gray-500">正在读取当前档位…</div>
+          <template v-else>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-for="p in zoom.presets"
+                :key="p"
+                :disabled="zoomApplying"
+                @click="setZoom(p)"
+                class="px-4 py-2 rounded-lg border text-sm transition-colors disabled:opacity-50"
+                :class="
+                  Math.abs(zoom.factor - p) < 1e-6
+                    ? 'border-accent/50 bg-accent/15 text-accent font-semibold'
+                    : 'border-edge text-gray-300 hover:bg-panel'
+                "
+              >
+                {{ Math.round(p * 100) }}%
+                <span v-if="Math.abs(zoom.factor - p) < 1e-6" class="ml-1 text-[11px]">当前</span>
+              </button>
+              <span v-if="zoomSaved" class="text-xs text-emerald-400 ml-1">已应用</span>
+              <span v-if="zoomError" class="text-xs text-rose-400 ml-1">{{ zoomError }}</span>
+            </div>
+
+            <div class="text-[11px] text-gray-500 leading-relaxed border-t border-edge pt-3">
+              · 出厂默认 {{ Math.round(zoom.defaultFactor * 100) }}%（比原来的 100% 明显放大，护眼）。<br />
+              · 放大后逻辑视口会变窄，个别密集表格/看板可能触发响应式重排或需要横向滚动，属预期代价；随时切回 100% 即可复原。<br />
+              · 键盘 <b class="text-gray-300">Ctrl + 加号 / 减号 / 0</b> 是 Electron 的单窗口临时缩放，不会被保存，也不改这里的档位。<br />
+              · 本设置只影响显示，不改动任何行情、回测或模拟盘数值，<b class="text-gray-300">不构成投资建议</b>。
+            </div>
+          </template>
+        </div>
       </template>
     </div>
   </div>

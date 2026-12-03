@@ -7,6 +7,9 @@ export const IPC = {
   DETECT_PYTHON: 'data:detectPython',
   /** 设置页持久化 Python 解释器路径（meta.pythonPath） */
   SET_PYTHON_PATH: 'data:setPythonPath',
+  /** v0.9.63 显示缩放（护眼字号）：读取当前档位 / 设置并全窗口生效 */
+  DISPLAY_GET_ZOOM: 'display:getZoom',
+  DISPLAY_SET_ZOOM: 'display:setZoom',
   DATA_HEALTH: 'data:dataHealth',
   MARKET_LIST: 'market:list',
   LIMITUP_POOL: 'limitup:pool',

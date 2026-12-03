@@ -4,8 +4,12 @@ import { useStockStore } from '../stores/stockStore';
 import type { StrategyConfig, ParamValue, ParamField } from '@shared/types/strategy';
 import type { SignalType } from '@shared/types/signal';
 import { formatParamIssues, validateAllConfigs } from '@shared/strategyParamRules';
+import { defaultEnabledFor, EXPERIMENTAL_STRATEGY_IDS } from '@strategy/presets';
 
 const store = useStockStore();
+
+/** 实验策略：缺配置时默认关闭，并在卡片上给出醒目警告 */
+const isExperimental = (id: string): boolean => EXPERIMENTAL_STRATEGY_IDS.includes(id);
 
 // 本地编辑副本：id -> { enabled, params }
 const draft = reactive<Record<string, { enabled: boolean; params: Record<string, ParamValue> }>>({});
@@ -36,7 +40,7 @@ function initDraft(): void {
   }
   // 兜底：configGet 没返回（或缺失）的策略也要建条目
   for (const m of store.strategies) {
-    if (!draft[m.id]) draft[m.id] = { enabled: true, params: { ...m.defaultParams } };
+    if (!draft[m.id]) draft[m.id] = { enabled: defaultEnabledFor(m.id), params: { ...m.defaultParams } };
   }
 }
 
@@ -45,7 +49,7 @@ const list = computed(() =>
     meta: m,
     cfg:
       draft[m.id] ?? {
-        enabled: true,
+        enabled: defaultEnabledFor(m.id),
         params: { ...m.defaultParams } as Record<string, ParamValue>,
       },
   })),
@@ -68,7 +72,7 @@ const activePresetId = computed(() => {
 /** 由当前草稿组装全量配置（策略清单为准，缺条目回落到默认） */
 function draftConfigs(): StrategyConfig[] {
   return store.strategies.map((m) => {
-    const v = draft[m.id] ?? { enabled: true, params: { ...m.defaultParams } };
+    const v = draft[m.id] ?? { enabled: defaultEnabledFor(m.id), params: { ...m.defaultParams } };
     return { id: m.id, enabled: v.enabled, params: { ...v.params } };
   });
 }
@@ -98,7 +102,7 @@ async function save(): Promise<void> {
   try {
     // 以策略清单为准组装，草稿缺条目也不会丢策略
     const configs: StrategyConfig[] = store.strategies.map((m) => {
-      const v = draft[m.id] ?? { enabled: true, params: { ...m.defaultParams } };
+      const v = draft[m.id] ?? { enabled: defaultEnabledFor(m.id), params: { ...m.defaultParams } };
       // 展开成纯对象：响应式代理过不了 ipcRenderer.invoke 的结构化克隆
       return { id: m.id, enabled: v.enabled, params: { ...v.params } };
     });
@@ -114,7 +118,7 @@ async function save(): Promise<void> {
 }
 
 function setParam(id: string, key: string, value: ParamValue): void {
-  if (!draft[id]) draft[id] = { enabled: true, params: {} as Record<string, ParamValue> };
+  if (!draft[id]) draft[id] = { enabled: defaultEnabledFor(id), params: {} as Record<string, ParamValue> };
   draft[id].params[key] = value;
 }
 
@@ -227,7 +231,7 @@ async function applyPreset(id: string): Promise<void> {
       <div class="text-amber-400 font-semibold mb-1">⚠ 参数口径与边界（请先读）</div>
       <ul class="list-disc pl-5 space-y-0.5">
         <li>这些阈值是<b class="text-gray-300">事后定义的技术形态规则</b>，不是「能选出会涨股票」的公式；<b class="text-gray-300">不预测未来走势，不构成投资建议</b>。</li>
-        <li>在同一批历史行情上把参数调到「好看」＝数据窥探 / 参数过拟合，样本外几乎必然失效；三组预设只用于观察结论是否随配置漂移，不是最优参数。</li>
+        <li>在同一批历史行情上把参数调到「好看」＝数据窥探 / 参数过拟合，样本外几乎必然失效；保守模式与各组合预设只用于观察结论是否随配置漂移，不是最优参数。</li>
         <li>持仓天数不在此页设置，由<b class="text-gray-300">回测页</b>控制；标注「数据占位」的参数当前版本不参与选股，已从本页隐藏。</li>
         <li>评分是统一的 <b class="text-gray-300">7 因子技术形态完备度（0–100）</b>，不是收益率、胜率或买入信号。</li>
       </ul>
@@ -267,6 +271,21 @@ async function applyPreset(id: string): Promise<void> {
         仅切换各策略「启用」开关，<span class="text-gray-400">不修改已调参数</span>；点选后立即保存生效。
       </p>
       <span v-if="presetMsg" class="text-[11px] text-bull">{{ presetMsg }}</span>
+
+      <!-- 一键保守模式：显式入口，明确告知会关掉哪些策略 -->
+      <div class="mt-3 pt-3 border-t border-edge flex flex-wrap items-center gap-2">
+        <button
+          @click="applyPreset('conservative')"
+          :disabled="!!presetApplying"
+          title="仅保留 maVolume 与 nShapeReversal；其余策略（含全部实验策略）开关全部关闭，已调参数不变"
+          class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/60 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 disabled:opacity-60"
+        >
+          保守模式（只留均线放量突破 + N字反包）<span v-if="presetApplying === 'conservative'"> …</span>
+        </button>
+        <span class="text-[11px] text-amber-200/70 leading-relaxed">
+          后果：短期反转 / 行业轮动 / 质量成长 / 首板回调等实验策略及其余策略<b class="text-amber-300">全部关闭</b>，只留均线放量突破与 N字反包；<b class="text-gray-300">你已调参数不变</b>，可随时用组合 A/B/C/D 恢复。
+        </span>
+      </div>
     </div>
 
     <div
@@ -291,17 +310,31 @@ async function applyPreset(id: string): Promise<void> {
             <div class="font-bold flex items-center gap-2">
               {{ item.meta.name }}
               <span class="text-[10px] px-1.5 py-0.5 rounded bg-panel text-gray-400">{{ typeLabel[item.meta.type] }}</span>
+              <span
+                v-if="isExperimental(item.meta.id)"
+                class="text-[10px] px-1.5 py-0.5 rounded bg-bear/15 text-bear border border-bear/40"
+              >实验 · 默认关闭</span>
             </div>
             <p class="text-xs text-gray-400 mt-1 leading-relaxed">{{ item.meta.description }}</p>
           </div>
-          <label class="flex items-center gap-1 text-xs text-gray-400 shrink-0">
-            <input
-              type="checkbox"
-              v-model="item.cfg.enabled"
-              class="accent-[#f59e0b]"
-            />
-            启用
+          <label class="flex flex-col items-end gap-0.5 text-xs text-gray-400 shrink-0">
+            <span class="flex items-center gap-1">
+              <input
+                type="checkbox"
+                v-model="item.cfg.enabled"
+                class="accent-[#f59e0b]"
+              />
+              启用
+            </span>
+            <span v-if="isExperimental(item.meta.id)" class="text-[10px] text-bear">默认禁用</span>
           </label>
+        </div>
+
+        <div
+          v-if="isExperimental(item.meta.id)"
+          class="rounded-lg border border-bear/50 bg-bear/10 px-3 py-2 text-[11px] text-bear leading-relaxed"
+        >
+          <b>实验性 · 默认禁用</b>：未验证 / 实测负收益，<b>不接真实资金</b>；开启仅供研究，不构成投资建议。
         </div>
 
         <div class="grid grid-cols-2 gap-x-4 gap-y-2">

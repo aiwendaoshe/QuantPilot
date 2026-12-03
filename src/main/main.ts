@@ -4,6 +4,7 @@ import { registerIpcHandlers } from './ipc-router';
 import { dataService } from './services/dataService';
 import { schedulerService } from './services/schedulerService';
 import { readinessService } from './services/readinessService';
+import { displayService } from './services/displayService';
 import { initMenu } from './menu';
 import { initTray, onWindowClose, trayActive } from './tray';
 import { getAppInfo } from './appInfo';
@@ -62,6 +63,8 @@ if (!app.requestSingleInstanceLock()) {
     }
     registerIpcHandlers();
     schedulerService.start();
+    // v0.9.63 护眼字号：注册「新窗口自动缩放」钩子，必须在 createWindow 之前
+    displayService.init();
     createWindow();
     // 菜单/托盘都要操作主窗口，必须先建窗再注入
     initMenu(() => mainWindow);

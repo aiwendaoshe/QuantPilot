@@ -12,6 +12,7 @@ export const STRATEGY_IDS: StrategyId[] = [
   'shortTermReversal',
   'sectorRotation',
   'qualityGrowth',
+  'firstBoardPullback',
 ];
 
 /**
@@ -31,6 +32,7 @@ export const STRATEGY_LABELS: Record<StrategyId, string> = {
   shortTermReversal: '短期反转(实验)',
   sectorRotation: '行业轮动(实验)',
   qualityGrowth: '质量成长(实验)',
+  firstBoardPullback: '首板回调(实验)',
 };
 
 /**
@@ -48,6 +50,7 @@ export const STRATEGY_SHORT: Record<StrategyId, string> = {
   shortTermReversal: '反转',
   sectorRotation: '轮动',
   qualityGrowth: '质成',
+  firstBoardPullback: '首调',
 };
 
 /** 信号大类中文名（与 SignalTag 配色口径一致） */

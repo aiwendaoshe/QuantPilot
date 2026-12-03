@@ -173,6 +173,19 @@ export const STRATEGY_PROFILES: Record<string, StrategyScoreProfile> = {
     method: '20日动量 30% + MA60斜率 30% + MA20斜率 25% + 收盘位置 15%（质量成长不追量能，追趋势的稳定性）',
     dims: [dim('mom20', 0.3), dim('ma60Slope', 0.3), dim('ma20Slope', 0.25), dim('closePos', 0.15)],
   },
+  // 首板回调：维度签名刻意与短期反转（跌幅/乖离/缩量/支撑）不同 ——
+  // 它量的是「缩量 + 均线仍在上行 + 守住支撑 + 收在日内高位 + 相对量能」，不是超跌反弹。
+  firstBoardPullback: {
+    label: '首板回调分',
+    method: '缩量程度 30% + MA20斜率 25% + 支撑距离 20% + 收盘位置 15% + 相对量能 10%（缩量回踩要的是「量缩、均线未坏、支撑守住」）',
+    dims: [
+      dim('shrink3', 0.3),
+      dim('ma20Slope', 0.25),
+      dim('supportDist', 0.2),
+      dim('closePos', 0.15),
+      dim('rvol5', 0.1),
+    ],
+  },
 };
 
 /** 家族兜底口径（策略无专属 profile 时用它，绝不退回「7 因子总分」） */

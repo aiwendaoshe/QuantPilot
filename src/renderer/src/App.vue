@@ -5,11 +5,19 @@ import { useStockStore } from './stores/stockStore';
 import { NAV_GROUPS, activeItemOf, groupOf } from './config/navigation';
 import type { NavGroup, NavItem } from './config/navigation';
 import AppIcon from './components/AppIcon.vue';
+import StockSearchInput from './components/StockSearchInput.vue';
 
 const store = useStockStore();
 const router = useRouter();
 const route = useRoute();
+const searchCode = ref('');
 let offNavigate: (() => void) | null = null;
+
+/** 顶栏全局检索：代码或名称选定后进入个股详情，跳转完成清空输入。 */
+async function openStock(code: string): Promise<void> {
+  await router.push(`/stock/${code}`);
+  searchCode.value = '';
+}
 
 /** 关于页（模态窗口内）独占整窗：不渲染侧栏与顶部状态栏，只显示内容本身 */
 const fullscreen = computed(() => Boolean(route.meta.fullscreen));
@@ -178,6 +186,11 @@ onUnmounted(() => offNavigate?.());
               <span class="text-gray-500">{{ currentGroup?.label ?? '工作台' }}</span>
               <span class="text-gray-700">/</span>
               <span class="text-gray-200 font-medium truncate">{{ currentItem?.label ?? (route.meta.title as string) ?? '页面' }}</span>
+            </div>
+
+            <!-- 全局检索：进软件即可按代码或名称直达个股详情 -->
+            <div class="hidden md:block w-56 shrink-0">
+              <StockSearchInput v-model="searchCode" compact @update:model-value="openStock" />
             </div>
 
             <!-- 状态芯片组 -->

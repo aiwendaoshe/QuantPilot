@@ -17,6 +17,7 @@ import { orderService } from '../services/orderService';
 import { readinessService } from '../services/readinessService';
 import { paperDailyService } from '../services/paperDailyService';
 import { financialService } from '../services/financialService';
+import { displayService } from '../services/displayService';
 import { computeChipDistribution } from '../../../strategy/chip';
 import { analyzeTrend } from '../../../strategy/trend';
 import { getAppInfo } from '../appInfo';
@@ -113,6 +114,9 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.FIT_WINDOW]: (e, req) => {
     fitAboutWindow(e.sender.id, req.height);
   },
+  // v0.9.63 显示缩放：只读状态 / 设置档位（全窗口即时生效，不涉及任何交易数值）
+  [IPC.DISPLAY_GET_ZOOM]: () => displayService.getState(),
+  [IPC.DISPLAY_SET_ZOOM]: (_e, req) => displayService.setZoom(req.factor),
   [IPC.SOURCE_CONFIG]: () => dataService.getSourceConfig(),
   // 换数据源/引擎＝换口径（历史 K 线可能整体改写），旧选股结果一定不可信，直接作废
   [IPC.SET_SOURCE_PREFERENCE]: async (_e, req) => {

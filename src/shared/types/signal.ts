@@ -39,7 +39,8 @@ export type StrategyId =
   | 'uptrendLimitDown'
   | 'shortTermReversal'
   | 'sectorRotation'
-  | 'qualityGrowth';
+  | 'qualityGrowth'
+  | 'firstBoardPullback';
 
 /** 选股信号 */
 export interface Signal {

@@ -6,6 +6,7 @@ import type {
   PythonDetectResult,
   PythonPathSetResult,
 } from '@shared/types/ipc';
+import type { DisplayZoomState, DisplayZoomSetResult } from '@shared/types/display';
 import type { WindowProgress } from '@shared/types/signalJournal';
 import { IPC, IPC_EVENT } from '@shared/constants/channels';
 
@@ -22,6 +23,14 @@ const api = {
   /** 保存 Python 解释器路径（空串=清空，回退环境变量/自动探测） */
   setPythonPath(path: string): Promise<PythonPathSetResult> {
     return ipcRenderer.invoke(IPC.SET_PYTHON_PATH, { path });
+  },
+  /** v0.9.63 读取当前显示缩放档位（护眼字号） */
+  getDisplayZoom(): Promise<DisplayZoomState> {
+    return ipcRenderer.invoke(IPC.DISPLAY_GET_ZOOM);
+  },
+  /** v0.9.63 设置显示缩放档位，全窗口即时生效并持久化 */
+  setDisplayZoom(factor: number): Promise<DisplayZoomSetResult> {
+    return ipcRenderer.invoke(IPC.DISPLAY_SET_ZOOM, { factor });
   },
   /** 订阅数据抓取进度，返回取消订阅函数 */
   onPullProgress(cb: (p: PullProgress) => void): () => void {

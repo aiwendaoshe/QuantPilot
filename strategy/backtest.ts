@@ -3,6 +3,7 @@ import type {
   Trade,
   BacktestResult,
   BacktestOptions,
+  BacktestExitContext,
 } from '../src/shared/types/backtest';
 import type { StrategyId } from '../src/shared/types/signal';
 import type { ConfigSnapshot, PoolInfo } from '../src/shared/types/audit';
@@ -101,7 +102,9 @@ type ExitReason =
   | 'endOfData'
   | 'endOfRange'
   /** v0.9.41：退市整理期结束仍卖不掉，被迫按最后可得收盘价清算（最乐观假设） */
-  | 'delistForced';
+  | 'delistForced'
+  /** v0.9.63：策略级 exitRule 触发的自定义卖出（默认不注入 = 永不出现） */
+  | 'customExit';
 
 interface Position {
   entryDate: string;
@@ -136,6 +139,8 @@ export function runBacktest(
   const dateIdx = new Map<string, number>(allDates.map((d, i) => [d, i]));
   const idxOf = (d: string): number => dateIdx.get(d) ?? -1;
   const barByDate = new Map<string, Map<string, DailyBar>>();
+  /** v0.9.63：仅在注入 exitRule 时保存原序列，供自定义出场按「截至当日」截断读取 */
+  const barsByCode = new Map<string, readonly DailyBar[]>();
   const lastBarDate = new Map<string, string>();
   const nameByCode = new Map<string, string>();
 
@@ -175,6 +180,7 @@ export function runBacktest(
   const volSeries = new Map<string, (number | null)[]>();
 
   for (const s of pool) {
+    if (options.exitRule) barsByCode.set(s.meta.code, s.bars);
     const m = new Map<string, DailyBar>();
     const idx = new Map<string, number>();
     for (let i = 0; i < s.bars.length; i += 1) {
@@ -216,6 +222,8 @@ export function runBacktest(
   const inDelistTail = (code: string, date: string): boolean => delistTail.get(code)?.has(date) ?? false;
 
   const holdDays = Math.max(1, Math.floor(options.holdDays || 5));
+  /** v0.9.63：最小持仓周期（下限），0 = 关闭；必须 ≤ holdDays 才有意义，否则恒被 holdTimeout 覆盖 */
+  const minHoldDays = Math.max(0, Math.floor(Number(options.minHoldDays ?? 0)));
   const tradingDates = range
     ? allDates.filter((d) => d >= range.startDate && d <= range.endDate)
     : allDates;
@@ -483,6 +491,9 @@ export function runBacktest(
    * （流动性枯竭），必须允许「今天卖掉一部分、剩下的顺延」。
    * 部分成交时买入成本按股数比例分摊，Trade 的 pnlPct 口径与整仓时保持一致。
    */
+  /** v0.9.63：customExit 的明细原因，由退出判定点写入、settleExit 读取；每个持仓判定前重置 */
+  let pendingExitDetail: string | undefined;
+
   const settleExit = (
     code: string,
     pos: Position,
@@ -549,6 +560,7 @@ export function runBacktest(
       buyOrderId: pos.buyOrderId,
       sellOrderId,
       signalDate: pos.signalDate,
+      exitDetail: reason === 'customExit' ? pendingExitDetail : undefined,
     });
     if (sellQty >= pos.qty) positions.delete(code);
     else pos.qty -= sellQty;
@@ -693,6 +705,8 @@ export function runBacktest(
         options.takeProfitPct > 0 ? pos.entryPrice * (1 + options.takeProfitPct) : Infinity;
       let exitPrice: number | null = null;
       let reason: ExitReason | '' = '';
+      pendingExitDetail = undefined;
+      const heldDays = idxOf(date) - idxOf(pos.entryDate);
 
       if (date === lastBarDate.get(code)) {
         // v0.9.48：末根平仓改 T 日开盘价（数据末根是开盘前已知的日历/数据事实，不是收盘后才知道的收盘价）
@@ -706,13 +720,48 @@ export function runBacktest(
         exitPrice =
           Math.min(bm.open, stopPrice) * (1 - options.slippage - STOP_EXTRA_SLIP);
         reason = 'stopLoss';
-      } else if (bm.high >= tpPrice) {
-        // 止盈：跳空高开取 open，否则理想止盈价（不加额外惩罚，避免过于保守）
-        exitPrice = Math.max(bm.open, tpPrice) * (1 + options.slippage);
-        reason = 'takeProfit';
-      } else if (idxOf(date) - idxOf(pos.entryDate) >= holdDays) {
-        exitPrice = exitOpenPrice(bm);
-        reason = 'holdTimeout';
+      } else if (heldDays < minHoldDays) {
+        // v0.9.63 最小持仓周期：止损/强平之外一律不卖（包括止盈与策略自定义卖出）。
+        // ★ 这是「下限」，与 holdDays 的「上限」语义相反；两者都未启用时本分支恒 false。
+        exitPrice = null;
+        reason = '';
+      } else {
+        // v0.9.63 策略级出场：只在最小周期满足后询问。
+        // ★ 时间口径：ctx.bars 严格截断到 T-1（不含当日 bar）—— T-1 收盘后决策、
+        //   T 日开盘价成交。若把当日 high/close 传进去再按当日 open 成交就是未来函数。
+        // ★ 缺省不注入 exitRule 时 custom 恒 null，下面两分支与改造前逐字等价。
+        let custom: ReturnType<NonNullable<BacktestOptions['exitRule']>> = null;
+        if (options.exitRule) {
+          const bars = barsByCode.get(code) ?? [];
+          const i = barIdxOf.get(code)?.get(date);
+          const ctx: BacktestExitContext = {
+            code,
+            name: nameByCode.get(code) ?? code,
+            date,
+            entryDate: pos.entryDate,
+            heldDays,
+            entryPrice: pos.entryPrice,
+            qty: pos.qty,
+            // i 是「当日」在 bars 里的下标；slice(0, i) 排除当日，最后一根 = T-1
+            bars: i === undefined ? bars : bars.slice(0, i),
+          };
+          custom = options.exitRule(ctx);
+        }
+        if (custom?.exit) {
+          // open 口径 = 开盘前即可判定；close 口径仅供研究，不可实盘复现
+          exitPrice = custom.priceMode === 'close'
+            ? bm.close
+            : exitOpenPrice(bm);
+          reason = 'customExit';
+          pendingExitDetail = custom.detail;
+        } else if (bm.high >= tpPrice) {
+          // 止盈：跳空高开取 open，否则理想止盈价（不加额外惩罚，避免过于保守）
+          exitPrice = Math.max(bm.open, tpPrice) * (1 + options.slippage);
+          reason = 'takeProfit';
+        } else if (heldDays >= holdDays) {
+          exitPrice = exitOpenPrice(bm);
+          reason = 'holdTimeout';
+        }
       }
 
       if (exitPrice !== null && exitPrice > 0) {

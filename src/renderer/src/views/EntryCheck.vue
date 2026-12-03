@@ -10,6 +10,7 @@ import type {
 } from '@shared/types/entryCheck';
 import { DEFAULT_ENTRY_PLAN } from '@shared/types/entryCheck';
 import { useStockStore } from '../stores/stockStore';
+import StockSearchInput from '../components/StockSearchInput.vue';
 
 const store = useStockStore();
 
@@ -114,7 +115,12 @@ onMounted(async () => {
   try {
     await store.loadStrategies();
   } catch {
-    // 策略清单只用于下拉选项，失败不影响手输代码
+    // 策略清单只用于下拉选项，失败不影响检索标的
+  }
+  try {
+    await store.loadMarket();
+  } catch {
+    // 名称候选只用于检索，失败不影响直接输入代码体检
   }
 });
 </script>
@@ -142,10 +148,10 @@ onMounted(async () => {
       <div class="rounded-xl border border-edge bg-panel2 p-4 flex flex-col gap-3">
         <div class="font-semibold">① 形态与风险体检</div>
         <div class="grid grid-cols-2 gap-3">
-          <label class="flex flex-col gap-1 text-[11px] text-gray-500">
-            股票代码
-            <input v-model="code" placeholder="sh.600000" class="bg-panel border border-edge rounded px-2 py-1.5 text-sm text-gray-200" />
-          </label>
+          <div class="flex flex-col gap-1 text-[11px] text-gray-500">
+            <label>股票代码或名称</label>
+            <StockSearchInput v-model="code" @submit="runCheck" />
+          </div>
           <label class="flex flex-col gap-1 text-[11px] text-gray-500">
             截至日期（留空取最新）
             <input v-model="asOf" placeholder="YYYY-MM-DD" class="bg-panel border border-edge rounded px-2 py-1.5 text-sm text-gray-200" />

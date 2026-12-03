@@ -29,7 +29,46 @@ export interface Trade {
    * 现在逐笔直接带上，让「decision_time < trade_time」可被检验，不再依赖 note 文本解析。
    */
   signalDate?: string;
+  /**
+   * v0.9.63：策略级自定义卖出的明细原因（如 `nextHighNoLimit` / `belowMa5`）。
+   * 只有显式注入 exitRule 时才会出现；常规路径恒为 undefined。
+   */
+  exitDetail?: string;
 }
+
+  /**
+   * v0.9.63 策略级卖出钩子（默认不注入 = 完全不启用，生产数值逐字不变）。
+   *
+   * ★ 设计约束（时间口径，回测诚实性）：
+   *  - 只允许使用「成交日前一日（T-1）及之前」的 K 线，**当日 bar 不可见**；
+   *    语义是「T-1 收盘后做决策、T 日开盘价成交」，这是唯一可实盘复现的口径；
+   *  - ★ 严禁把当日 high/close 放进 bars 再按当日 open 成交 —— 那是拿收盘后才知道的
+   *    信息去决定开盘时的卖出，属未来函数（v0.9.41 已就同类问题修过一次）；
+   *  - 不接真实资金、不产生真实委托，仅供 paper/离线研究与策略专属出场规则验证；
+   *  - 返回 null / exit:false 表示继续持有；价格口径默认 open（开盘前可知）。
+   */
+export interface BacktestExitContext {
+  code: string;
+  name: string;
+  date: string;
+  entryDate: string;
+  /** 已持有的交易日数（不含买入日） */
+  heldDays: number;
+  entryPrice: number;
+  qty: number;
+  /** 严格截断到成交日前一日（T-1）的日 K，当日 bar 不可见 */
+  bars: readonly import('./stock').DailyBar[];
+}
+
+export interface BacktestExitDecision {
+  exit: boolean;
+  /** 默认 `open`：以当日开盘价成交（开盘前可判定）；`close` 仅研究、不可实盘复现 */
+  priceMode?: 'open' | 'close';
+  /** 写进 Trade.exitDetail 的明细原因 */
+  detail?: string;
+}
+
+export type BacktestExitRule = (ctx: BacktestExitContext) => BacktestExitDecision | null;
 
 /** 回测参数 */
 export interface BacktestOptions {
@@ -151,6 +190,20 @@ export interface BacktestOptions {
    * ★ 仅供口径统一对照研究使用；切换前必须有成本对照证据，不因为分数更好看就默认打开。
    */
   rankScoreMode?: 'legacy' | 'strategy';
+  /**
+   * v0.9.63 最小持仓周期（交易日，**下限**，与 holdDays 的上限语义不同）。
+   * 缺省 0 = 不启用，生产数值逐字不变。
+   * ★ 生效期间：只允许止损、数据末根/区间末根强平、退市强平出场；
+   *   止盈、持有超时与策略自定义卖出一律被推迟到满足最小周期之后。
+   *   目的：抑制「次日即换仓」的高换手，不等于保证收益。
+   */
+  minHoldDays?: number;
+  /**
+   * v0.9.63 策略级卖出规则（默认不注入 = 完全不启用）。
+   * 用于验证「首板回调」等需要策略专属出场条件的实验策略；
+   * ★ 必须遵守 T+1、涨跌停不可卖、最小持仓周期等所有既有撮合约束。
+   */
+  exitRule?: BacktestExitRule;
 }
 
 /** 回测结果 */

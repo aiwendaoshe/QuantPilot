@@ -1,3 +1,4 @@
+import type { DisplayZoomState, DisplayZoomSetResult } from './display';
 import type { Signal, StrategyFamily } from './signal';import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
@@ -835,6 +836,10 @@ export interface IpcRequestMap {
   'app:about': void;
   /** v0.9.58：请求主进程弹出「操作必读」独立窗口（不跳主窗路由） */
   'app:guide': void;
+  /** v0.9.63 显示缩放：读取当前档位（无入参） */
+  'display:getZoom': void;
+  /** v0.9.63 显示缩放：设置档位（任意数值会被夹取到最近预设档） */
+  'display:setZoom': { factor: number };
   /**
    * 关于窗：渲染层把「内容实测高度」上报给主进程，主进程据此 setContentSize。
    *
@@ -1201,6 +1206,10 @@ export interface IpcResponseMap {
   'app:info': AppInfo;
   'app:about': void;
   'app:guide': void;
+  /** v0.9.63 显示缩放状态（factor/presets/defaultFactor） */
+  'display:getZoom': DisplayZoomState;
+  /** v0.9.63 设置结果 */
+  'display:setZoom': DisplayZoomSetResult;
   'window:fitContent': void;
   'watch:list': WatchlistRow[];
   'watch:upsert': { ok: boolean; error?: string | null };
