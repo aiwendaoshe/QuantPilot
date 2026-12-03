@@ -118,6 +118,16 @@ export class TencentProvider implements MarketDataProvider {
       const code = toDbCode(m[1] ?? '');
       const close = num(a[3]);
       const preClose = num(a[4]);
+      const amountYuan = num(a[37]) * 10_000;
+      const volumeRaw = num(a[36]);
+      /**
+       * v0.9.73：成交量单位不能盲乘 100。
+       * 绝大多数票 a[36] 是手，但 sh.689009（科创板 CDR）实测给的是股：
+       * 用「成交额 ÷ 现价 ≈ 股数」反推单位，避免把 780 万股写成 7.8 亿股（100× 错误）。
+       */
+      const sharesFromAmount = close > 0 && amountYuan > 0 ? amountYuan / close : 0;
+      const volumeIsShares = sharesFromAmount > 0 && volumeRaw > 0
+        && Math.abs(volumeRaw - sharesFromAmount) / sharesFromAmount < 0.2;
       out.push({
         code,
         name: a[1] ?? '',
@@ -129,8 +139,9 @@ export class TencentProvider implements MarketDataProvider {
         low: num(a[34]),
         change: Number((close - preClose).toFixed(4)),
         changePct: preClose > 0 ? Number((((close - preClose) / preClose) * 100).toFixed(4)) : 0,
-        volume: num(a[36]) * 100, // 手 → 股
-        amount: num(a[37]) * 10_000, // 万元 → 元
+        volume: volumeRaw * (volumeIsShares ? 1 : 100), // 手→股；已是股则不重复放大
+        amount: amountYuan, // 万元 → 元
+        snapshotAt: typeof a[30] === 'string' ? a[30] : undefined,
       });
     }
     return out;

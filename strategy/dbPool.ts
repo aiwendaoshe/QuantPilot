@@ -111,6 +111,26 @@ export function openPoolDb(dbPath: string): Database {
   return db;
 }
 
+/**
+ * v0.9.73：读取宽基指数收盘序列，供 FirstBoardPullback 顶层择时门禁注入。
+ * 严格只取 date<=asOf（调用方决定 asOf），缺表/缺数据返回空数组 → 消费侧 fail-closed。
+ * 与 dataService.indexCloses() 读同一张 index_daily 表，保证主进程与 Worker 同口径。
+ */
+export function loadIndexCloses(
+  db: Pick<Database, 'prepare'>,
+  indexCode = 'sh000300',
+  asOf?: string,
+): Array<{ date: string; close: number }> {
+  try {
+    const rows = (asOf
+      ? db.prepare('SELECT date, close FROM index_daily WHERE index_code=? AND date<=? ORDER BY date ASC').all(indexCode, asOf)
+      : db.prepare('SELECT date, close FROM index_daily WHERE index_code=? ORDER BY date ASC').all(indexCode)) as Array<{ date: string; close: number }>;
+    return rows.filter((r) => r && typeof r.date === 'string' && Number.isFinite(r.close) && r.close > 0);
+  } catch {
+    return [];
+  }
+}
+
 interface CodeFacts {
   code: string;
   ipoDate: string;

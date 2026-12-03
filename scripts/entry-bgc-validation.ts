@@ -16,4 +16,6 @@ export {
   buildQualityGrowthPortfolio,
 } from '../strategy/qualityGrowthPortfolio';
 export { SQL_FACTORS_LIST, indexFactors } from '../strategy/qualityGrowthData';
-export { makeIndexGate, indexGateBasis } from '../strategy/indexRegime';
+export { makeIndexGate, indexGateBasis, applyFirstBoardIndexGate } from '../strategy/indexRegime';
+// v0.9.73：模拟盘参数净化供专项验证复用（每次 esbuild 重编当前源码，杜绝陈旧产物假绿）
+export { normalizePaperParams, DEFAULT_PAPER_PARAMS } from '../src/shared/types/paper';

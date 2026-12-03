@@ -20,6 +20,8 @@ import {
   type PaperParams,
   type PaperRunRow,
 } from '@shared/types/paper';
+// v0.9.73：模拟盘策略隔离开关（首板回调 A 阶段计划）
+import { STRATEGY_IDS, STRATEGY_LABELS } from '@shared/constants/strategies';
 import { quantApi } from '../api/quantApi';
 import AppIcon from '../components/AppIcon.vue';
 import { useStockStore } from '../stores/stockStore';
@@ -464,6 +466,16 @@ const detail = computed(() => {
         </label>
         <label class="text-[11px] text-muted">每日候选 TOP N
           <input v-model.number="form.topN" type="number" min="1" max="50" class="input w-full text-xs mt-0.5" @input="dirty = true" />
+        </label>
+        <label class="text-[11px] text-muted">策略隔离（空＝全策略单榜）
+          <select
+            :value="form.strategyId ?? ''"
+            class="input w-full text-xs mt-0.5"
+            @change="form.strategyId = (($event.target as HTMLSelectElement).value || undefined) as PaperParams['strategyId']; dirty = true"
+          >
+            <option value="">全策略（原口径）</option>
+            <option v-for="id in STRATEGY_IDS" :key="id" :value="id">{{ STRATEGY_LABELS[id] }}</option>
+          </select>
         </label>
         <label class="text-[11px] text-muted">单票仓位（%）
           <input

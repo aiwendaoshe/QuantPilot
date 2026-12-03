@@ -38,6 +38,8 @@ import {
   asJournalQuery,
 } from '../../../strategy/journalFacts';
 import { buildSignalJournalReview } from '../../../strategy/journalReview';
+// v0.9.73：首板回调顶层择时门禁与主进程同口径（同一张 index_daily 表）
+import { applyFirstBoardIndexGate } from '../../../strategy/indexRegime';
 import {
   buildConfigComparison,
   buildMemoryEntries,
@@ -50,6 +52,7 @@ import {
   scanPool,
   loadBacktestPoolAt,
   loadFinancialRows,
+  loadIndexCloses,
   clampPool,
   POOL_HARD_CAP,
   SCREEN_BARS,
@@ -64,6 +67,20 @@ import type {
   ResonanceRankResult,
 } from '../../../src/shared/types/ipc';
 import type { WorkerRequest, WorkerResponse, WorkerProgressResponse } from './protocol';
+
+/**
+ * v0.9.73：Worker 侧注入首板回调的沪深300 MA20 顶层门禁。
+ * 无 dbPath（外部已传 pool 的测试路径）时不注入 → 策略保持 fail-closed（0 信号），
+ * 绝不把「拿不到指数」解释成放行。读表失败同样不注入。
+ */
+function injectFirstBoardGate(strategies: ReturnType<typeof allStrategies>, dbPath?: string): void {
+  if (!dbPath) return;
+  try {
+    applyFirstBoardIndexGate(strategies, loadIndexCloses(openPoolDb(dbPath), 'sh000300'));
+  } catch {
+    // fail-closed：保持策略默认门禁
+  }
+}
 
 /**
  * M2：板块当日涨幅热力图（code → 所属板块涨跌幅 %）。
@@ -117,6 +134,8 @@ function handleScreener(
     const cfg = req.configs.find((c) => c.id === s.id);
     if (cfg) s.setConfig(cfg);
   }
+  // v0.9.73：首板回调顶层门禁 —— 与主进程 buildStrategies() 读同一张指数表
+  injectFirstBoardGate(strategies, req.dbPath);
   /**
    * v0.9.59：本次真正参与选股的策略家族（去重 + 固定顺序）。
    * 前端据此决定显示哪几个视图：没启用任何反转策略就只给趋势视图，
@@ -426,6 +445,7 @@ function handleJournalReplay(
   if (!req.dbPath) throw new Error('[worker] 历史重放请求缺少 dbPath');
   if (req.asOfList.length === 0) return [];
 
+  injectFirstBoardGate(strategies, req.dbPath);
   const db = openPoolDb(req.dbPath);
   const cap = clampPool(req.limit ?? 0, POOL_HARD_CAP);
   const maxAsOf = req.asOfList.reduce((a, b) => (a > b ? a : b), '');
@@ -538,6 +558,7 @@ function handleWalkForward(
       endDate: req.config.endDate ?? '',
     }).pool;
   }
+  injectFirstBoardGate([strat], req.dbPath);
   return runWalkForward(strat, pool, req.config);
 }
 
@@ -562,6 +583,7 @@ function handleParamRobustness(
       endDate: req.config.endDate,
     }).pool;
   }
+  injectFirstBoardGate([strat], req.dbPath);
   return runParamRobustness(strat, pool, req.config);
 }
 
@@ -616,6 +638,7 @@ function handleConfigComparison(
       const cfg = v.configs.find((c) => c.id === s.id);
       if (cfg) s.setConfig(cfg);
     }
+    injectFirstBoardGate(strategies, req.dbPath);
     return {
       variant: v,
       strategies: strategies.filter((s) => s.getConfig().enabled),
@@ -841,6 +864,8 @@ function handle(req: WorkerRequest): WorkerResponse {
       pool = loaded.pool;
       poolInfo = loaded.info;
     }
+    // v0.9.73：回测同样注入真实指数门禁，否则回测会假设「永远放行」，与生产选股不是同一策略
+    injectFirstBoardGate([strat], req.dbPath);
     // v0.9.39：配置快照随结果返回（Worker 侧算，主进程兜底同口径），让「这次按什么参数、哪批数据算的」可追溯
     const configSnapshot = buildConfigSnapshot({
       configs: req.configs ?? [],

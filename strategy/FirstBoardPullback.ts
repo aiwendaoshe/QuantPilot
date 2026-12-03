@@ -26,8 +26,17 @@ import { computeBreakdown, weightedScore } from './scoring';
  *  3. 买入后每一交易日若未能继续涨停 → 走。
  *
  * ★ 时间诚实：ctx.bars 已被回测引擎严格截断到成交日前一日，绝不读当日 K 线做当日开盘决策。
+ *
+ * ## v0.9.73 顶层择时门禁（A 阶段）
+ *   沪深300 收盘站上 MA20 才允许开仓；数据不足/拿不到指数一律 null = 不放行（fail-closed）。
+ *   判定只用截至信号日 T 收盘的指数点位，不读未来 K 线；门禁只做否决，不产生买入信号。
+ *   `indexGateEnabled=0` 仅供**开关对照**使用，不能作为默认实盘口径。
+ *
  * ★ 不接真实资金；默认关断，只有样本外回测达标才由配置显式启用；不构成投资建议。
  */
+
+/** 顶层择时门禁类型：null = 不知道 = 不放行 */
+export type FirstBoardIndexGate = (date: string) => boolean | null;
 
 /** 浮盈止盈阈值（相对买入价） */
 export const FIRST_BOARD_TAKE_PROFIT = 0.05;
@@ -107,6 +116,7 @@ export class FirstBoardPullback extends StrategyBase {
       minGap: 1, // v0.9.68：首板后最早 1 个交易日（任务书 1-5 日）
       maxGap: 5, // 最晚 5 个交易日
       boardVolRatio: 0.60, // v0.9.68：缩量 = 当日量 < 首板当日量 × 0.60
+      indexGateEnabled: 1, // v0.9.73：沪深300 MA20 顶层门禁；0 仅供开关对照
     },
     paramSchema: [
       { key: 'limitPct', label: '涨停幅度阈值(%)', type: 'number', default: 0, min: 0, max: 0.3, step: 0.005, display: 'percent', help: '0＝按板块与日期自动判定（ST 5%/10%、主板 10%、创业科创 20%、北交所 30%），推荐保持 0。' },
@@ -114,8 +124,19 @@ export class FirstBoardPullback extends StrategyBase {
       { key: 'minGap', label: '最早回调日(日)', type: 'number', default: 1, min: 1, max: 5, step: 1, help: '首板后至少间隔多少个交易日才允许买入。任务书口径 1-5 日。' },
       { key: 'maxGap', label: '最晚回调日(日)', type: 'number', default: 5, min: 2, max: 10, step: 1, help: '首板后超过该交易日数不再视为回调机会。任务书口径 1-5 日。' },
       { key: 'boardVolRatio', label: '缩量上限(相对首板量)', type: 'number', default: 0.60, min: 0.2, max: 0.9, step: 0.05, help: '当日成交量须 < 首板当日成交量 × 该比例；主子指定 0.60（60%），不得为回测好看放宽。' },
+      { key: 'indexGateEnabled', label: '沪深300择时门禁', type: 'number', default: 1, min: 0, max: 1, step: 1, help: '1＝沪深300收盘站上MA20才允许开仓（数据不足即空仓）；0＝关闭门禁，仅用于开关对照，不作为实盘口径。' },
     ],
   };
+
+  /**
+   * v0.9.73：默认 fail-closed —— 未注入真实指数序列时永远不放行。
+   * 注入点必须同时覆盖主进程兜底、Worker 与回测脚本，否则会出现「同一策略两条链路两套结果」。
+   */
+  private indexGate: FirstBoardIndexGate = () => null;
+
+  setIndexGate(gate: FirstBoardIndexGate | null): void {
+    this.indexGate = gate ?? (() => null);
+  }
 
   generateSignal(bars: DailyBar[], meta: StockMeta): Signal | null {
     const p = (k: string, f: number) => this.getParam<number>(k, f);
@@ -130,6 +151,10 @@ export class FirstBoardPullback extends StrategyBase {
     const n = bars.length;
     if (n < 60) return null;
     const last = bars[n - 1]!;
+
+    // 0) v0.9.73 顶层择时门禁：null/false 一律不开仓，优先于所有个股形态判定。
+    //    只传 last.date（T 收盘），makeIndexGate 内部严格 date<=asOf，无未来函数。
+    if (p('indexGateEnabled', 1) === 1 && this.indexGate(last.date) !== true) return null;
 
     // 1) 找窗口内最近的首板：真涨停、非一字、前 lookback 日仅此一板。
     //    循环从 n-1-minGap 起，gap<minGap 或 gap>maxGap 的首板天然被排除。

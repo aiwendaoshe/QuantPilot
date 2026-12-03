@@ -37,6 +37,28 @@ export function makeIndexGate(rows: readonly IndexCloseBar[], window = 20) {
   return (date: string): boolean | null => indexAboveMa20(rows, date, window);
 }
 
+/**
+ * v0.9.73：把真实指数序列注入 FirstBoardPullback 的顶层门禁。
+ *
+ * 只认 id==='firstBoardPullback' 且有 setIndexGate 的实例；QualityGrowth 有自己的注入链路，
+ * 绝不在这里顺手改它（避免一条公共 helper 悄悄改掉另一策略的生产行为）。
+ * 返回实际注入的实例数，0 表示「没找到/没注入」，调用方应如实记录而不是当成功。
+ */
+export function applyFirstBoardIndexGate(
+  strategies: readonly { readonly id: string; setIndexGate?: (gate: ((date: string) => boolean | null) | null) => void }[],
+  rows: readonly IndexCloseBar[],
+  window = 20,
+): number {
+  const gate = makeIndexGate(rows, window);
+  let n = 0;
+  for (const s of strategies) {
+    if (s.id !== 'firstBoardPullback' || typeof s.setIndexGate !== 'function') continue;
+    s.setIndexGate(gate);
+    n += 1;
+  }
+  return n;
+}
+
 /** 供报告/审计使用的人类可读依据 */
 export function indexGateBasis(
   rows: readonly IndexCloseBar[],

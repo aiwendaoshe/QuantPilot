@@ -80,6 +80,13 @@ qg.setTrendGuard({ industryAboveMa20: () => true });
 // ---- 策略集 ----
 const sr = new B.ShortTermReversal();
 const fb = new B.FirstBoardPullback();
+// v0.9.73：B 组首板回调与质量成长同口径注入沪深300 MA20 顶层门禁；
+// 缺指数时 makeIndexGate 返回 null → 策略恒空仓（fail-closed），绝不静默放行。
+fb.setIndexGate(indexGate);
+// 开关对照：indexGateEnabled=0 只用于量化「门禁到底筛掉了什么」，不进入推荐口径。
+const fbNoGate = new B.FirstBoardPullback({
+  enabled: false, params: { ...fb.meta.defaultParams, indexGateEnabled: 0 },
+});
 const A = B.allStrategies().filter((s) => s.id === 'maBullish' || s.id === 'maVolume');
 const maBullish = A.find((s) => s.id === 'maBullish');
 const maVolume = A.find((s) => s.id === 'maVolume');
@@ -120,7 +127,8 @@ const YEARS = [
 const STRATS = [
   { key: 'shortTermReversal', label: 'B组-短期反转(新)', strategy: sr, opts: BASE_OPTS },
   { key: 'shortTermReversalLegacy', label: 'B组-短期反转(旧口径近似)', strategy: srLegacy, opts: BASE_OPTS },
-  { key: 'firstBoardPullback', label: 'B组-首板回调(新)', strategy: fb, opts: { ...BASE_OPTS, exitRule: B.firstBoardExitRule } },
+  { key: 'firstBoardPullback', label: 'B组-首板回调(新·沪深300门禁)', strategy: fb, opts: { ...BASE_OPTS, exitRule: B.firstBoardExitRule } },
+  { key: 'firstBoardPullbackNoGate', label: 'B组-首板回调(开关对照·无门禁)', strategy: fbNoGate, opts: { ...BASE_OPTS, exitRule: B.firstBoardExitRule } },
   { key: 'qualityGrowth', label: 'C组-质量成长(指数+MA60门禁)', strategy: qg, opts: QG_OPTS },
   { key: 'maBullish', label: 'A组-均线多头(对照)', strategy: maBullish, opts: BASE_OPTS },
   { key: 'maVolume', label: 'A组-均线放量(对照)', strategy: maVolume, opts: BASE_OPTS },
@@ -246,6 +254,12 @@ report.decision = {
   criterion: '样本外净收益 > 0；短反转须 > 旧口径近似；与 A 组日收益相关系数 < 0.5',
   shortTermReversal: { pass: passSr, oosReturn: srNew, legacyApproxReturn: srOld, correlation: cSr },
   firstBoardPullback: { pass: passFb, oosReturn: fbNew, correlation: cFb },
+  // v0.9.73 开关对照：同一池/同一成本下只切顶层门禁，不能拿无门禁的收益当推荐口径
+  firstBoardGateComparison: {
+    withGate: fbNew,
+    withoutGate: report.oos.firstBoardPullbackNoGate.totalReturn,
+    indexBasis: indexBasis,
+  },
   qualityGrowth: { pass: passQg, oosReturn: qgNew, correlation: cQg },
   allPass: passSr && passFb && passQg,
   action: passSr && passFb && passQg

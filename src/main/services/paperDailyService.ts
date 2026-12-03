@@ -283,6 +283,8 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
     skipped: false,
     tradeDate,
     backfill,
+    // v0.9.73：本次运行的策略口径，便于净值曲线与开关对照逐日审计
+    strategyId: params.strategyId,
     blockers,
     settlements,
     exitOrders,
@@ -716,6 +718,13 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
     // ★ asOf=tradeDate：选股只看到 tradeDate 及以前的数据（无未来函数）
     // ★ v0.9.44：把 ST / 退市整理标的的排除口径**显式传下去**，而不是靠选股层默认值 ——
     //   默认值会随版本变，而「这一天的纸面净值是按什么口径选出来的」必须钉死在参数里。
+    /**
+     * v0.9.73 策略隔离：单榜结果按 strategyId 过滤后再取 TopN。
+     * 必须向选股层多要候选（单榜本身按分数截前 topN，不放大就会把目标策略的票提前截掉），
+     * 放大只发生在筛选之前，不改变任何评分/排序；未设 strategyId 时 topN 逐字不变。
+     */
+    const isolated = params.strategyId;
+    const screenTopN = isolated ? Math.max(100, params.topN * 10) : params.topN;
     const screen = await strategyService.runScreener(
       {
         date: tradeDate,
@@ -727,13 +736,22 @@ async function runOnce(req?: PaperRunRequest): Promise<PaperDailyResult> {
           excludeNegativeEquity: params.excludeNegativeEquity,
         },
       },
-      params.topN,
+      screenTopN,
       // v0.9.59：纸面流水线保持单榜口径（与 v0.9.58 逐字一致），不吃分族后的 2 倍候选
       { familySplit: false },
     );
     // ★ 选股缓存只存一份，跑完历史日期后必须作废，否则仪表盘会把历史日的结果当成最新结果展示
     strategyService.invalidateScreenCache('paperDaily');
-    const signals = screen.signals ?? [];
+    const rawSignals = screen.signals ?? [];
+    const signals = isolated
+      ? rawSignals.filter((s) => s.strategyId === isolated).slice(0, params.topN)
+      : rawSignals;
+    if (isolated) {
+      notes.push(
+        `策略隔离：本轮只采用「${isolated}」信号（单榜放大取样 ${screenTopN} 只 → 命中 ${signals.length} 只），`
+        + '其它策略的候选一律不建单；口径与全策略账户不可直接比较',
+      );
+    }
     if (typeof screen.filteredCount === 'number' && screen.filteredCount > 0) {
       notes.push(
         `选股层已排除 ${screen.filteredCount} 只风险标的（`

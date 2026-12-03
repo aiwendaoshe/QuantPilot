@@ -181,8 +181,9 @@ function writeOne(
      ON CONFLICT(code,date) DO UPDATE SET
        open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close,
        volume=excluded.volume, preClose=excluded.preClose,
-       -- amount 换源后无源：已有真值就保留，绝不覆盖成 0
-       amount=CASE WHEN daily.amount > 0 THEN daily.amount ELSE excluded.amount END`,
+       -- v0.9.73：日K源给的 amount 是收盘终值，优先于快照盘中值；源没给(0)才保留旧值。
+       -- 旧规则「只要已有 amount>0 就保留」会把盘中快照值永久钉死（12-02 错值根因）。
+       amount=CASE WHEN excluded.amount > 0 THEN excluded.amount ELSE daily.amount END`,
   );
   const exists = db.prepare('SELECT 1 AS x FROM daily WHERE code=? AND date=?');
 
@@ -522,6 +523,17 @@ async function backfillTodayAmount(
     const d = latestDates.get(q.code);
     if (d === undefined) continue;
     if (q.amount <= 0) continue;
+    // v0.9.73：盘中快照成交额不是终值，绝不能写进日线（12-02 错值根因）。
+    // 有时间戳的源必须「快照日期==目标交易日 且 已过 15:05」；无时间戳的源维持旧行为。
+    const snapAt = q.snapshotAt;
+    if (snapAt && snapAt.length >= 12) {
+      const snapDate = `${snapAt.slice(0, 4)}-${snapAt.slice(4, 6)}-${snapAt.slice(6, 8)}`;
+      const hhmm = snapAt.slice(8, 12);
+      if (snapDate !== d || hhmm < '1505') {
+        log('warn', `[pullRunner] ${q.code} 快照时间 ${snapAt} 非 ${d} 收盘后，成交额不回填（避免盘中值冒充终值）`);
+        continue;
+      }
+    }
     // 只回填本次写入的最新那根，避免拿实时快照去覆盖任意历史日
     const r = upd.run(q.amount, q.code, d);
     n += r.changes;

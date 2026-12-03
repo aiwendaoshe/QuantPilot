@@ -58,6 +58,8 @@ export interface QuoteItem {
   changePct: number;
   volume: number; // 股
   amount: number; // 元
+  /** 腾讯快照原始时间戳 YYYYMMDDHHmmss；用于拒绝「收盘前的盘中成交额冒充终值」 */
+  snapshotAt?: string;
 }
 
 /**

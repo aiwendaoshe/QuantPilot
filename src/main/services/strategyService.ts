@@ -18,6 +18,8 @@ import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistG
 import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { presetById, DEFAULT_PRESET_ID, STRATEGY_PRESETS } from '../../../strategy/presets';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
+// v0.9.73：首板回调顶层沪深300门禁，主进程兜底与 Worker 必须注入同一份真实指数序列
+import { applyFirstBoardIndexGate } from '../../../strategy/indexRegime';
 import { SCREEN_BARS, loadBacktestPoolAt } from '../../../strategy/dbPool';
 import type { StrategyBase } from '../../../strategy/StrategyBase';
 import { computeLimitUpPool } from '../../../strategy/limitup';
@@ -223,27 +225,40 @@ function baseStrategies(): StrategyBase[] {
   return allStrategies();
 }
 
+/**
+ * v0.9.73：注入首板回调的沪深300 MA20 顶层门禁。
+ * 读不到 index_daily 时**不注入** —— 策略保持 fail-closed（0 信号），绝不当「数据缺失=放行」。
+ */
+function withFirstBoardGate(strategies: StrategyBase[]): StrategyBase[] {
+  try {
+    applyFirstBoardIndexGate(strategies, dataService.indexCloses('sh000300'));
+  } catch {
+    // 数据库未就绪/表缺失：保持 fail-closed，不静默放行
+  }
+  return strategies;
+}
+
 /** 构造应用了用户持久化参数的策略实例（walkForwardService 复用，保证口径一致） */
 export function buildStrategies(): StrategyBase[] {
   const saved = store.get('configs');
   const hasSaved = Array.isArray(saved) && saved.length > 0;
   if (hasSaved) {
-    return baseStrategies().map((s) => {
+    return withFirstBoardGate(baseStrategies().map((s) => {
       const cfg = (saved as StrategyConfig[]).find((c) => c.id === s.id);
       if (cfg) s.setConfig(cfg);
       return s;
-    });
+    }));
   }
   // 出厂默认：configs 为空（全新安装 / 已重置）时启用默认组合（组合A），其余策略禁用
   const preset = presetById(DEFAULT_PRESET_ID);
-  return baseStrategies().map((s) => {
+  return withFirstBoardGate(baseStrategies().map((s) => {
     s.setConfig({
       id: s.id,
       enabled: preset ? preset.enabled.includes(s.id) : true,
       params: {},
     });
     return s;
-  });
+  }));
 }
 
 export const strategyService = {

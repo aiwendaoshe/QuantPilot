@@ -1,4 +1,6 @@
 import type { OrderSide, PlaceFromSignalsResult, PlacedOrderResult, PaperAccountView } from './order';
+import type { StrategyId } from './signal';
+import { STRATEGY_IDS } from '../constants/strategies';
 import type { FillBlock } from '../../../strategy/paperFill';
 
 /**
@@ -21,6 +23,11 @@ export interface PaperParams {
   initialCapital: number;
   /** 每日从选股结果里取前 N 只作为建单候选 */
   topN: number;
+  /**
+   * v0.9.73：只跑指定策略的纸面信号（策略隔离对照用）。
+   * 不设 = 全策略单榜（历史口径逐字不变）；设置后候选只取该策略，绝不混进别的策略。
+   */
+  strategyId?: StrategyId;
   /** 单票目标仓位（占权益比例），同时作为风控的单票上限 */
   positionPct: number;
   /** 持仓笔数上限 */
@@ -119,6 +126,10 @@ export function normalizePaperParams(input?: Partial<PaperParams> | null): Paper
   return {
     initialCapital: num(x.initialCapital, d.initialCapital, 10000, 100_000_000),
     topN: Math.round(num(x.topN, d.topN, 1, 50)),
+    // 未知策略 id 一律回落「全策略」而不是静默跑出 0 候选（那会被误读成「今天没机会」）
+    strategyId: typeof x.strategyId === 'string' && STRATEGY_IDS.includes(x.strategyId as StrategyId)
+      ? (x.strategyId as StrategyId)
+      : undefined,
     positionPct: num(x.positionPct, d.positionPct, 0.01, 0.25),
     maxPositions: Math.round(num(x.maxPositions, d.maxPositions, 1, 20)),
     maxVolumePct: num(x.maxVolumePct, d.maxVolumePct, 0, 0.5),
@@ -222,6 +233,8 @@ export interface PaperDailyResult {
   tradeDate: string;
   /** true = 补跑历史日期（当日数据不是库内最新） */
   backfill: boolean;
+  /** v0.9.73：本次运行的策略口径（undefined = 全策略单榜） */
+  strategyId?: StrategyId;
   /** 前置闸门未通过的原因；非空时整次不跑（绝不拿旧数据假装今天） */
   blockers: string[];
   settlements: PaperSettlement[];
