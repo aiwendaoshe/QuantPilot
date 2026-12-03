@@ -44,6 +44,8 @@ const NODE_URL =
 const QUOTE_URL = 'https://hq.sinajs.cn/list=';
 /** 行业板块列表（M2）：返回 GBK 的 JS 变量赋值串，需自行提取 JSON */
 const SECTOR_URL = 'https://money.finance.sina.com.cn/q/view/newSinaHy.php';
+/** v0.9.67 题材/概念板块列表：返回结构与行业相同（GBK JS 变量赋值），实测 172 个板块 */
+const THEME_URL = 'https://money.finance.sina.com.cn/q/view/newFLJK.php?param=class';
 const GBK = new TextDecoder('gbk');
 
 export interface SinaProviderOptions {
@@ -127,34 +129,56 @@ export class SinaProvider implements MarketDataProvider {
    * 需截出 JSON 再 parse。每行 13 字段（实测）：
    *   id,名称,家数,均价,涨跌额,涨跌幅%,总成交量(股),总成交额(元),领涨股code,领涨股涨幅%,现价,涨跌额,领涨股名
    */
+  /** 行业/题材列表共用的 GBK JS 变量 parse（13 字段，格式实测一致） */
+  private parseSectorBuffer(buf: Buffer): SectorItem[] {
+    const text = GBK.decode(buf);
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start < 0 || end <= start) return [];
+    const raw = JSON.parse(text.slice(start, end + 1)) as Record<string, string>;
+    const out: SectorItem[] = [];
+    for (const row of Object.values(raw)) {
+      const p = row.split(',');
+      if (p.length < 13) continue;
+      out.push({
+        id: p[0] ?? '',
+        name: p[1] ?? '',
+        stockCount: num(p[2]),
+        changePct: +num(p[5]).toFixed(2),
+        amount: num(p[7]),
+        leaderCode: p[8] ? toDbCode(p[8]) : '',
+        leaderName: p[12] ?? '',
+        leaderChangePct: +num(p[9]).toFixed(2),
+      });
+    }
+    return out;
+  }
+
   async getSectors(): Promise<ProviderResult<SectorItem[]>> {
     const t0 = Date.now();
     try {
       const buf = await getBuffer(SECTOR_URL, { timeoutMs: 10_000 });
-      const text = GBK.decode(buf);
-      const start = text.indexOf('{');
-      const end = text.lastIndexOf('}');
-      if (start < 0 || end <= start) {
-        return fail<SectorItem[]>(this.id, Date.now() - t0, 'protocol', '板块列表格式异常（未找到 JSON）');
-      }
-      const raw = JSON.parse(text.slice(start, end + 1)) as Record<string, string>;
-      const out: SectorItem[] = [];
-      for (const row of Object.values(raw)) {
-        const p = row.split(',');
-        if (p.length < 13) continue;
-        out.push({
-          id: p[0] ?? '',
-          name: p[1] ?? '',
-          stockCount: num(p[2]),
-          changePct: +num(p[5]).toFixed(2),
-          amount: num(p[7]),
-          leaderCode: p[8] ? toDbCode(p[8]) : '',
-          leaderName: p[12] ?? '',
-          leaderChangePct: +num(p[9]).toFixed(2),
-        });
-      }
+      const out = this.parseSectorBuffer(buf);
       if (out.length === 0) {
         return fail<SectorItem[]>(this.id, Date.now() - t0, 'protocol', '板块列表解析为空');
+      }
+      return ok(this.id, Date.now() - t0, out);
+    } catch (e) {
+      return fail<SectorItem[]>(this.id, Date.now() - t0, 'network', String(e));
+    }
+  }
+
+  /**
+   * v0.9.67 题材/概念板块列表（M2 扩展）：newFLJK.php 与行业同结构，实测 172 个。
+   * ★ 不在 MarketDataProvider 接口内 —— 只有新浪提供，调用方做类型断言。
+   */
+  async getThemes(): Promise<ProviderResult<SectorItem[]>> {
+    const t0 = Date.now();
+    try {
+      const buf = await getBuffer(THEME_URL, { timeoutMs: 10_000 });
+      const out = this.parseSectorBuffer(buf);
+      if (out.length === 0) {
+        return fail<SectorItem[]>(this.id, Date.now() - t0, 'protocol', '题材列表解析为空');
       }
       return ok(this.id, Date.now() - t0, out);
     } catch (e) {

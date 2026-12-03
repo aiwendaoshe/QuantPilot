@@ -9,10 +9,61 @@
 import { onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { quantApi } from '../api/quantApi';
-import type { SectorDetail, SectorRow } from '@shared/types/ipc';
+import type { SectorDetail, SectorRow, RotationResult } from '@shared/types/ipc';
 import { fmtPct, pctClass } from '../utils/market';
 
 const router = useRouter();
+
+/** v0.9.67 热度轮动状态刻画（非预测）：行业 / 题材切换 */
+const rotationKind = ref<'industry' | 'theme'>('industry');
+const rotationLookback = ref(20);
+const rotation = ref<RotationResult | null>(null);
+const rotationLoading = ref(false);
+const rotationMsg = ref('');
+
+async function loadRotation(): Promise<void> {
+  rotationLoading.value = true;
+  rotationMsg.value = '';
+  try {
+    const r = await quantApi().invoke('sector:rotation', {
+      kind: rotationKind.value,
+      lookback: rotationLookback.value,
+    });
+    rotation.value = r;
+    if (r.rows.length === 0) {
+      rotationMsg.value = rotationKind.value === 'theme'
+        ? '题材历史逐日积累中（外部无题材板块历史 K 线）：点「落今日快照」开始累积，满回看窗口×2 个交易日后即可刻画轮动。'
+        : '历史样本不足，暂无法刻画轮动。';
+    }
+  } catch (e) {
+    rotationMsg.value = `轮动刻画读取失败：${String(e)}`;
+  } finally {
+    rotationLoading.value = false;
+  }
+}
+
+function switchRotationKind(kind: 'industry' | 'theme'): void {
+  rotationKind.value = kind;
+  void loadRotation();
+}
+
+/** v0.9.67 落一条题材真快照（外部无题材历史，只能逐日累积） */
+const themeRefreshing = ref(false);
+async function refreshThemes(): Promise<void> {
+  themeRefreshing.value = true;
+  rotationMsg.value = '正在从新浪拉取 172 个题材并落当日快照…';
+  try {
+    const r = await quantApi().invoke('sector:refreshThemes');
+    rotationMsg.value = r.ok
+      ? `已落 ${r.themes} 个题材快照；明天再点可再累积一天，满 ${rotationLookback.value * 2} 天即可刻画轮动。`
+      : `题材拉取失败：${r.error ?? '未知错误'}`;
+    if (r.ok) await loadRotation();
+  } catch (e) {
+    rotationMsg.value = `题材拉取失败：${String(e)}`;
+  } finally {
+    themeRefreshing.value = false;
+  }
+}
 
 const sort = ref<'changePct' | 'amount'>('changePct');
 const rows = ref<SectorRow[]>([]);
@@ -68,7 +119,10 @@ function openStock(code: string): void {
   void router.push(`/stock/${code}`);
 }
 
-onMounted(loadList);
+onMounted(() => {
+  void loadList();
+  void loadRotation();
+});
 </script>
 
 <template>
@@ -96,6 +150,110 @@ onMounted(loadList);
     </div>
 
     <div v-if="msg" class="mb-3 rounded-lg bg-panel2 px-3 py-2 text-xs text-gray-400">{{ msg }}</div>
+
+    <!-- v0.9.67 热度轮动状态刻画（非预测） -->
+    <section class="mb-4 rounded-xl bg-panel2 border border-edge overflow-hidden">
+      <div class="flex items-center gap-2 flex-wrap px-3 py-2 border-b border-edge">
+        <span class="text-xs font-bold text-gray-200">热度轮动 · 状态刻画</span>
+        <div class="flex rounded-lg border border-edge overflow-hidden text-[11px]">
+          <button
+            class="px-2 py-0.5"
+            :class="rotationKind === 'industry' ? 'bg-accent/20 text-accent' : 'text-gray-500 hover:text-gray-300'"
+            @click="switchRotationKind('industry')"
+          >行业</button>
+          <button
+            class="px-2 py-0.5"
+            :class="rotationKind === 'theme' ? 'bg-accent/20 text-accent' : 'text-gray-500 hover:text-gray-300'"
+            @click="switchRotationKind('theme')"
+          >题材</button>
+        </div>
+        <label class="text-[11px] text-gray-500 ml-1">回看</label>
+        <select
+          v-model.number="rotationLookback"
+          class="bg-panel border border-edge rounded px-1.5 py-0.5 text-[11px] text-gray-200"
+          @change="loadRotation"
+        >
+          <option :value="10">10 日</option>
+          <option :value="20">20 日</option>
+          <option :value="40">40 日</option>
+          <option :value="60">60 日</option>
+        </select>
+        <button
+          v-if="rotationKind === 'theme'"
+          class="px-2 py-0.5 text-[11px] rounded border border-accent/40 text-accent hover:bg-panel2 disabled:opacity-50"
+          :disabled="themeRefreshing"
+          @click="refreshThemes"
+        >{{ themeRefreshing ? '落库中…' : '落今日快照' }}</button>
+        <button
+          class="ml-auto px-2 py-0.5 text-[11px] rounded border border-edge text-gray-400 hover:text-gray-200 disabled:opacity-50"
+          :disabled="rotationLoading"
+          @click="loadRotation"
+        >{{ rotationLoading ? '读取中…' : '重算' }}</button>
+      </div>
+
+      <div v-if="rotationMsg" class="px-3 py-4 text-center text-[11px] text-gray-500">{{ rotationMsg }}</div>
+      <template v-else-if="rotation">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 px-3 py-3">
+          <div class="rounded-lg bg-panel px-3 py-2">
+            <div class="text-[11px] text-gray-500">可见数据</div>
+            <div class="text-sm text-gray-200 num">{{ rotation.lastDate }}</div>
+            <div class="text-[10px] text-gray-600">{{ rotation.days }} 交易日 · {{ rotation.sectorCount }} 板块</div>
+          </div>
+          <div class="rounded-lg bg-panel px-3 py-2">
+            <div class="text-[11px] text-gray-500">轮动速度</div>
+            <div class="text-sm text-gray-200 num">{{ rotation.rotationSpeed }} <span class="text-[10px] text-gray-600">名/窗口</span></div>
+            <div class="text-[10px] text-gray-600">排名平均变动，越高切换越快</div>
+          </div>
+          <div class="rounded-lg bg-panel px-3 py-2">
+            <div class="text-[11px] text-gray-500">资金集中度</div>
+            <div class="text-sm text-gray-200 num">{{ rotation.concentrationTop3 }}<span class="text-[10px] text-gray-600">%</span></div>
+            <div class="text-[10px] text-gray-600">Top3 板块成交额占比</div>
+          </div>
+          <div class="rounded-lg bg-panel px-3 py-2">
+            <div class="text-[11px] text-gray-500">数据源</div>
+            <div class="text-sm text-gray-200">{{ rotation.source === 'derived' ? '派生历史' : '实时快照' }}</div>
+            <div class="text-[10px] text-gray-600">回看 {{ rotation.lookback }} 日</div>
+          </div>
+        </div>
+
+        <div v-if="rotation.rows.length" class="overflow-x-auto px-3 pb-2">
+          <table class="w-full text-[11px] border-collapse">
+            <thead>
+              <tr class="text-gray-500 border-b border-edge">
+                <th class="py-1.5 text-left font-normal w-8">#</th>
+                <th class="py-1.5 text-left font-normal">板块</th>
+                <th class="py-1.5 text-right font-normal">动量</th>
+                <th class="py-1.5 text-right font-normal">排名迁移</th>
+                <th class="py-1.5 text-right font-normal">成交额占比</th>
+                <th class="py-1.5 text-right font-normal">资金变化</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in rotation.rows.slice(0, 15)" :key="r.sectorId" class="border-b border-edge/40">
+                <td class="py-1 text-gray-600 num">{{ r.rank }}</td>
+                <td class="py-1 text-gray-200">{{ r.name }}</td>
+                <td class="py-1 text-right num" :class="pctClass(r.momentumPct)">{{ fmtPct(r.momentumPct) }}%</td>
+                <td class="py-1 text-right num">
+                  <span v-if="r.rankChange > 0" class="text-bull">↑{{ r.rankChange }}</span>
+                  <span v-else-if="r.rankChange < 0" class="text-bear">↓{{ Math.abs(r.rankChange) }}</span>
+                  <span v-else class="text-gray-600">—</span>
+                </td>
+                <td class="py-1 text-right num text-gray-400">{{ r.amountSharePct }}%</td>
+                <td class="py-1 text-right num" :class="r.shareChangePct > 0 ? 'text-bull' : r.shareChangePct < 0 ? 'text-bear' : 'text-gray-600'">
+                  {{ r.shareChangePct > 0 ? '+' : '' }}{{ r.shareChangePct }}pp
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="text-[10px] text-gray-600 mt-1">显示前 15 / 共 {{ rotation.rows.length }} 个板块。排名迁移 = 上一窗口排名 − 当前排名（正数=上升）。</p>
+        </div>
+
+        <div class="px-3 py-2 text-[10px] leading-relaxed">
+          <p class="text-yellow-400">⚠️ {{ rotation.disclaimer }}</p>
+          <p v-if="rotation.caveat" class="text-gray-500 mt-1">{{ rotation.caveat }}</p>
+        </div>
+      </template>
+    </section>
 
     <!-- 空态：还没拉过 -->
     <div v-if="!loading && rows.length === 0" class="rounded-lg bg-panel2 border border-edge py-16 text-center">

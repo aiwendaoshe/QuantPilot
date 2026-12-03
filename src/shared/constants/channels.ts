@@ -19,6 +19,10 @@ export const IPC = {
   SECTOR_REFRESH: 'sector:refresh',
   SECTOR_LIST: 'sector:list',
   SECTOR_DETAIL: 'sector:detail',
+  /** v0.9.67 行业/题材热度轮动状态刻画（非预测） */
+  SECTOR_ROTATION: 'sector:rotation',
+  /** v0.9.67 刷新题材/概念板块快照（落 theme_daily，逐日累积历史） */
+  SECTOR_REFRESH_THEMES: 'sector:refreshThemes',
   STRATEGY_LIST: 'strategy:list',
   STRATEGY_CONFIG_GET: 'strategy:configGet',
   STRATEGY_CONFIG_SAVE: 'strategy:configSave',

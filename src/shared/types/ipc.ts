@@ -1,6 +1,8 @@
 import type { DisplayZoomState, DisplayZoomSetResult } from './display';
 import type { Signal, StrategyFamily } from './signal';
 import type { FactorGroup } from '../constants/strategyGroups';
+import type { RotationResult } from '../../../strategy/rotationAnalysis';
+export type { RotationResult } from '../../../strategy/rotationAnalysis';
 import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
@@ -885,6 +887,10 @@ export interface IpcRequestMap {
   'sector:list': { sort?: 'changePct' | 'amount' };
   /** M2 板块：板块详情（含成分股+库内行情） */
   'sector:detail': { id: string };
+  /** v0.9.67 行业/题材热度轮动状态刻画（非预测）；kind 区分行业/题材 */
+  'sector:rotation': { kind?: 'industry' | 'theme'; lookback?: number };
+  /** v0.9.67 刷新题材快照（落 theme_daily） */
+  'sector:refreshThemes': void;
 }
 
 /**
@@ -1240,6 +1246,8 @@ export interface IpcResponseMap {
   'sector:refresh': { ok: boolean; sectors: number; members: number; error?: string | null };
   'sector:list': SectorRow[];
   'sector:detail': SectorDetail | null;
+  'sector:rotation': RotationResult;
+  'sector:refreshThemes': { ok: boolean; themes: number; error?: string | null };
 }
 
 /** IPC 事件映射：主进程 -> 渲染进程单向推送 */

@@ -6,6 +6,7 @@ import { dataService, detectPython } from '../services/dataService';
 import { strategyService } from '../services/strategyService';
 import { schedulerService } from '../services/schedulerService';
 import { sectorService } from '../services/sectorService';
+import { rotationService } from '../services/rotationService';
 import { billboardService } from '../services/billboardService';
 import { resonanceService } from '../services/resonanceService';
 import { walkForwardService } from '../services/walkForwardService';
@@ -162,6 +163,9 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.SECTOR_REFRESH]: (_e, req) => sectorService.refresh({ withMembers: req.withMembers ?? true }),
   [IPC.SECTOR_LIST]: (_e, req) => sectorService.list(req.sort ?? 'changePct'),
   [IPC.SECTOR_DETAIL]: (_e, req) => sectorService.detail(req.id),
+  [IPC.SECTOR_ROTATION]: (_e, req) =>
+    (req.kind === 'theme' ? rotationService.theme : rotationService.industry)({ lookback: req.lookback }),
+  [IPC.SECTOR_REFRESH_THEMES]: () => sectorService.refreshThemes(),
   // M5 多策略横向对比 / 参数敏感度
   [IPC.BACKTEST_COMPARE]: (_e, req) => strategyService.compareStrategies(req),
   [IPC.BACKTEST_SENSITIVITY]: (_e, req) => strategyService.scanSensitivity(req),

@@ -14,6 +14,7 @@
 import log from 'electron-log';
 import { dataService } from './dataService';
 import { getProvider } from './providers/registry';
+import type { SinaProvider } from './providers/sinaProvider';
 import type { SectorDetail, SectorMemberRow, SectorRow } from '@shared/types/ipc';
 
 let refreshing: Promise<{ ok: boolean; sectors: number; members: number; error?: string | null }> | null =
@@ -66,6 +67,27 @@ export const sectorService = {
     } finally {
       refreshing = null;
     }
+  },
+
+  /**
+   * v0.9.67 题材/概念板块刷新：拉 172 个题材 → 落 themes 表（最新）+ theme_daily（逐日真快照）。
+   * ★ 外部无题材历史 K 线，本方法只从今往后累积 point-in-time 真时序，绝不回填伪造历史。
+   * ★ 不拉成分（题材成分每天变，历史快照只记板块层涨跌/成交额，够做热度轮动）。
+   */
+  async refreshThemes(): Promise<{ ok: boolean; themes: number; error?: string | null }> {
+    const sina = getProvider('sina') as SinaProvider | null;
+    if (!sina || typeof sina.getThemes !== 'function') {
+      return { ok: false, themes: 0, error: '新浪源未注册或不支持题材列表' };
+    }
+    const res = await sina.getThemes();
+    if (!res.ok) {
+      log.warn('[sectorService] 题材列表拉取失败:', res.failure.message);
+      return { ok: false, themes: 0, error: res.failure.message };
+    }
+    dataService.replaceThemes(res.value);
+    const snap = dataService.captureThemeDaily(res.value);
+    log.info(`[sectorService] 题材快照已落库 ${snap.tradeDate} / ${snap.rows} 个（source=live，历史逐日累积）`);
+    return { ok: true, themes: res.value.length };
   },
 
   /** 板块列表（按涨幅/成交额降序）；库内为空时返回空数组（UI 提示先刷新） */

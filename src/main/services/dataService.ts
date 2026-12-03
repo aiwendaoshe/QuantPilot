@@ -138,6 +138,30 @@ CREATE INDEX IF NOT EXISTS idx_daily_code ON daily(code);
 CREATE INDEX IF NOT EXISTS idx_daily_date ON daily(date);
 CREATE INDEX IF NOT EXISTS idx_watchlist_grp ON watchlist(grp);
 CREATE INDEX IF NOT EXISTS idx_sector_members_code ON sector_members(code);
+-- v0.9.67 题材/概念板块（gn_*）：与行业 sectors 完全隔离，避免行业列表混入 221 个板块。
+CREATE TABLE IF NOT EXISTS themes (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  stock_count INTEGER NOT NULL DEFAULT 0,
+  change_pct REAL NOT NULL DEFAULT 0,
+  amount REAL NOT NULL DEFAULT 0,
+  leader_code TEXT NOT NULL DEFAULT '',
+  leader_name TEXT NOT NULL DEFAULT '',
+  leader_change_pct REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+-- 题材逐日快照（live）：外部无题材历史 K 线，只能从今往后逐日真累积。
+CREATE TABLE IF NOT EXISTS theme_daily (
+  date TEXT NOT NULL,
+  theme_id TEXT NOT NULL,
+  change_pct REAL NOT NULL,
+  amount REAL NOT NULL DEFAULT 0,
+  member_count INTEGER NOT NULL DEFAULT 0,
+  as_of TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (date, theme_id)
+);
+CREATE INDEX IF NOT EXISTS idx_theme_daily_date ON theme_daily(date);
 -- v0.9.28 信号日志：asOf 时点冻结存档，写入后永不回写。
 -- UNIQUE 保证「同一天 / 同一来源 / 同一股 / 同一策略」只记一条 —— 重复点冻结按钮不会灌水放大样本。
 CREATE TABLE IF NOT EXISTS signal_journal (
@@ -1130,6 +1154,53 @@ export const dataService = {
       }
     })();
     return { tradeDate, rows: sectors.length };
+  },
+
+  /** v0.9.67 题材列表落库（整表替换，与行业 sectors 隔离） */
+  replaceThemes(themes: import('./providers/types').SectorItem[]): void {
+    const d = getDb();
+    const upsert = d.prepare(
+      `INSERT INTO themes(id,name,stock_count,change_pct,amount,leader_code,leader_name,leader_change_pct,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET name=excluded.name, stock_count=excluded.stock_count,
+         change_pct=excluded.change_pct, amount=excluded.amount, leader_code=excluded.leader_code,
+         leader_name=excluded.leader_name, leader_change_pct=excluded.leader_change_pct, updated_at=excluded.updated_at`,
+    );
+    const updatedAt = new Date().toISOString();
+    d.transaction(() => {
+      for (const t of themes) {
+        upsert.run(t.id, t.name, t.stockCount, t.changePct, t.amount, t.leaderCode, t.leaderName, t.leaderChangePct, updatedAt);
+      }
+    })();
+  },
+
+  /** v0.9.67 题材逐日真快照（幂等 upsert，重复刷新同日不灌水） */
+  captureThemeDaily(themes: import('./providers/types').SectorItem[]): { tradeDate: string; rows: number } {
+    const d = getDb();
+    const snap = d.prepare('SELECT MAX(updated_at) AS t FROM themes').get() as { t: string };
+    const tradeDate = beijingTradingDay(snap.t);
+    const createdAt = new Date().toISOString();
+    const ins = d.prepare(
+      `INSERT INTO theme_daily(date,theme_id,change_pct,amount,member_count,as_of,created_at)
+       VALUES(?,?,?,?,?,?,?)
+       ON CONFLICT(date,theme_id) DO UPDATE SET change_pct=excluded.change_pct, amount=excluded.amount,
+         member_count=excluded.member_count, as_of=excluded.as_of`,
+    );
+    d.transaction(() => {
+      for (const t of themes) {
+        ins.run(tradeDate, t.id, t.changePct, t.amount, t.stockCount, tradeDate, createdAt);
+      }
+    })();
+    return { tradeDate, rows: themes.length };
+  },
+
+  /** v0.9.67 题材历史查询（读模型，字段与 SectorDailyView 对齐，供轮动纯函数复用） */
+  listThemeDaily(): SectorDailyView[] {
+    return getDb().prepare(
+      `SELECT date, theme_id AS sectorId, 'live' AS source, change_pct AS changePct, amount,
+              member_count AS memberCount, as_of AS asOf, created_at AS createdAt
+         FROM theme_daily ORDER BY date ASC, theme_id ASC`,
+    ).all() as SectorDailyView[];
   },
 
   /** 板块历史查询（供回测上下文与 UI 审计展示） */
