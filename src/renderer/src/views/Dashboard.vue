@@ -501,6 +501,27 @@ function doFillMissing(): void {
   confirmFill.value = false;
   void store.pullHistory(true, 'fill-missing');
 }
+
+/** v0.9.75：忽略断点，从清单第 0 只重跑（用户主动选择，不是默认行为） */
+function doPullFresh(): void {
+  if (!confirmFresh.value) {
+    confirmFresh.value = true;
+    return;
+  }
+  confirmFresh.value = false;
+  const cp = store.pullCheckpoint;
+  void store.pullHistory(cp?.mode === 'incremental' ? false : true, cp?.mode ?? undefined, false);
+}
+
+const confirmFresh = ref(false);
+/** 上次中断进度（只在非拉取中显示，避免与实时进度条打架） */
+const resumeHint = computed(() => {
+  const cp = store.pullCheckpoint;
+  if (!cp?.active || store.pulling) return '';
+  const mode = cp.mode === 'full' ? '全量回填' : cp.mode === 'fill-missing' ? '补拉缺失标的' : '增量更新';
+  const when = cp.updatedAt ? new Date(cp.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+  return `${mode}上次在 ${cp.done}/${cp.total} 只处中断（${when}）；再点同一按钮将从断点续拉，已处理的 ${cp.done} 只不会重复请求。`;
+});
 </script>
 
 <template>
@@ -716,6 +737,22 @@ function doFillMissing(): void {
         :class="confirmFill ? 'border-warn text-warn font-medium' : 'border-warn/50 text-warn hover:bg-warn/10'"
       >
         {{ confirmFill ? '确认开始补拉？' : '补拉缺失标的' }}
+      </button>
+    </div>
+
+    <!-- v0.9.75 断点提示：中断后明确告诉用户从哪只续，以及怎么从头重来 -->
+    <div
+      v-if="resumeHint"
+      class="mb-3 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2 text-xs flex items-center justify-between gap-3"
+    >
+      <span class="text-accent">⏸️ {{ resumeHint }}</span>
+      <button
+        @click="doPullFresh"
+        :disabled="loading"
+        class="shrink-0 px-3 py-1.5 rounded-lg border text-xs disabled:opacity-50"
+        :class="confirmFresh ? 'border-warn text-warn font-medium' : 'border-accent/40 text-accent hover:bg-accent/10'"
+      >
+        {{ confirmFresh ? '确认从头重跑？' : '从头开始' }}
       </button>
     </div>
 

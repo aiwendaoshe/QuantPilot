@@ -666,7 +666,11 @@ export interface IpcRequestMap {
     lookbackYears?: number;
     /** v0.9.2：显式模式；缺省按 force 语义（true=full / false=incremental） */
     mode?: PullMode;
+    /** v0.9.75：false = 忽略断点、从清单第 0 只重跑（默认 true） */
+    resume?: boolean;
   };
+  /** v0.9.75：查询上次中断的拉取任务（不触发拉取） */
+  'data:pullCheckpoint': void;
   'data:status': void;
   /**
    * 探测 Python 环境；path 非空时先持久化再探测（设置页「检测环境」用）。
@@ -1085,6 +1089,19 @@ export interface PullResultPayload {
   failed?: number;
   /** 本次全市场名单总数（fill-missing/全量时由名单接口返回） */
   universeSize?: number;
+  /** v0.9.75：断点续拉时的断点值（已完成只数），0 = 从头开始 */
+  resumedFrom?: number;
+}
+
+/** v0.9.75 拉取断点查询（active=false 表示没有未完成的任务） */
+export interface PullCheckpointPayload {
+  active: boolean;
+  mode: PullMode | null;
+  universe: number;
+  done: number;
+  total: number;
+  bars: number;
+  updatedAt: string;
 }
 
 /** Python 通道关心的三个依赖；版本值为 null 表示未安装或探测失败 */
@@ -1164,6 +1181,7 @@ export interface PullProgress {
 /** IPC 响应载荷映射：channel -> 返回值 */
 export interface IpcResponseMap {
   'data:pullHistory': PullResultPayload;
+  'data:pullCheckpoint': PullCheckpointPayload;
   'data:status': DbStatus;
   'data:sourceConfig': SourceConfig;
   'data:setSourcePreference': { ok: boolean; error: string | null };

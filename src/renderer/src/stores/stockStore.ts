@@ -103,6 +103,8 @@ interface StockState {
   pullMessage: string;
   /** 实时抓取进度（主进程推送） */
   pullProgress: PullProgress | null;
+  /** v0.9.75：上次中断的拉取断点（从主进程查询，用于 UI 提示"从断点续拉"） */
+  pullCheckpoint: import('@shared/types/ipc').PullCheckpointPayload | null;
   /** 本次选择的拉取范围（标的数） */
   universe: number;
   /** Python/baostock 环境探测结果 */
@@ -179,6 +181,7 @@ export const useStockStore = defineStore('stock', {
     pulling: false,
     pullMessage: '',
     pullProgress: null,
+    pullCheckpoint: null,
     universe: 500,
     pyDetect: null,
     detecting: false,
@@ -207,6 +210,7 @@ export const useStockStore = defineStore('stock', {
     /** 从本地读出上次选择的范围，并由主进程进度事件驱动 UI */
     initUi(): void {
       this.universe = loadUniverse();
+      void this.loadPullCheckpoint();
       quantApi().onPullProgress((p) => {
         this.pullProgress = p;
         if (p.phase === 'done' || p.phase === 'error') this.pullMessage = p.message;
@@ -309,7 +313,11 @@ export const useStockStore = defineStore('stock', {
      * force=true 为全量回填（按当前范围重建，可能耗时数分钟）；
      * mode='fill-missing' 为补拉缺失标的（v0.9.2，只拉全市场名单里本地没有的）。
      */
-    async pullHistory(force = false, mode?: 'full' | 'incremental' | 'fill-missing'): Promise<void> {
+    async pullHistory(
+      force = false,
+      mode?: 'full' | 'incremental' | 'fill-missing',
+      resume = true,
+    ): Promise<void> {
       this.pulling = true;
       this.pullProgress = null;
       const target = this.universe === 0 ? '全市场（沪深 A 股）' : `目标 ${this.universe} 只`;
@@ -324,6 +332,7 @@ export const useStockStore = defineStore('stock', {
           force,
           universe: this.universe,
           mode,
+          resume,
         });
         if (res.source === 'baostock' && res.error) {
           // 拉取失败但本地真实数据被保留
@@ -333,7 +342,9 @@ export const useStockStore = defineStore('stock', {
             ? `数据拉取失败（${res.error}），已回退内置演示数据`
             : '当前为内置演示数据（未取到真实行情）';
         } else {
-          const parts = [`完成 · 目标 ${res.codes ?? 0} 只`, `新增 ${res.inserted} 根`];
+          const parts = [`完成 · 目标 ${res.codes ?? 0} 只`];
+          if ((res.resumedFrom ?? 0) > 0) parts.push(`自 ${res.resumedFrom} 只断点续拉`);
+          parts.push(`新增 ${res.inserted} 根`);
           if (res.updated) parts.push(`更新 ${res.updated} 根`);
           if (res.failed) parts.push(`${res.failed} 只未取到（服务端波动，可重试）`);
           this.pullMessage = parts.join(' / ');
@@ -344,6 +355,16 @@ export const useStockStore = defineStore('stock', {
         await this.runScreener();
       } finally {
         this.pulling = false;
+        await this.loadPullCheckpoint();
+      }
+    },
+
+    /** v0.9.75：读取上次中断的拉取断点，供仪表盘提示"从断点续拉" */
+    async loadPullCheckpoint(): Promise<void> {
+      try {
+        this.pullCheckpoint = await quantApi().invoke('data:pullCheckpoint');
+      } catch {
+        this.pullCheckpoint = null;
       }
     },
 

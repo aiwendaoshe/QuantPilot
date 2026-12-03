@@ -60,6 +60,7 @@ import { asJournalQuery, type JournalQuery } from '../../../strategy/journalFact
 import { isRiskName, resolveDelistWindow } from '../../../strategy/delistGuard';
 import { canSeedMock, seedRefusalMessage, realSourceLabel } from './mockGuard';
 import { runNodePull, amountCoverage } from './pullRunner';
+import { getCheckpointInfo } from './pullCheckpoint';
 // v0.9.54 板块历史时序：DDL / upsert SQL 与回填脚本共用同一真源
 import { SQL_UPSERT_SECTOR_DAILY, beijingTradingDay } from '../../../strategy/sectorHistory';
 import {
@@ -380,6 +381,27 @@ CREATE TABLE IF NOT EXISTS financial_factors (
 );
 CREATE INDEX IF NOT EXISTS idx_ff_notice ON financial_factors(notice_date);
 CREATE INDEX IF NOT EXISTS idx_ff_code_notice ON financial_factors(code, notice_date);
+-- v0.9.75 标的级断点续拉（字面量内联，回归脚本同样直接抽取 SCHEMA 文本执行）
+-- 与 pullCheckpoint.ts 的 ensureCheckpointTables() 逐字一致，双侧都要能建表。
+CREATE TABLE IF NOT EXISTS pull_job (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  fingerprint TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  universe INTEGER NOT NULL,
+  total INTEGER NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0,
+  bars INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'running',
+  codes TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pull_job_done (
+  job_id INTEGER NOT NULL,
+  code TEXT NOT NULL,
+  PRIMARY KEY (job_id, code)
+);
+CREATE INDEX IF NOT EXISTS idx_pull_job_fp ON pull_job(fingerprint, status);
 `;
 
 /**
@@ -638,6 +660,8 @@ export interface PullResult {
   failed?: number;
   /** 本次全市场名单总数（fill-missing/全量时 Python 返回，写 meta.universeSize） */
   universeSize?: number;
+  /** v0.9.75：断点续拉时的断点值（已完成只数），0 = 从头开始 */
+  resumedFrom?: number;
 }
 
 /** 当前选股池上限（0 = 不限制）；环境变量优先，其次 meta，最后默认值 */
@@ -668,6 +692,11 @@ export const dataService = {
   /** 是否有拉取任务在跑（托盘菜单据此给「正在拉取…」提示，避免连点无反馈） */
   isPulling(): boolean {
     return pullTask !== null;
+  },
+
+  /** v0.9.75：上次中断的拉取任务进度（UI 用它提示「从断点续拉」） */
+  pullCheckpoint(): ReturnType<typeof getCheckpointInfo> {
+    return getCheckpointInfo(getDb());
   },
 
   /** 数据库文件路径（供 Worker 直连 SQLite 用，Worker 不能 import electron 的 app） */
@@ -832,6 +861,8 @@ export const dataService = {
     lookbackYears?: number;
     /** v0.9.2：显式模式；缺省按 force 语义（true=full / false=incremental） */
     mode?: 'full' | 'incremental' | 'fill-missing';
+    /** v0.9.75：false = 忽略已有断点、从清单第 0 只重跑（默认 true） */
+    resume?: boolean;
   }): Promise<PullResult> {
     if (pullTask) {
       log.warn('[dataService] 已有数据拉取任务在进行中，本次点击复用它（不再 spawn 第二个抓取器）');
@@ -848,7 +879,7 @@ export const dataService = {
       // （docs/DATA_LAYER_MIGRATION.md §0.2），Python 路径已降级为「用户显式选择的实验项」，
       // 不再自动兜底，也不再是默认。
       if (pullEngine() === 'python') return runPythonPath(mode, universe, lookbackYears);
-      return runNodePath(mode, universe, lookbackYears);
+      return runNodePath(mode, universe, lookbackYears, req.resume);
     })();
     pullTask = task;
     try {
@@ -2631,6 +2662,7 @@ async function runNodePath(
   mode: 'full' | 'incremental' | 'fill-missing',
   universe: number,
   lookbackYears: number,
+  resume = true,
 ): Promise<PullResult> {
   bootstrapDefaultProviders(); // 幂等：重复注册同 id 会被忽略
 
@@ -2660,6 +2692,7 @@ async function runNodePath(
       barsPerCode,
       concurrency: Number(process.env.QUANTPILOT_PULL_CONCURRENCY ?? 5) || 5,
       adjust: 'qfq', // 与存量库口径一致；改这个会污染 369 万根
+      resume, // v0.9.75：标的级断点续拉
     },
     );
   } finally {
@@ -2715,6 +2748,7 @@ async function runNodePath(
     codes: total,
     failed: stats.failed + stats.noAdjust,
     universeSize: stats.universeSize ?? undefined,
+    resumedFrom: stats.resumedFrom,
   };
 }
 

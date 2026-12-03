@@ -3,6 +3,8 @@ import type { IpcChannel, IpcEvent } from '../types/ipc';
 /** 统一 IPC 通道常量，禁止在业务中硬编码字符串 */
 export const IPC = {
   PULL_HISTORY: 'data:pullHistory',
+  /** v0.9.75：查询断点续拉进度（不清零、不触发拉取） */
+  PULL_CHECKPOINT: 'data:pullCheckpoint',
   DATA_STATUS: 'data:status',
   DETECT_PYTHON: 'data:detectPython',
   /** 设置页持久化 Python 解释器路径（meta.pythonPath） */

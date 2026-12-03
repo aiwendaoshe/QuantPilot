@@ -28,6 +28,12 @@ import {
   fetchTencentDailyClose,
 } from './providers/crossSourceCheck';
 import type { AdjustMode, ProviderBar, ProviderId, ProviderResult, QuoteItem } from './providers/types';
+import {
+  beginCheckpoint,
+  finishCheckpoint,
+  markCodeDone,
+  type CheckpointSession,
+} from './pullCheckpoint';
 import type { PullProgress } from '@shared/types/ipc';
 
 /** better-sqlite3 的最小子集 —— 只为让本文件不依赖原生模块类型 */
@@ -70,6 +76,11 @@ export interface NodePullOptions {
    * 传 false 可关闭，供 A/B 对照。
    */
   checkCrossSource?: boolean;
+  /**
+   * v0.9.75：标的级断点续拉（默认开）。
+   * 传 false 可强制从清单第 0 只重跑（自检 / A/B 对照用）；正常业务路径不要关。
+   */
+  resume?: boolean;
 }
 
 /** 跨源差异超阈值、被跳过写入的单条明细 */
@@ -117,6 +128,8 @@ export interface NodePullStats {
   fallbackRejected: number;
   /** v0.9.72：兜底拒绝/通过的样例（最多 20 条，供日志与 UI 明示） */
   fallbackSamples: string[];
+  /** v0.9.75：本次是断点续拉时，断点前的已完成只数（否则 0） */
+  resumedFrom: number;
 }
 
 export interface NodePullDeps {
@@ -579,6 +592,7 @@ export async function runNodePull(
     fallbackUsed: 0,
     fallbackRejected: 0,
     fallbackSamples: [],
+    resumedFrom: 0,
   };
 
   // 自包含：registry 的 providers 初始为空，不装配会导致 fetchDailyBars 直接 'exhausted'。
@@ -589,7 +603,10 @@ export async function runNodePull(
     opts.codes !== undefined
       ? { codes: [...opts.codes], universeSize: null, names: new Map<string, string>() }
       : await resolveCodes(db, opts.mode, opts.universe, progress, log);
-  const { codes, universeSize, names } = resolved;
+  // v0.9.75：清单必须稳定可复现 —— full/fill-missing 直接吃新浪名单返回顺序，
+  // 不排序的话同一批票两次顺序不同，指纹对不上、断点永远失效。排序不改变任何业务语义。
+  const codes = [...resolved.codes].sort();
+  const { universeSize, names } = resolved;
   stats.codes = codes.length;
   stats.universeSize = universeSize;
   if (codes.length === 0) {
@@ -597,20 +614,54 @@ export async function runNodePull(
     return stats;
   }
 
-  progress({
-    phase: 'fetch',
-    done: 0,
-    total: codes.length,
-    bars: 0,
-    message: `开始拉取 ${codes.length} 只标的的日 K（${adjust}）…`,
-  });
+  // 显式 codes（自选股更新 / 离线测试）不参与全市场断点：否则一次「更新自选」会把
+  // 正在进行的全量回填快照清掉。只有按 mode/universe 推导出来的任务才建 checkpoint。
+  const useCheckpoint = opts.resume === true || (opts.resume !== false && opts.codes === undefined);
+  let session: CheckpointSession | null = null;
+  let pendingCodes = codes;
+  let done = 0;
+  let barsBase = 0;
+
+  if (useCheckpoint) {
+    session = beginCheckpoint(db, {
+      mode: opts.mode,
+      universe: opts.universe,
+      codes,
+      barsPerCode,
+      adjust,
+    });
+    pendingCodes = session.pendingCodes;
+    done = session.done;
+    barsBase = session.bars;
+    stats.resumedFrom = session.resumed ? session.done : 0;
+    progress({
+      phase: 'fetch',
+      done,
+      total: codes.length,
+      bars: barsBase,
+      message: session.resumed
+        ? `断点续拉：已完成 ${done}/${codes.length} 只，本次继续剩余 ${pendingCodes.length} 只…`
+        : `开始拉取 ${codes.length} 只标的的日 K（${adjust}）…`,
+    });
+    log(
+      'info',
+      `[pullRunner] ${session.resumed ? '断点续拉' : '新任务'} fingerprint=${session.fingerprint} done=${done}/${codes.length} pending=${pendingCodes.length}`,
+    );
+  } else {
+    progress({
+      phase: 'fetch',
+      done: 0,
+      total: codes.length,
+      bars: 0,
+      message: `开始拉取 ${codes.length} 只标的的日 K（${adjust}）…`,
+    });
+  }
 
   const hitCount = new Map<ProviderId, number>();
   const latestDates = new Map<string, string>();
-  let done = 0;
 
   // 并发拉取；每只内部自带跨源重试，这里只负责收口与进度
-  const pending = codes.map((code) => async (): Promise<void> => {
+  const pending = pendingCodes.map((code) => async (): Promise<void> => {
     const r = await fetchDailyBars(code, { limit: barsPerCode, adjust });
     if (!r.ok) {
       // no-data ≠ 故障：该源确实没有这只票的这个复权口径。
@@ -694,7 +745,7 @@ export async function runNodePull(
           const sec = Math.round(idle / 1000);
           const msg = `数据源无响应：已 ${sec}s 无任何进度输出（阈值 ${Math.round(idleMs / 1000)}s）`;
           log('error', `[pullRunner] ${msg}，本次拉取已中止（可用 QUANTPILOT_IDLE_TIMEOUT_MS=0 关闭看门狗）`);
-          progress({ phase: 'error', done, total: codes.length, bars: stats.inserted + stats.updated, message: msg });
+          progress({ phase: 'error', done, total: codes.length, bars: barsBase + stats.inserted + stats.updated, message: msg });
           if (watchdogReject) watchdogReject(new Error(msg));
         }, 5_000)
       : null;
@@ -706,16 +757,21 @@ export async function runNodePull(
       for (;;) {
         const i = cursor++;
         if (i >= pending.length) return;
+        const code = pendingCodes[i] as string;
         await (pending[i] as () => Promise<void>)();
         done += 1;
         touch();
+        // v0.9.75：逐只落盘，中断时最后一只也算数；下次只拉剩余标的。
+        if (session) {
+          markCodeDone(db, session.jobId, code, done, barsBase + stats.inserted + stats.updated);
+        }
         const ts = new Date().toISOString().slice(11, 19);
         if (done % 20 === 0 || done === codes.length) {
           progress({
             phase: 'fetch',
             done,
             total: codes.length,
-            bars: stats.inserted + stats.updated,
+            bars: barsBase + stats.inserted + stats.updated,
             message: `已拉取 ${done}/${codes.length} 只，新增 ${stats.inserted} 根（${ts}）`,
           });
         }
@@ -726,6 +782,12 @@ export async function runNodePull(
     // race 下：正常走完就往下走，看门狗先超时则中断整批，
     // 已进入的请求由 fetch 自身超时收尾，不会再拖着进程。
     await Promise.race([Promise.all(workers), watchdog]);
+  } catch (e) {
+    // 看门狗/异常中断：状态落 aborted 但**保留 done 明细**，下次同指纹点击即可续拉。
+    if (session) {
+      finishCheckpoint(db, session.jobId, false, done, barsBase + stats.inserted + stats.updated);
+    }
+    throw e;
   } finally {
     log('info', `[pullRunner] K 线阶段结束（done=${done}/${codes.length}），摘掉看门狗`);
     // K 线阶段结束 → 立刻摘掉看门狗。
@@ -735,33 +797,44 @@ export async function runNodePull(
     if (watchdogTimer !== null) clearInterval(watchdogTimer);
   }
 
-  if (doBackfill) {
-    // 独立超时（默认 20s，0=不限制）：快照源挂了就少补几行 amount 并 warn，
-    // 绝不因此让「K 线已经全拉完」的整批结果变成一次失败。
-    const snapMs = Number(process.env.QUANTPILOT_SNAPSHOT_TIMEOUT_MS ?? 20_000) || 0;
-    stats.amountBackfilled = await backfillTodayAmount(
-      db,
-      latestDates,
-      dryRun,
-      log,
-      snapMs > 0 ? snapMs : Infinity,
+  try {
+    if (doBackfill) {
+      // 独立超时（默认 20s，0=不限制）：快照源挂了就少补几行 amount 并 warn，
+      // 绝不因此让「K 线已经全拉完」的整批结果变成一次失败。
+      const snapMs = Number(process.env.QUANTPILOT_SNAPSHOT_TIMEOUT_MS ?? 20_000) || 0;
+      stats.amountBackfilled = await backfillTodayAmount(
+        db,
+        latestDates,
+        dryRun,
+        log,
+        snapMs > 0 ? snapMs : Infinity,
+      );
+    }
+
+    stats.providers = [...hitCount.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+
+    const totalBars = barsBase + stats.inserted + stats.updated;
+    progress({
+      phase: 'done',
+      done: codes.length,
+      total: codes.length,
+      bars: totalBars,
+      message: `完成：新增 ${stats.inserted} 根 / 更新 ${stats.updated} 根 / 失败 ${stats.failed} 只 / 跨源阻止 ${stats.crossSourceBlocked} 根 / 兜底 ${stats.fallbackUsed} 只（对拍拒绝 ${stats.fallbackRejected}）${stats.resumedFrom > 0 ? ` · 本次自 ${stats.resumedFrom} 只断点续拉` : ''}`,
+    });
+    log(
+      'info',
+      `[pullRunner] 完成 inserted=${stats.inserted} updated=${stats.updated} skipped=${stats.skippedExisting} failed=${stats.failed} noAdjust=${stats.noAdjust} amountBackfilled=${stats.amountBackfilled} crossChecked=${stats.crossSourceChecked} crossBlocked=${stats.crossSourceBlocked} crossDegraded=${stats.crossSourceDegraded} fallbackUsed=${stats.fallbackUsed} fallbackRejected=${stats.fallbackRejected} resumedFrom=${stats.resumedFrom}`,
     );
+    if (session) {
+      finishCheckpoint(db, session.jobId, true, codes.length, totalBars);
+    }
+    return stats;
+  } catch (e) {
+    if (session) {
+      finishCheckpoint(db, session.jobId, false, done, barsBase + stats.inserted + stats.updated);
+    }
+    throw e;
   }
-
-  stats.providers = [...hitCount.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
-
-  progress({
-    phase: 'done',
-    done: codes.length,
-    total: codes.length,
-    bars: stats.inserted + stats.updated,
-    message: `完成：新增 ${stats.inserted} 根 / 更新 ${stats.updated} 根 / 失败 ${stats.failed} 只 / 跨源阻止 ${stats.crossSourceBlocked} 根 / 兜底 ${stats.fallbackUsed} 只（对拍拒绝 ${stats.fallbackRejected}）`,
-  });
-  log(
-    'info',
-    `[pullRunner] 完成 inserted=${stats.inserted} updated=${stats.updated} skipped=${stats.skippedExisting} failed=${stats.failed} noAdjust=${stats.noAdjust} amountBackfilled=${stats.amountBackfilled} crossChecked=${stats.crossSourceChecked} crossBlocked=${stats.crossSourceBlocked} crossDegraded=${stats.crossSourceDegraded} fallbackUsed=${stats.fallbackUsed} fallbackRejected=${stats.fallbackRejected}`,
-  );
-  return stats;
 }
 
 /** 库内 K 线总根数（供上层写 meta / 断言 barCount 不下降） */
