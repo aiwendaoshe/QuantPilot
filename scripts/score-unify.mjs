@@ -234,9 +234,12 @@ for (const spec of SPECS) {
 
 // ------------------------------------------------------------------- 4) 结论（不自动切换）
 const improved = report.strategies.filter((s) => s.netDeltaPct > 0).length;
+const worse = report.strategies.filter((s) => s.netDeltaPct < 0).length;
+const flat = report.strategies.filter((s) => s.netDeltaPct === 0).length;
 report.verdict = {
   improved,
-  worse: report.strategies.length - improved,
+  worse,
+  flat,
   singlePath: true,
   switchProduction: false,
   reason: '单池、单区间、单路径的净值差不足以证明统计显著；成本与成交模型相同但交易集不同，收益差既可能来自排序改善也可能来自路径噪声。',
@@ -247,6 +250,6 @@ const file = `score_unify_s${report.meta.seed}_${START}_${END}.json`;
 fs.writeFileSync(path.join(OUT, file), JSON.stringify(report, null, 2));
 console.log('============================================================');
 console.log(`锚点 ${Object.values(anchors).filter(Boolean).length}/${Object.keys(anchors).length} · `
-  + `策略 ${report.strategies.length} · 净末值改善 ${improved} / 变差 ${report.verdict.worse}`);
+  + `策略 ${report.strategies.length} · 净末值改善 ${improved} / 变差 ${worse} / 不变 ${flat}`);
 console.log('结论：不自动切换生产口径（单路径对照，无统计显著性）');
 console.log(`报告：${path.join(OUT, file)}`);
