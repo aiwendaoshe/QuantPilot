@@ -3,8 +3,14 @@ import type {
   MarketRegime,
   ResonanceEntry,
   ResonanceHit,
+  ResonanceRiskSummary,
   StrategyBoardBucket,
 } from '../src/shared/types/ipc';
+import type { HealthStatus } from '../src/shared/types/strategyHealth';
+import {
+  classifyResonanceRisk,
+  describeResonanceRisk,
+} from './resonanceRisk';
 import { STRATEGY_LABELS } from '../src/shared/constants/strategies';
 import {
   strategyGroupOf,
@@ -146,6 +152,8 @@ export interface StrategyBoard {
   pseudoResonanceDropped?: number;
   /** v0.9.68：每日共振池的宏观归因（0 条时也要有可解释提示，不是空白） */
   resonanceAttribution?: ResonanceAttribution;
+  /** v0.9.69：共振池风控门禁摘要（红灯一票否决 / 逆风降权 / 右侧高危） */
+  resonanceRisk?: ResonanceRiskSummary;
 }
 
 /**
@@ -173,8 +181,17 @@ export function aggregateByStrategy(
      * 必须由调用方注入，否则空桶会被默认成 trend、界面上把反转策略列进趋势组。
      */
     familyOf?: (id: StrategyId) => StrategyFamily;
-    /** 市场宽度状态，仅用于归因文案；不参与共振判定与任何交易决策 */
+    /**
+     * 市场宽度状态：v0.9.68 用于归因文案；v0.9.69 起参与**共振池展示风控**
+     * （偏空/震荡 + 趋势突破类 → 降权 0.5 且不得进前 5）。
+     * 仍不产生任何买卖信号，也不进入纸面流水线/资金路径。
+     */
     regimeState?: MarketRegime['state'];
+    /**
+     * v0.9.69：逐策略健康度红灯快照（来自策略健康度缓存）。
+     * 未注入 = 全部按「未评估」处理，不冒充合格、也不擅自降级。
+     */
+    healthOf?: (id: StrategyId) => HealthStatus | undefined;
   },
 ): StrategyBoard {
   const bucketSize = Math.max(1, opts?.bucketSize ?? STRATEGY_BUCKET_SIZE);
@@ -261,6 +278,20 @@ export function aggregateByStrategy(
     }
     // 排序看「共振维度数」优先（不是策略数），其次看代表信号的专属分（同分按代码稳定排序）
     hits.sort((a, b) => b.score - a.score || String(a.strategyId).localeCompare(String(b.strategyId)));
+    const baseScore = dimensions * 1000 + hits.length * 100 + strategyScoreOf(acc.best);
+    // v0.9.69：风控判决在**后端**完成，前端只消费结果，不重推一遍规则。
+    const familyOfHit = (id: StrategyId): StrategyFamily =>
+      hits.find((h) => h.strategyId === id)?.family
+      ?? opts?.familyOf?.(id)
+      ?? familyOfType(acc.best.type);
+    const risk = classifyResonanceRisk({
+      hits,
+      signal: acc.best,
+      baseScore,
+      regimeState: opts?.regimeState,
+      healthOf: (id) => opts?.healthOf?.(id),
+      familyOf: familyOfHit,
+    });
     resonance.push({
       code: acc.best.code,
       name: acc.best.name,
@@ -272,19 +303,33 @@ export function aggregateByStrategy(
       factorGroups: groups,
       dimensionLabels: groupLabels(groups),
       dimensions,
+      priority: risk.priority,
+      weight: risk.weight,
+      rankScore: risk.rankScore,
+      redStrategyIds: risk.redStrategyIds,
+      headwindStrategyIds: risk.headwindStrategyIds,
+      riskReasons: risk.reasons,
+      rightSideHigh: risk.rightSideHigh,
+      rightSideText: risk.rightSideText,
     });
   }
+  // v0.9.69：先按「有没有资格进优先展示区」分区，再按风控加权分排序。
+  // ★ 这样即使降级条目的原始分更高，也永远排在通过门禁的条目之后；
+  //   前端再把 priority=true 的前 5 条画进「优先展示区」，其余画进「降级观察区」。
   resonance.sort(
     (a, b) =>
-      (b.dimensions ?? b.strategies.length) - (a.dimensions ?? a.strategies.length)
+      Number(b.priority !== false) - Number(a.priority !== false)
+      || (b.rankScore ?? 0) - (a.rankScore ?? 0)
+      || (b.dimensions ?? b.strategies.length) - (a.dimensions ?? a.strategies.length)
       || b.strategies.length - a.strategies.length
       || strategyScoreOf(b.signal) - strategyScoreOf(a.signal)
       || a.code.localeCompare(b.code),
   );
 
+  const shown = resonance.slice(0, resonanceLimit);
   return {
     buckets,
-    resonance: resonance.slice(0, resonanceLimit),
+    resonance: shown,
     truncated,
     pseudoResonanceDropped,
     resonanceAttribution: describeResonanceAttribution(
@@ -292,5 +337,6 @@ export function aggregateByStrategy(
       resonance.length,
       opts?.regimeState,
     ),
+    resonanceRisk: describeResonanceRisk(shown, opts?.regimeState),
   };
 }

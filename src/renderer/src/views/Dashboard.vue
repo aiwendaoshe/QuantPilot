@@ -156,8 +156,15 @@ const currentTab = computed<TabModel | null>(() => {
   if (!list.length) return null;
   const hit = chosenTab.value ? list.find((t) => t.id === chosenTab.value) : null;
   if (hit) return hit;
-  // 默认落在「已启用且有信号」的第一个，其次「已启用」，最后第一个
-  return list.find((t) => t.enabled && t.signals.length) ?? list.find((t) => t.enabled) ?? list[0];
+  // v0.9.69：红灯策略不再作为默认视图 —— 它选出的票只进「高危观察区」，
+  // 默认必须落在未亮红灯的启用策略上（避免一进页面就看到高危票排在最前）。
+  const safe = (t: TabModel) => t.enabled && gateOf(t).highRisk === false;
+  return (
+    list.find((t) => safe(t) && t.signals.length)
+    ?? list.find(safe)
+    ?? list.find((t) => t.enabled)
+    ?? list[0]
+  );
 });
 function pickTab(id: StrategyId): void {
   chosenTab.value = id;
@@ -192,13 +199,43 @@ const blockedTabs = computed(() => tabList.value.filter((t) => t.enabled && gate
  * 共振池（v0.9.66 去同源）：同一天被 ≥2 个**不同因子组**选中。
  * - v0.9.66 前只数策略数，均线多头/趋势/海龟/放量四个同源量价策略常同时命中同一只票，
  *   造成「伪共振」。现在后端按因子组聚类，同组多策略只算 1 维，<2 维的条目已不进池。
- * - 被门禁剥夺交易优先级的条目（所有命中策略都被 block）再剔除，并如实报数。
+ * - v0.9.69：红灯策略命中的条目由**后端**打 priority=false，前端只分区展示；
+ *   偏空/震荡 + 趋势突破类同样降级（权重 0.5、禁止进前 5）。前端不重判规则。
  */
 const resonanceAll = computed<ResonanceEntry[]>(() => store.screenMeta?.resonance ?? []);
-const resonanceVisible = computed(() =>
-  resonanceAll.value.filter((e) => !e.strategies.every((h) => gateOfId(h.strategyId).blocked)),
+/**
+ * v0.9.69：风控分区。**只认后端算好的 priority 字段**，前端不重新判红灯/逆风，
+ * 否则「后端一票否决、前端又按老规则放回前排」会再次出现（铁律④：能力建好≠用上）。
+ */
+const resonancePriority = computed(() =>
+  resonanceAll.value.filter((e) => e.priority !== false).slice(0, 5),
 );
-const resonanceHidden = computed(() => resonanceAll.value.length - resonanceVisible.value.length);
+const resonanceDemoted = computed(() => resonanceAll.value.filter((e) => e.priority === false));
+const resonanceVisible = computed(() => [...resonancePriority.value, ...resonanceDemoted.value]);
+/** v0.9.69：后端风控摘要（黄色警告 + 计数），前端照抄不二次解释 */
+const resonanceRisk = computed(() => store.screenMeta?.resonanceRisk ?? null);
+
+/** 表格行：优先区在前、降级区在后，中间插一条分区标题行（同一套行模板，避免两处渲染分叉） */
+interface ResonanceRow {
+  kind: 'row' | 'divider';
+  entry?: ResonanceEntry;
+  index?: number;
+  demoted?: boolean;
+  label?: string;
+}
+const resonanceRows = computed<ResonanceRow[]>(() => {
+  const rows: ResonanceRow[] = resonancePriority.value.map((entry, i) => ({
+    kind: 'row', entry, index: i + 1, demoted: false,
+  }));
+  if (resonanceDemoted.value.length) {
+    rows.push({
+      kind: 'divider',
+      label: `降级观察区 · ${resonanceDemoted.value.length} 条（红灯策略或逆风环境，已剥夺优先权，禁止推荐交易）`,
+    });
+    resonanceDemoted.value.forEach((entry, i) => rows.push({ kind: 'row', entry, index: i + 1, demoted: true }));
+  }
+  return rows;
+});
 /** v0.9.66：后端剔除的同源伪共振条数（如实展示，让用户知道「少掉的是废共振」） */
 const pseudoDropped = computed(() => store.screenMeta?.pseudoResonanceDropped ?? 0);
 /**
@@ -265,7 +302,7 @@ const gateNote = computed(() => {
   if (!health.value) return '健康度未加载：门禁未启用，各策略平权展示';
   if (blockedTabs.value.length) return '';
   if (redTabs.value.length) {
-    return `有 ${redTabs.value.length} 个策略亮红灯，但当前市场状态未判为不适配 → 只打标、不封杀`;
+    return `有 ${redTabs.value.length} 个策略亮红灯 → 已剥夺优先权，仅展示，禁止推荐交易`;
   }
   return '未见红灯证据：门禁未生效，各策略平权展示';
 });
@@ -689,8 +726,8 @@ function doFillMissing(): void {
           <span v-if="pseudoDropped > 0" class="text-[11px] text-orange-400">
             （已剔除 {{ pseudoDropped }} 条同源伪共振）
           </span>
-          <span v-if="resonanceHidden > 0" class="text-[11px] text-bear">
-            （{{ resonanceHidden }} 条因门禁剥夺交易优先级被剔除）
+          <span v-if="resonanceRisk?.demotedCount" class="text-[11px] text-bear">
+            （{{ resonanceRisk.demotedCount }} 条已被风控降级，仅进观察区、不进前 5 名）
           </span>
         </div>
         <!-- v0.9.68：每日一句宏观归因，0 条共振也必须解释「为什么空」，不是空白 -->
@@ -703,6 +740,24 @@ function doFillMissing(): void {
             <span class="text-[11px] text-gray-200 leading-relaxed flex-1 min-w-[240px]">{{ attribution.text }}</span>
           </div>
           <div class="mt-1 text-[10px] text-gray-500 num">{{ attribution.evidence }}</div>
+        </div>
+        <!-- v0.9.69：共振池紧急风险提示（后端算好，前端只照抄；红灯/逆风一律强制降级） -->
+        <div
+          v-if="resonanceRisk?.warning"
+          class="px-3 py-2 border-b border-amber-400/40 bg-amber-400/10 text-left"
+        >
+          <div class="flex items-start gap-2">
+            <span class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-amber-400/25 text-amber-200 num">
+              ⚠ 共振风险
+            </span>
+            <div class="min-w-0">
+              <div class="text-[12px] font-bold text-amber-200 leading-relaxed">
+                {{ resonanceRisk.warning }}
+              </div>
+              <div class="mt-1 text-[10px] text-amber-200/70 num">{{ resonanceRisk.basis }}</div>
+              <div class="mt-1 text-[10px] text-amber-200/50">{{ resonanceRisk.disclaimer }}</div>
+            </div>
+          </div>
         </div>
         <div
           v-if="resonanceVisible.length === 0"
@@ -735,48 +790,72 @@ function doFillMissing(): void {
             </tr>
           </thead>
           <tbody>
-            <tr
-              v-for="(e, i) in resonanceVisible"
-              :key="e.code + e.date"
-              class="border-t border-edge/50 hover:bg-panel2/40 transition-colors"
+            <template
+              v-for="(row, ri) in resonanceRows"
+              :key="row.kind === 'divider' ? `divider-${ri}` : `${row.entry?.code}-${row.entry?.date}`"
             >
-              <td class="px-2 py-1 text-right text-gray-600 num">{{ i + 1 }}</td>
-              <td class="px-2 py-1 font-mono text-gray-400 whitespace-nowrap">{{ e.code }}</td>
-              <td class="px-2 py-1 whitespace-nowrap">
-                <RouterLink :to="`/stock/${e.code}`" class="text-gray-100 font-medium hover:text-accent">
-                  {{ e.name || '—' }}
-                </RouterLink>
-                <span
-                  v-if="e.crossFamily"
-                  class="ml-1 text-[9px] px-1 rounded bg-purple-400/15 text-purple-300 align-middle"
-                  title="趋势类与反转类各有一个策略同时选中 —— 两套逻辑互不相关，交集更值得看"
-                  >跨族</span
-                >
-              </td>
-              <td class="px-2 py-1">
-                <span class="text-gray-300">被</span>
-                <span
-                  v-for="h in e.strategies"
-                  :key="h.strategyId"
-                  class="mx-1 px-1.5 py-0.5 rounded bg-panel1 text-[11px]"
-                  :class="gateOfId(h.strategyId).blocked ? 'text-bear' : 'text-gray-200'"
-                  :title="`${h.name}（${h.group ? FACTOR_GROUP_LABELS[h.group as FactorGroup] : '未分组'}）给它 ${h.score} 分（该策略专属口径）；同组多策略只算 1 个维度`"
-                >{{ h.name }}<span class="text-gray-500 num"> {{ h.score }}</span></span>
-                <span class="text-gray-300">同时选中</span>
-              </td>
-              <td class="px-2 py-1">
-                <span
-                  v-for="(label, gi) in (e.dimensionLabels ?? [])"
-                  :key="gi"
-                  class="mr-1 px-1.5 py-0.5 rounded text-[10px] border"
-                  :class="groupBadgeClass(e.factorGroups?.[gi])"
-                >{{ label }}</span>
-                <span v-if="!e.dimensionLabels?.length" class="text-gray-600">—</span>
-              </td>
-              <td class="px-2 py-1 text-right num font-semibold text-accent">{{ e.dimensions ?? e.strategies.length }}</td>
-              <td class="px-2 py-1 text-right num text-bull whitespace-nowrap">¥{{ e.price.toFixed(2) }}</td>
-              <td class="px-2 py-1 text-right text-gray-600 num whitespace-nowrap">{{ e.date }}</td>
-            </tr>
+              <tr v-if="row.kind === 'divider'">
+                <td colspan="8" class="px-2 py-1.5 bg-bear/10 text-[11px] text-bear font-semibold">
+                  {{ row.label }}
+                </td>
+              </tr>
+              <tr
+                v-else
+                class="border-t border-edge/50 hover:bg-panel2/40 transition-colors"
+                :class="row.demoted ? 'opacity-70' : ''"
+              >
+                <td class="px-2 py-1 text-right text-gray-600 num">{{ row.index }}</td>
+                <td class="px-2 py-1 font-mono text-gray-400 whitespace-nowrap">{{ row.entry?.code }}</td>
+                <td class="px-2 py-1 whitespace-nowrap">
+                  <RouterLink :to="`/stock/${row.entry?.code}`" class="text-gray-100 font-medium hover:text-accent">
+                    {{ row.entry?.name || '—' }}
+                  </RouterLink>
+                  <span
+                    v-if="row.entry?.crossFamily"
+                    class="ml-1 text-[9px] px-1 rounded bg-purple-400/15 text-purple-300 align-middle"
+                    title="趋势类与反转类各有一个策略同时选中 —— 两套逻辑互不相关，交集更值得看"
+                    >跨族</span
+                  >
+                </td>
+                <td class="px-2 py-1">
+                  <span class="text-gray-300">被</span>
+                  <span
+                    v-for="h in (row.entry?.strategies ?? [])"
+                    :key="h.strategyId"
+                    class="mx-1 px-1.5 py-0.5 rounded bg-panel1 text-[11px]"
+                    :class="gateOfId(h.strategyId).highRisk ? 'text-bear border border-bear/50' : 'text-gray-200'"
+                    :title="`${h.name}（${h.group ? FACTOR_GROUP_LABELS[h.group as FactorGroup] : '未分组'}）给它 ${h.score} 分（该策略专属口径）；同组多策略只算 1 个维度${gateOfId(h.strategyId).highRisk ? '；该策略历史检验亮红灯，已一票否决其优先展示资格' : ''}`"
+                  >{{ h.name }}<span v-if="gateOfId(h.strategyId).highRisk" class="text-bear">·红灯</span><span class="text-gray-500 num"> {{ h.score }}</span></span>
+                  <span class="text-gray-300">同时选中</span>
+                  <span v-if="row.entry?.riskReasons?.length" class="block mt-0.5 text-[9px] text-bear/70">
+                    {{ row.entry.riskReasons.join('；') }}
+                  </span>
+                </td>
+                <td class="px-2 py-1">
+                  <span
+                    v-for="(label, gi) in (row.entry?.dimensionLabels ?? [])"
+                    :key="gi"
+                    class="mr-1 px-1.5 py-0.5 rounded text-[10px] border"
+                    :class="groupBadgeClass(row.entry?.factorGroups?.[gi])"
+                  >{{ label }}</span>
+                  <span v-if="!row.entry?.dimensionLabels?.length" class="text-gray-600">—</span>
+                  <!-- v0.9.69：右侧高危灰标，提醒这不是底部左侧共振 -->
+                  <span
+                    v-if="row.entry?.rightSideHigh"
+                    class="ml-1 text-[9px] px-1 rounded border border-gray-500/50 bg-gray-500/15 text-gray-400 align-middle"
+                    :title="row.entry?.rightSideText ?? ''"
+                    >【右侧高危】</span
+                  >
+                </td>
+                <td class="px-2 py-1 text-right num font-semibold text-accent">
+                  {{ row.entry?.dimensions ?? row.entry?.strategies.length }}
+                </td>
+                <td class="px-2 py-1 text-right num text-bull whitespace-nowrap">
+                  ¥{{ (row.entry?.price ?? 0).toFixed(2) }}
+                </td>
+                <td class="px-2 py-1 text-right text-gray-600 num whitespace-nowrap">{{ row.entry?.date }}</td>
+              </tr>
+            </template>
           </tbody>
         </table>
       </section>
@@ -793,10 +872,10 @@ function doFillMissing(): void {
         </div>
         <div v-if="blockedTabs.length" class="mt-1 text-bear/90">
           <b>{{ blockedTabs.length }} 个策略同时「市场状态不适配」</b>（{{ blockedTabs.map((t) => t.name).join(' / ') }}）：
-          其候选已打「高风险 / 不建议实盘」水印，并**剥夺交易优先级**（共振池剔除、榜单置灰）。
+          其候选已打「高风险 / 不建议实盘」水印，并已剥夺优先权：仅展示、禁止推荐交易（共振池降级、榜单折叠观察区）。
         </div>
         <div v-else class="mt-1 text-gray-500">
-          当前市场状态未判为不适配 → 仅打「高风险」标，不剥夺优先级（红灯本身已足够说明问题）。
+          红灯已一票否决：已剥夺优先权，仅展示，禁止推荐交易（共振池前 5 名与默认榜单均已排除）。
         </div>
       </div>
 
@@ -895,10 +974,10 @@ function doFillMissing(): void {
         </div>
         <div v-if="currentGate.unsuitable" class="mt-1 text-bear/90">
           ⚠ 且当前市场为「{{ regime?.state }}」，与本策略逻辑不适配：已打
-          <b>「{{ currentGate.watermark }}」</b>强制水印，并<b>剥夺交易优先级</b>（共振池剔除、卡片置灰）。
+          <b>「{{ currentGate.watermark }}」</b>强制水印，并<b>剥夺优先权</b>：仅展示、禁止推荐交易（共振池降级、榜单折叠观察区）。
         </div>
         <div v-else class="mt-1 text-gray-500">
-          当前市场状态未判为不适配 → 只打标，不剥夺优先级（水印只在「红灯 + 不适配」同时成立时出现）。
+          已剥夺优先权，仅展示，禁止推荐交易（默认视图折叠为高危观察区，共振池不进前 5 名）。
         </div>
       </div>
       <!-- 仅市场不适配（策略本身未见红灯）：只提示，不降级 -->
@@ -935,7 +1014,19 @@ function doFillMissing(): void {
       </div>
 
       <!-- ⑧ 紧凑表格：列 = 该策略自己的维度（不同 Tab 列不同） -->
-      <div v-else-if="currentTab && viewMode === 'table'" class="rounded-xl border border-edge overflow-hidden">
+      <!-- v0.9.69：红灯策略默认折叠为「高危观察区」，不再把高危候选直接铺在默认视图里 -->
+      <component
+        :is="currentGate?.highRisk ? 'details' : 'div'"
+        v-else-if="currentTab && viewMode === 'table'"
+        class="rounded-xl border overflow-hidden"
+        :class="currentGate?.highRisk ? 'border-bear/40 bg-bear/5' : 'border-edge'"
+      >
+        <summary
+          v-if="currentGate?.highRisk"
+          class="cursor-pointer px-3 py-2 text-[11px] text-bear font-semibold"
+        >
+          高危观察区（本策略历史检验亮红灯 · 已剥夺优先权 · 禁止推荐交易）—— 点击展开 {{ currentTab.signals.length }} 只
+        </summary>
         <table class="w-full text-[12px] border-collapse">
           <thead>
             <tr class="bg-panel2/70 text-gray-500 text-[11px]">
@@ -1026,13 +1117,21 @@ function doFillMissing(): void {
             </tr>
           </tbody>
         </table>
-      </div>
+      </component>
 
       <!-- ⑨ 卡片详情：雷达维度随策略变化，红灯/水印跟随门禁 -->
-      <div
+      <component
+        :is="currentGate?.highRisk ? 'details' : 'div'"
         v-else-if="currentTab"
         class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3"
+        :class="currentGate?.highRisk ? 'rounded-xl border border-bear/40 bg-bear/5 p-3' : ''"
       >
+        <summary
+          v-if="currentGate?.highRisk"
+          class="col-span-full cursor-pointer text-[11px] text-bear font-semibold"
+        >
+          高危观察区（本策略历史检验亮红灯 · 已剥夺优先权 · 禁止推荐交易）—— 点击展开 {{ currentTab.signals.length }} 只
+        </summary>
         <StockCard
           v-for="(s, i) in currentTab.signals"
           :key="s.code + s.date"
@@ -1042,7 +1141,7 @@ function doFillMissing(): void {
           :blocked="currentGate?.blocked"
           :watermark="currentGate?.watermark"
         />
-      </div>
+      </component>
     </div>
   </div>
 </template>

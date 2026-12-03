@@ -382,9 +382,12 @@ export function computeStrategyScore(
   bars: DailyBar[],
   strategyId: StrategyId | string,
   type?: SignalType,
+  precomputed?: ReturnType<typeof computeFactorValues>,
 ): StrategyScoreResult {
   const profile = profileOf(strategyId, type);
-  const vals = computeFactorValues(bars);
+  // v0.9.69：注解层要同时用 vals 写 extra.bias20（共振池右侧高危标签），
+  // 允许复用已算好的 vals，避免对同一只票做两遍因子计算。
+  const vals = precomputed ?? computeFactorValues(bars);
   const factors = scoreFactors(vals, profile);
   const score = round100(factors.reduce((s, f) => s + f.score * f.weight, 0));
   return { score, factors, label: profile.label, method: profile.method };
@@ -397,11 +400,19 @@ export function computeStrategyScore(
  *   strategyScore 是 v0.9.61 榜单的排序键与展示键。
  */
 export function annotateStrategyScore(sig: Signal, bars: DailyBar[]): Signal {
-  const res = computeStrategyScore(bars, sig.strategyId, sig.type);
+  const vals = computeFactorValues(bars);
+  const res = computeStrategyScore(bars, sig.strategyId, sig.type, vals);
   sig.strategyScore = res.score;
   sig.strategyFactors = res.factors;
   sig.strategyScoreLabel = res.label;
   sig.strategyScoreMethod = res.method;
+  // v0.9.69：把 MA20 正乖离以**小数**写进 extra，供共振池判「右侧高危」。
+  // 这是已发生 K 线的派生量，不是新信号；读不到时 resonanceRisk 会宁可不打标签。
+  const biasText = vals.bias20?.value ?? '';
+  const bias = Number.parseFloat(biasText);
+  if (/%$/.test(biasText) && Number.isFinite(bias)) {
+    sig.extra = { ...sig.extra, bias20: +(bias / 100).toFixed(6) };
+  }
   return sig;
 }
 

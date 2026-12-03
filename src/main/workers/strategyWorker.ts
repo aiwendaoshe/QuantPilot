@@ -19,8 +19,10 @@ import type {
   StrategyBoardBucket,
   ResonanceEntry,
   ResonanceAttribution,
+  ResonanceRiskSummary,
   MarketRegime,
 } from '../../../src/shared/types/ipc';
+import type { HealthStatus } from '../../../src/shared/types/strategyHealth';
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
@@ -52,7 +54,7 @@ import {
   POOL_HARD_CAP,
   SCREEN_BARS,
 } from '../../../strategy/dbPool';
-import type { Signal } from '../../../src/shared/types/signal';
+import type { Signal, StrategyId } from '../../../src/shared/types/signal';
 import type { StockMeta, StockSeries } from '../../../src/shared/types/stock';
 import type { BacktestOptions, BacktestResult } from '../../../src/shared/types/backtest';
 import type {
@@ -106,6 +108,8 @@ function handleScreener(
   pseudoResonanceDropped?: number;
   /** v0.9.68：当日共振池宏观归因 */
   resonanceAttribution?: ResonanceAttribution;
+  /** v0.9.69：共振池风控门禁摘要 */
+  resonanceRisk?: ResonanceRiskSummary;
   marketRegime?: MarketRegime | null;
 } {
   const strategies = allStrategies();
@@ -135,6 +139,11 @@ function handleScreener(
   const typeOf = new Map(strategies.map((x) => [x.id, x.meta.type] as const));
   /** 本次启用的策略（顺序 = 注册表顺序），决定出几个 Tab、以及 0 信号也要出桶 */
   const enabledIds = strategies.filter((x) => x.getConfig().enabled).map((x) => x.id);
+  /**
+   * v0.9.69：主进程注入的逐策略健康度。缺省一律「未评估」——
+   * 不把没跑过检验的策略冒充合格，也不拿「没数据」当红灯。
+   */
+  const healthOf = (id: StrategyId): HealthStatus | undefined => req.healthStatuses?.[id];
   /**
    * 市场宽度样本：每只**通过口径过滤**的标的贡献一条（20 日收益 + 是否站上 MA20/MA60）。
    * 只做横截面统计，不参与任何打分，也不回写信号。
@@ -265,6 +274,7 @@ function handleScreener(
         strategyOrder: enabledIds,
         familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
         regimeState: regime?.state,
+        healthOf,
       });
       return {
         signals: sb.buckets.flatMap((b) => b.signals),
@@ -272,6 +282,7 @@ function handleScreener(
         resonance: sb.resonance,
         pseudoResonanceDropped: sb.pseudoResonanceDropped,
         resonanceAttribution: sb.resonanceAttribution,
+        resonanceRisk: sb.resonanceRisk,
         filteredCount: filtered.size,
         financialUnknown,
         financialExcluded,
@@ -347,6 +358,7 @@ function handleScreener(
       resonance: sb.resonance,
       pseudoResonanceDropped: sb.pseudoResonanceDropped,
       resonanceAttribution: sb.resonanceAttribution,
+      resonanceRisk: sb.resonanceRisk,
       filteredCount,
       financialUnknown,
       financialExcluded,
@@ -752,6 +764,7 @@ function handle(req: WorkerRequest): WorkerResponse {
           // v0.9.66/68：这两个字段过去在这里被漏传 → 前端「剔除伪共振数」恒 0、归因缺失。
           pseudoResonanceDropped: out.pseudoResonanceDropped,
           resonanceAttribution: out.resonanceAttribution,
+          resonanceRisk: out.resonanceRisk,
           marketRegime: out.marketRegime,
         };
       }

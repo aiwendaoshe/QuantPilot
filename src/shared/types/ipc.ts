@@ -5,6 +5,8 @@ import type { RotationResult } from '../../../strategy/rotationAnalysis';
 export type { RotationResult } from '../../../strategy/rotationAnalysis';
 import type { ResonanceAttribution } from '../../../strategy/resonanceAttribution';
 export type { ResonanceAttribution } from '../../../strategy/resonanceAttribution';
+import type { ResonanceRiskSummary } from '../../../strategy/resonanceRisk';
+export type { ResonanceRiskSummary } from '../../../strategy/resonanceRisk';
 import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
@@ -189,6 +191,22 @@ export interface ResonanceEntry {
   dimensionLabels?: string[];
   /** v0.9.66：共振维度数 = 不同因子组数；≥2 才入池 */
   dimensions?: number;
+  /** v0.9.69：是否允许进入「优先展示区（前 5）」；false = 红灯/逆风，只进降级观察区 */
+  priority?: boolean;
+  /** v0.9.69：排序权重（红灯 0 / 逆风 0.5 / 正常 1），仅用于排序，不进收益计算 */
+  weight?: number;
+  /** v0.9.69：风控加权后的排序分 */
+  rankScore?: number;
+  /** v0.9.69：命中红灯策略 id（一票否决依据） */
+  redStrategyIds?: StrategyId[];
+  /** v0.9.69：偏空/震荡下命中的趋势/突破策略 id（降权依据） */
+  headwindStrategyIds?: StrategyId[];
+  /** v0.9.69：风控判定依据（前端 title 原样展示） */
+  riskReasons?: string[];
+  /** v0.9.69：右侧高危（BIAS20 ≥ +15%），不是底部左侧共振 */
+  rightSideHigh?: boolean;
+  /** v0.9.69：右侧高危的具体口径（如 BIAS20 +18.42%） */
+  rightSideText?: string | null;
 }
 
 export interface ScreenResult {
@@ -235,6 +253,8 @@ export interface ScreenResult {
   pseudoResonanceDropped?: number;
   /** v0.9.68：当日共振池宏观归因（0 条也要有解释，不是空白） */
   resonanceAttribution?: ResonanceAttribution;
+  /** v0.9.69：共振池风控门禁摘要（红灯一票否决 / 逆风降权 / 右侧高危），后端算好 */
+  resonanceRisk?: ResonanceRiskSummary;
   /** v0.9.61：本次选股池的等权市场宽度（样本不足时 null，不猜状态） */
   marketRegime?: MarketRegime | null;
 }

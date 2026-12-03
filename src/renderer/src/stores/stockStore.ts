@@ -4,6 +4,7 @@ import type {
   MarketRegime,
   ResonanceEntry,
   ResonanceAttribution,
+  ResonanceRiskSummary,
   StrategyBoardBucket,
 } from '@shared/types/ipc';
 import type { StrategyMeta, StrategyConfig } from '@shared/types/strategy';
@@ -76,6 +77,8 @@ export interface ScreenMeta {
   pseudoResonanceDropped?: number;
   /** v0.9.68：后端算好的当日宏观归因（0 条也要有解释） */
   resonanceAttribution?: ResonanceAttribution;
+  /** v0.9.69：后端算好的共振池风控摘要（红灯一票否决 / 逆风降权 / 右侧高危） */
+  resonanceRisk?: ResonanceRiskSummary;
   /** v0.9.61：本次选股池的等权市场宽度（样本不足为 null） */
   marketRegime?: MarketRegime | null;
 }
@@ -246,6 +249,7 @@ export const useStockStore = defineStore('stock', {
           resonance: res.resonance,
           pseudoResonanceDropped: res.pseudoResonanceDropped,
           resonanceAttribution: res.resonanceAttribution,
+          resonanceRisk: res.resonanceRisk,
           marketRegime: res.marketRegime,
         };
       } finally {

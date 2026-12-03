@@ -46,6 +46,9 @@ import type {
 import type { StockDetail, DailyBar } from '@shared/types/stock';
 import { dataService } from './dataService';
 import { computeService } from './computeService';
+// v0.9.69：共振池的红灯一票否决必须读同一份健康度结论，不能在前端另推一套规则
+import { strategyHealthService } from './strategyHealthService';
+import type { HealthStatus } from '@shared/types/strategyHealth';
 import { persistRunLog } from './runLog';
 import { getAppInfo } from '../appInfo';
 
@@ -96,6 +99,8 @@ interface ScreenCacheEntry {
   pseudoResonanceDropped?: ScreenResult['pseudoResonanceDropped'];
   /** v0.9.68：宏观归因；缓存命中时一并还原，否则 0 条共振又变回空白 */
   resonanceAttribution?: ScreenResult['resonanceAttribution'];
+  /** v0.9.69：共振风控摘要；缓存命中时一并还原，否则黄色警告在冷启动后消失 */
+  resonanceRisk?: ScreenResult['resonanceRisk'];
   marketRegime?: ScreenResult['marketRegime'];
 }
 
@@ -113,6 +118,29 @@ function financialVersion(): string {
   } catch {
     return '0@';
   }
+}
+
+/**
+ * v0.9.69：逐策略健康度快照（只读健康度服务已经算好的结论，绝不在这里重跑检验）。
+ * ★ 缺省/读失败返回空表 = 全部「未评估」：既不冒充合格，也不擅自降级。
+ */
+function healthStatusesOf(): Partial<Record<StrategyId, HealthStatus>> {
+  try {
+    const strategies = strategyHealthService.get().strategies ?? {};
+    const out: Partial<Record<StrategyId, HealthStatus>> = {};
+    for (const [id, view] of Object.entries(strategies)) {
+      if (view?.status) out[id as StrategyId] = view.status;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** 健康度指纹：昨天还是 unknown、今天亮红灯，必须换 key 重算，否则旧缓存继续把红灯票排第一 */
+function healthSignature(): string {
+  const m = healthStatusesOf();
+  return Object.keys(m).sort().map((id) => `${id}:${m[id as StrategyId]}`).join(',');
 }
 
 let screenCache: ScreenCacheEntry | null = null;
@@ -163,7 +191,10 @@ function screenKeyOf(
         // v0.9.66：共振口径从「≥2策略」改为「≥2因子组」，旧缓存里的伪共振必须整代失效。
         // v0.9.68：新增「宏观归因」字段 + B/C 组买卖规则重构，旧缓存没有归因、
         // 且信号口径已变 → 整代失效，强制下次选股重算（铁律④：能力建好≠用上）。
-        `strategy-score-v3:${familySplit ? 'split' : 'flat'}:${board}`,
+        // v0.9.69：共振池风控字段 + 红灯一票否决，旧缓存既没有字段也没排过门禁 → 整代失效。
+        `strategy-score-v4:${familySplit ? 'split' : 'flat'}:${board}`,
+        // 健康度从 unknown 变 red（或反过来）必须重算，否则缓存里还是旧的优先排序。
+        healthSignature(),
         enabled.join('|'),
       ].join('\x1f'),
     )
@@ -378,6 +409,7 @@ export const strategyService = {
         resonance: hit.resonance,
         pseudoResonanceDropped: hit.pseudoResonanceDropped,
         resonanceAttribution: hit.resonanceAttribution,
+        resonanceRisk: hit.resonanceRisk,
         marketRegime: hit.marketRegime,
       };
     }
@@ -396,7 +428,12 @@ export const strategyService = {
     activeFamilies?: Array<'trend' | 'reversal'>,
     boardPayload?: Pick<
       ScreenResult,
-      'buckets' | 'resonance' | 'marketRegime' | 'pseudoResonanceDropped' | 'resonanceAttribution'
+      | 'buckets'
+      | 'resonance'
+      | 'marketRegime'
+      | 'pseudoResonanceDropped'
+      | 'resonanceAttribution'
+      | 'resonanceRisk'
     >,
   ): ScreenResult => {
     const entry: ScreenCacheEntry = {
@@ -435,6 +472,9 @@ export const strategyService = {
     // v0.9.59/v0.9.61：榜单口径随请求下传，Worker 与服务层各走同一分支
     familySplit,
     board,
+    // v0.9.69：健康度快照随任务下传 Worker，共振池在后端就能执行一票否决，
+    // 不再依赖前端拿到结果后再改顺序（那条路会命中缓存、也会漏给定时任务）。
+    healthStatuses: healthStatusesOf(),
     ...(watchPool ? { pool: watchPool } : {}),
   });
   if (res && res.ok && res.kind === 'screener') {
@@ -456,6 +496,7 @@ export const strategyService = {
         resonance: res.resonance,
         pseudoResonanceDropped: res.pseudoResonanceDropped,
         resonanceAttribution: res.resonanceAttribution,
+        resonanceRisk: res.resonanceRisk,
         marketRegime: res.marketRegime,
       },
     );
@@ -475,6 +516,8 @@ export const strategyService = {
   const breadth: Array<{ ret20: number; aboveMa20: boolean; aboveMa60: boolean }> = [];
   const typeOf = new Map(strategies.map((x) => [x.id, x.meta.type] as const));
   const enabledIds = strategies.filter((x) => x.getConfig().enabled).map((x) => x.id);
+  // v0.9.69：兜底路径与 Worker 用同一份健康度快照，Worker 挂了也不该让红灯票翻回前排
+  const healthMap = healthStatusesOf();
   // v0.9.44：兜底路径必须与 Worker 同一份口径，否则「Worker 挂了 → 结果里冒出 ST 股」这种
   // 只在降级时才出现的差异，最难被发现。
   let fallbackFiltered = 0;
@@ -552,6 +595,7 @@ export const strategyService = {
           strategyOrder: enabledIds,
           familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
           regimeState: regime?.state,
+          healthOf: (id) => healthMap[id],
         });
         log.info(
           `[strategyService] 选股(主进程) 完成：${sb.buckets.length} 个策略桶，`
@@ -571,6 +615,7 @@ export const strategyService = {
             resonance: sb.resonance,
             pseudoResonanceDropped: sb.pseudoResonanceDropped,
             resonanceAttribution: sb.resonanceAttribution,
+            resonanceRisk: sb.resonanceRisk,
             marketRegime: regime,
           },
         );

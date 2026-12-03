@@ -2,6 +2,7 @@
 // 注意：本文件用相对路径导入 shared 类型，避免依赖构建系统的别名配置。
 import type { StockSeries } from '../../shared/types/stock';
 import type { Signal, StrategyId } from '../../shared/types/signal';
+import type { HealthStatus } from '../../shared/types/strategyHealth';
 import type { StrategyConfig } from '../../shared/types/strategy';
 import type { BacktestOptions, BacktestResult } from '../../shared/types/backtest';
 import type {
@@ -12,6 +13,7 @@ import type {
   StrategyBoardBucket,
   ResonanceEntry,
   ResonanceAttribution,
+  ResonanceRiskSummary,
   MarketRegime,
 } from '../../shared/types/ipc';
 import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
@@ -59,6 +61,11 @@ export interface ScreenerPayload {
   filter?: ScreenFilter;
   /** 兜底/测试用：主进程已读好的池 */
   pool?: StockSeries[];
+  /**
+   * v0.9.69：策略健康度快照（逐策略 status），供共振池做红灯一票否决。
+   * 缺省 = 全部「未评估」：不冒充合格，也不擅自降级。
+   */
+  healthStatuses?: Partial<Record<StrategyId, HealthStatus>>;
 }
 
 /** 回测载荷：同 ScreenerPayload，Worker 直连 SQLite 读全量历史 */
@@ -269,6 +276,8 @@ export type WorkerResponse =
       pseudoResonanceDropped?: number;
       /** v0.9.68：当日共振池宏观归因 */
       resonanceAttribution?: ResonanceAttribution;
+      /** v0.9.69：共振池风控门禁摘要（红灯一票否决 / 逆风降权 / 右侧高危） */
+      resonanceRisk?: ResonanceRiskSummary;
       marketRegime?: MarketRegime | null;
     }
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }
