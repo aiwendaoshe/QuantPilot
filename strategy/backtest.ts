@@ -1,4 +1,4 @@
-import type { StockSeries, DailyBar } from '../src/shared/types/stock';
+import type { StockSeries, DailyBar, StockMeta } from '../src/shared/types/stock';
 import type {
   Trade,
   BacktestResult,
@@ -32,6 +32,7 @@ import {
 } from './liquidity';
 import { gateBuy, sanitizeRiskLimits, LOT_SIZE, type RiskLimits, type RiskState } from '../src/shared/riskGate';
 import { rankScoreOf } from './scoring';
+import { annotateStrategyScore, strategyScoreOf } from './strategyScore';
 import { applyEvent, rebuildFromEvents } from './orderMachine';
 // v0.9.49（实现 3 · 回测-实盘一致性层）：信号生成统一到纯函数 generate_signals，
 // 回测与仿真共用同一份判定。★ 排序键在此**显式声明**为 rankScoreOf（与实盘榜单同一真源），
@@ -821,14 +822,28 @@ export function runBacktest(
     //      topN 排序（评分降序 + 代码升序）、firstCome 原序，全部与原实现逐句一致。
     //      调用条件（inRange / cash>0 / 非末日）属「时钟与资金」职责，仍由本循环判定。
     if (inRange && cash > 0 && date !== lastRangeDate) {
+      // v0.9.62 口径对照：仅当调用方显式要求 strategy 口径时才补策略专属分。
+      // ★ annotateStrategyScore 必须吃 generate_signals 传进来的 barsUpTo（已截到决策日），
+      //   绝不传全量 bars —— 那等于把决策日之后的 K 线喂给评分，是未来函数。
+      // ★ 只包一层 generateSignal，不改命中判定、不改 hits 计数、不改 firstCome 顺序；
+      //   唯一变化是 topN 的排序键，便于做「除排序键外完全相同」的对照。
+      const strategyRank = options.rankScoreMode === 'strategy';
+      const signalSource = strategyRank
+        ? {
+            generateSignal: (bars: DailyBar[], meta: StockMeta) => {
+              const sig = strategy.generateSignal(bars, meta);
+              return sig ? annotateStrategyScore(sig, bars) : null;
+            },
+          }
+        : strategy;
       const gen = generate_signals({
         date,
         universe: pool,
-        strategy,
+        strategy: signalSource,
         heldCodes: [...positions.keys()],
         selectionMode,
         maxPositions,
-        rankScore: rankScoreOf,
+        rankScore: strategyRank ? strategyScoreOf : rankScoreOf,
         // v0.9.56 排序层：仅按**当前决策日**取打分，缺省 undefined = 零行为影响
         rankScores: options.rankScores?.get(date),
       });

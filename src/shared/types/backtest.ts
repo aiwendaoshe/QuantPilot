@@ -142,6 +142,15 @@ export interface BacktestOptions {
    *   打分来自离线训练产物 rank_scores.jsonl，按决策日注入，禁止用未来日期的打分。
    */
   rankScores?: ReadonlyMap<string, ReadonlyMap<string, number>>;
+  /**
+   * v0.9.62 口径对照开关（默认 `legacy` = 7 因子 rankScoreOf，生产行为逐字不变）。
+   * - `legacy`：topN 按 7 因子技术分排序（v0.9.48 基线）；
+   * - `strategy`：topN 按 v0.9.61 榜单专属分 strategyScoreOf 排序，
+   *   候选层命中判定不变（heldCodes 恒定时逐日命中集合相同）；
+   *   回测层因持仓/现金状态会随交易集分叉，后续可生成信号的日期可能不同，属预期行为。
+   * ★ 仅供口径统一对照研究使用；切换前必须有成本对照证据，不因为分数更好看就默认打开。
+   */
+  rankScoreMode?: 'legacy' | 'strategy';
 }
 
 /** 回测结果 */
