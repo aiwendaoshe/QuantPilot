@@ -145,6 +145,29 @@ function handleScreener(
    */
   const healthOf = (id: StrategyId): HealthStatus | undefined => req.healthStatuses?.[id];
   /**
+   * v0.9.71：单榜（资金路径）也要把**未截断**全量信号算出的共振池/风控字段随结果回传。
+   * ★ 只附加信息字段，绝不改 `signals` 单榜顺序与截断 —— 冻结、纸面流水线的资金口径保持逐字不变。
+   * ★ 定时任务因此能与仪表盘共用一次扫描：推送不再拿「旧单榜 Top10」冒充共振池。
+   */
+  const flatBoardExtras = (all: Signal[]) => {
+    const regime = buildMarketRegime(breadth);
+    const sb = aggregateByStrategy(all, {
+      strategyOrder: enabledIds,
+      familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+      regimeState: regime?.state,
+      healthOf,
+    });
+    return {
+      buckets: sb.buckets,
+      resonance: sb.resonance,
+      pseudoResonanceDropped: sb.pseudoResonanceDropped,
+      resonanceAttribution: sb.resonanceAttribution,
+      resonanceRisk: sb.resonanceRisk,
+      activeFamilies,
+      marketRegime: regime,
+    };
+  };
+  /**
    * 市场宽度样本：每只**通过口径过滤**的标的贡献一条（20 日收益 + 是否站上 MA20/MA60）。
    * 只做横截面统计，不参与任何打分，也不回写信号。
    */
@@ -258,14 +281,15 @@ function handleScreener(
         }
       }
     }
-    // v0.9.59：flat 口径（纸面流水线/定时任务）与 v0.9.58 逐字一致，不悄悄改资金路径
+    // v0.9.59：flat 口径（纸面流水线/定时任务）与 v0.9.58 逐字一致，不悄悄改资金路径。
+    // v0.9.71：只附加共振/风控信息字段，signals 仍是原来的单榜 TopN。
     if (!familySplit) {
       return {
         signals: aggregateSignals(signals).slice(0, req.topN),
         filteredCount: filtered.size,
         financialUnknown,
         financialExcluded,
-        marketRegime: buildMarketRegime(breadth),
+        ...flatBoardExtras(signals),
       };
     }
     if (board === 'strategy') {
@@ -342,7 +366,7 @@ function handleScreener(
       filteredCount,
       financialUnknown,
       financialExcluded,
-      marketRegime: buildMarketRegime(breadth),
+      ...flatBoardExtras(signals),
     };
   }
   if (board === 'strategy') {
@@ -351,6 +375,8 @@ function handleScreener(
       strategyOrder: enabledIds,
       familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
       regimeState: regime?.state,
+      // v0.9.71：主扫描路径过去漏传健康度，只有 pool 路径有一票否决 → 同一份共振两套判决。
+      healthOf,
     });
     return {
       signals: sb.buckets.flatMap((b) => b.signals),

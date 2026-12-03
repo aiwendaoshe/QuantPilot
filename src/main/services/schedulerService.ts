@@ -12,7 +12,8 @@ import {
   type FeishuPushResult,
   type SchedulerRunNowResult,
 } from '../../../src/shared/types/scheduler';
-import type { Signal } from '@shared/types/signal';
+// v0.9.71：推送文案与仪表盘共振池同源；抽成纯函数便于专项验证全中文与风控一致性
+import { formatPushReport, safeResonanceOf } from './pushReport';
 
 interface StoreSchema {
   scheduler: SchedulerConfig;
@@ -159,8 +160,17 @@ export const schedulerService = {
     const res = await strategyService.runScreener({}, cfg.topN, { familySplit: false });
     const signals = res.signals;
     if (res.cached) log.info('[scheduler] 复用选股缓存，未重算');
-    const summary = this.formatSummary(signals.slice(0, 10));
-    log.info(`[scheduler] 选股完成，命中 ${signals.length} 只`);
+    /**
+     * v0.9.71：推送与仪表盘用同一份共振池 + 同一套 v0.9.70 风控字段。
+     * ★ flat 口径的 `signals` 仍原样交给冻结/纸面流水线，资金路径零改动；
+     *   只是结果里带的共振/风控信息现在被推送真正用上（能力必须被用上）。
+     */
+    const safeHits = safeResonanceOf(res.resonance);
+    const summary = formatPushReport(res, new Date());
+    log.info(
+      `[scheduler] 选股完成，单榜命中 ${signals.length} 只`
+      + `· 共振 ${res.resonance?.length ?? 0} 条 · 安全共振 ${safeHits.length} 只`,
+    );
 
     // v0.9.29 收盘自动冻结：复用**同一份**真实结果幂等留痕，绝不重跑全市场扫描。
     if (cfg.autoFreeze) {
@@ -188,19 +198,17 @@ export const schedulerService = {
     readinessService.warm({ delayMs: 5_000, recheck: true });
 
     if (cfg.notifyDesktop && typeof Notification !== 'undefined') {
-      const top1 = signals[0];
       new Notification({
-        title: 'QuantPilot 每日选股完成',
-        body: `命中 ${signals.length} 只 · TOP1: ${top1 ? `${top1.name}(${top1.score})` : '无'}`,
+        title: '每日选股完成',
+        body: safeHits.length
+          ? `安全共振 ${safeHits.length} 只 · 首只：${safeHits[0]!.name}`
+          : '今日无安全共振标的，建议空仓观望',
       }).show();
     }
 
     let push: FeishuPushResult | null = null;
     if (cfg.feishuWebhook) {
-      push = await postFeishu(
-        cfg.feishuWebhook,
-        `【QuantPilot 每日选股 · ${new Date().toLocaleDateString('zh-CN')}】\n${summary}`,
-      );
+      push = await postFeishu(cfg.feishuWebhook, summary);
     } else {
       log.info('[scheduler] 未配置飞书 Webhook，跳过推送');
     }
@@ -222,7 +230,7 @@ export const schedulerService = {
     }
     const r = await postFeishu(
       cfg.feishuWebhook,
-      `【QuantPilot 推送测试】${new Date().toLocaleString('zh-CN')} · 收到此消息说明 Webhook 与软件链路均正常。`,
+      `【QuantPilot（量化选股工具）推送测试】${new Date().toLocaleString('zh-CN')} · 收到此消息说明网络钩子与软件链路均正常。`,
     );
     state.set('lastPush', r);
     return r;
@@ -238,12 +246,5 @@ export const schedulerService = {
       log.error('[scheduler] 立即运行失败', error);
       return { ok: false, summary: null, push: null, error };
     }
-  },
-
-  formatSummary(signals: Signal[]): string {
-    if (signals.length === 0) return '今日无信号';
-    return signals
-      .map((s, i) => `${i + 1}. ${s.name}(${s.code}) 评分${s.score} ${s.type}`)
-      .join('\n');
   },
 };

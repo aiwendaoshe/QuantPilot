@@ -194,7 +194,8 @@ function screenKeyOf(
         // v0.9.69：共振池风控字段 + 红灯一票否决，旧缓存既没有字段也没排过门禁 → 整代失效。
         // v0.9.70：高位追涨双口径（BIAS≥15% 或 20日涨幅≥35%）接入 priority 降级 +
         //   偏空默认首页按因子组隐藏 + 安全标的计数，旧缓存未排过新门禁 → 整代失效。
-        `strategy-score-v5:${familySplit ? 'split' : 'flat'}:${board}`,
+        // v0.9.71：单榜（flat）结果也要带共振池/风控字段，旧 flat 缓存没有这些信息 → 整代失效。
+        `strategy-score-v6:${familySplit ? 'split' : 'flat'}:${board}`,
         // 健康度从 unknown 变 red（或反过来）必须重算，否则缓存里还是旧的优先排序。
         healthSignature(),
         enabled.join('|'),
@@ -581,14 +582,27 @@ export const strategyService = {
         if (!activeFamilies.includes(fam)) activeFamilies.push(fam);
       }
       const regime = buildMarketRegime(breadth);
-      // v0.9.59：纸面流水线/定时任务走 flat 口径 —— 与 v0.9.58 逐字一致，不悄悄改资金路径
+      // v0.9.59：纸面流水线/定时任务走 flat 口径 —— 与 v0.9.58 逐字一致，不悄悄改资金路径。
+      // v0.9.71：与 Worker 一样只附加「未截断全量信号」算出的共振/风控信息字段；
+      //   `flat` 的顺序与条数不变，冻结与纸面账户不会吃到另一套候选。
       if (!familySplit) {
         const flat = aggregateSignals(signals).slice(0, topN);
+        const sb = aggregateByStrategy(signals, {
+          strategyOrder: enabledIds,
+          familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+          regimeState: regime?.state,
+          healthOf: (id) => healthMap[id],
+        });
         log.info(
           `[strategyService] 选股(主进程) 完成：${flat.length} 只（单榜口径，含同股多策略合并）`
           + `，口径排除 ${fallbackFiltered} 只，财报口径排除 ${fallbackFinExcluded} 只、财报未知 ${fallbackFinUnknown} 只`,
         );
-        return pack(flat, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded, undefined, undefined, {
+        return pack(flat, false, fallbackFiltered, fallbackFinUnknown, fallbackFinExcluded, undefined, activeFamilies, {
+          buckets: sb.buckets,
+          resonance: sb.resonance,
+          pseudoResonanceDropped: sb.pseudoResonanceDropped,
+          resonanceAttribution: sb.resonanceAttribution,
+          resonanceRisk: sb.resonanceRisk,
           marketRegime: regime,
         });
       }
