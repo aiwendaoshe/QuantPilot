@@ -120,6 +120,9 @@ const args = [
 ];
 console.log(`批次 ${idx}：标的 ${offset + 1}~${Math.min(offset + size, allCodes.length)} / ${allCodes.length}`);
 console.log(`模式：${apply ? '真实写库（只补 amount）' : 'dry-run（不写库）'}`);
+// ★ 关键：spawn 之前关闭编排器自己的只读连接。
+//   否则父进程持有一个 SQLite 读连接、子进程又要写同一个库，可能撞上 "database is locked"。
+db.close();
 const t0 = Date.now();
 const r = spawnSync(PY, args, { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 const elapsedS = +((Date.now() - t0) / 1000).toFixed(1);
@@ -146,5 +149,5 @@ fs.writeFileSync(PROGRESS, JSON.stringify(progress, null, 2));
 console.log((r.stdout || '').split('\n').slice(-16).join('\n'));
 if (r.status !== 0) console.error((r.stderr || '').slice(-1200));
 console.log(`耗时 ${elapsedS}s · 进度 ${path.join(PROGRESS)}`);
-db.close();
+// db 已在 spawn 前关闭（避免占用写库连接），此处不再重复 close
 process.exit(r.status === 0 ? 0 : 1);
