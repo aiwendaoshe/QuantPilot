@@ -615,7 +615,13 @@ export interface IpcRequestMap {
     mode?: PullMode;
   };
   'data:status': void;
-  'data:detectPython': void;
+  /**
+   * 探测 Python 环境；path 非空时先持久化再探测（设置页「检测环境」用）。
+   * 不传则用已保存路径 → QUANTPILOT_PYTHON → py -3/python3 兜底。
+   */
+  'data:detectPython': { path?: string };
+  /** 只保存解释器路径（空串=清空），不做探测 */
+  'data:setPythonPath': { path: string };
   /** 数据健康：本地覆盖度（v0.9.2） */
   'data:dataHealth': void;
   'market:list': void;
@@ -928,6 +934,8 @@ export interface SourceConfig {
   dailyLock: { provider: ProviderId; adjust: 'qfq' };
   /** 本机是否检测到 Python 解释器（只判解释器，不判桥脚本） */
   pythonAvailable: boolean;
+  /** 用户在设置页保存的解释器路径（meta.pythonPath）；null=未配置，走环境变量/自动探测 */
+  pythonPath: string | null;
   /**
    * Python 桥脚本（baostock_fetcher.py）是否在位。
    * v0.9.5 起打包版不再随包发布 python/，这里会是 false → UI 必须把「Python / baostock（实验）」置灰。
@@ -1006,14 +1014,45 @@ export interface PullResultPayload {
   universeSize?: number;
 }
 
-/** Python/baostock 环境探测结果 */
+/** Python 通道关心的三个依赖；版本值为 null 表示未安装或探测失败 */
+export type PythonModuleName = 'pandas' | 'baostock' | 'akshare';
+
+/** 单个依赖的真实探测结果（来自 -c 执行，不是猜的） */
+export interface PythonModuleStatus {
+  name: PythonModuleName;
+  installed: boolean;
+  version: string | null;
+  /** 缺失时给出的可执行安装命令；已安装为 null */
+  installCommand: string | null;
+}
+
+/** 持久化 Python 解释器路径的结果；path=null 表示已清空配置 */
+export interface PythonPathSetResult {
+  ok: boolean;
+  error: string | null;
+  path: string | null;
+}
+
+/** Python/baostock 环境探测结果（结构化，错误不静默） */
 export interface PythonDetectResult {
-  /** 命中的可用解释器路径；null 表示未找到带 baostock 的解释器 */
+  /** 命中的可用解释器路径；null 表示未找到带 baostock 的解释器（保留旧 UI 语义） */
   found: string | null;
+  /** 本次展示用的解释器路径（优先用户配置；可能是缺少依赖的那个，供用户按提示修补） */
+  path: string | null;
+  /** sys.version_info 前三位，如 "3.12.4"；探测失败为 null */
+  version: string | null;
+  /** 本次 path 的来源：用户配置 / 环境变量 / 自动探测 */
+  source: 'configured' | 'env' | 'auto' | null;
   /** 已生成的全部候选路径（诊断用） */
   candidates: string[];
   /** 实际尝试过的候选（按顺序，用于定位卡在哪一步） */
   tried: string[];
+  /** pandas / baostock / akshare 各自有无 */
+  modules: PythonModuleStatus[];
+  /** 每个候选的失败原因（不静默吞错）；全部成功时为空数组 */
+  errors: string[];
+  /** 缺失模块的安装命令汇总，UI 可直接展示 */
+  installCommands: string[];
 }
 
 /** A 股行情行（本地库已有标的的最新一根 K 线汇总） */
@@ -1057,6 +1096,7 @@ export interface IpcResponseMap {
   'data:setSourcePreference': { ok: boolean; error: string | null };
   'data:setPullEngine': { ok: boolean; error?: string | null };
   'data:detectPython': PythonDetectResult;
+  'data:setPythonPath': PythonPathSetResult;
   'data:dataHealth': DataHealth;
   'market:list': MarketRow[];
   'limitup:pool': LimitUpPoolResult;

@@ -4,6 +4,7 @@ import type { DailyBar, StockMeta, StockSeries } from '../src/shared/types/stock
 import type { PoolInfo, Stratum } from '../src/shared/types/audit';
 import type { FinancialRow } from '../src/shared/types/financial';
 import { isAliveAt, hasPointInTimeFacts, clampSeed, DEFAULT_POOL_SEED, seededShuffle, stratifiedSample, marketBucketOf } from './universe';
+import { scanUniverseHealth } from './universeHealth';
 
 // 选股/回测取池的「数据库直读」层：Worker 线程直接连同一份 quantpilot.db，
 // 主进程只传 {dbPath, limit, recentBars}，彻底免去「主进程读全池 → 结构化克隆整池」
@@ -170,6 +171,11 @@ export interface PickOptions {
   intervalUniverse?: boolean;
   /** v0.9.47：退市样本保底配额（0 = 关闭；缺省 DEFAULT_DELIST_QUOTA） */
   delistQuota?: number;
+  /**
+   * 取池前要剔除的代码（选股路径的 stale/delisted 健康度过滤）。
+   * 显式 opt-in：回测路径不传，避免破坏「退市样本保底配额」的幸存者偏差检验语义。
+   */
+  excludeCodes?: ReadonlySet<string>;
 }
 
 /**
@@ -198,7 +204,9 @@ export function pickPoolCodes(
   const facts = readCodeFacts(db, true);
   const universeSize = facts.length;
   const pit = hasPointInTimeFacts(facts);
-  const alive = facts.filter((f) => isAliveAt(f, opts.asOf));
+  const alive = facts.filter(
+    (f) => isAliveAt(f, opts.asOf) && !(opts.excludeCodes?.has(f.code) ?? false),
+  );
   const cap = opts.cap > 0 ? opts.cap : alive.length;
   const seed = clampSeed(opts.seed);
 
@@ -369,18 +377,34 @@ export function scanPool(
   return info;
 }
 
-/** 主进程兜底用的「选股池」：批量取最近 recentBars 根（升序返回） */
+/**
+ * 主进程兜底用的「选股池」：批量取最近 recentBars 根（升序返回）。
+ *
+ * ★ 健康度过滤接在这里（dataService.ts 的真实取池入口）而不是 scanPool/pickPoolCodes 全局：
+ *   scanPool 同时服务回测的「区间全景 + 退市样本保底配额」，全局剔除 delisted 会把
+ *   有意保留的退市样本抹掉；选股路径不需要这类样本，剔除 stale/delisted 才是正确口径。
+ *   checkUniverseHealth=false 可关闭，供 A/B 对照。
+ */
 export function loadScreeningPool(
   db: Pick<Database, 'prepare'>,
   limit: number,
   recentBars: number,
-  opts?: { asOf?: string; seed?: number },
+  opts?: { asOf?: string; seed?: number; staleDays?: number; checkUniverseHealth?: boolean },
 ): StockSeries[] {
   const cap = clampPool(limit, POOL_HARD_CAP);
   const out: StockSeries[] = [];
-  scanPool(db, { cap, asOf: opts?.asOf, seed: opts?.seed, order: 'desc', recentBars }, (meta, bars) => {
-    out.push({ meta, bars: bars.slice().reverse() });
-  });
+  let excludeCodes: ReadonlySet<string> | undefined;
+  if (opts?.checkUniverseHealth !== false) {
+    const health = scanUniverseHealth(db, { staleDays: opts?.staleDays, asOf: opts?.asOf });
+    excludeCodes = new Set([...health.staleCodes, ...health.delistedCodes]);
+  }
+  scanPool(
+    db,
+    { cap, asOf: opts?.asOf, seed: opts?.seed, order: 'desc', recentBars, excludeCodes },
+    (meta, bars) => {
+      out.push({ meta, bars: bars.slice().reverse() });
+    },
+  );
   return out;
 }
 

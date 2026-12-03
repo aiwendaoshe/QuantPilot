@@ -2,6 +2,11 @@ import type { DailyBar, StockMeta } from '../src/shared/types/stock';
 import type { Signal } from '../src/shared/types/signal';
 import type { StrategyMeta } from '../src/shared/types/strategy';
 import { StrategyBase } from './StrategyBase';
+import {
+  AMOUNT_GUARD_WINDOW,
+  isAmountReliable,
+  recordAmountGuardRejection,
+} from './amountGuard';
 import { maSeries, lastDefined, slopeUp, volumeRatio } from './indicators';
 import { computeBreakdown, weightedScore } from './scoring';
 
@@ -46,6 +51,23 @@ export class MaVolume extends StrategyBase {
     const p = (k: string, f: number) => this.getParam<number>(k, f);
     const n = bars.length;
     if (n < p('maXL', 60) + 1) return null;
+    const last = bars[n - 1];
+
+    // 数据管道改造 2 · 策略强制风控：本策略的放量轴用的是 volume（见下方 volumeRatio），
+    // 并不直接读 amount；但按风控要求，amount 仍必须可信才允许出信号 ——
+    // amount 缺失（库里写 0）往往意味着整段日 K 来自不返回成交额的源，
+    // 此时量比再漂亮也不能当作可靠的流动性证据。任一窗口内 amount 非正/非有限即剔除。
+    if (!isAmountReliable(bars, AMOUNT_GUARD_WINDOW)) {
+      recordAmountGuardRejection({
+        strategyId: this.id,
+        code: meta.code,
+        date: last.date,
+        reason: 'amountUnreliable',
+        extra: { window: AMOUNT_GUARD_WINDOW, checkedBars: Math.min(AMOUNT_GUARD_WINDOW, n) },
+      });
+      return null;
+    }
+
     const maS = maSeries(bars, p('maShort', 5));
     const maM = maSeries(bars, p('maMid', 10));
     const maL = maSeries(bars, p('maLong', 20));
@@ -63,7 +85,6 @@ export class MaVolume extends StrategyBase {
       Number(slopeUp(maL)) +
       Number(slopeUp(maX));
     // v0.9.35 口径统一：分母为前 5 日均量（不含当日），与 TrendFollower / 7因子评分一致
-    const last = bars[n - 1];
     const volRatio = volumeRatio(bars, 5);
     if (!(bull && volRatio >= p('volMult', 1.5) && last.close > l)) return null;
 

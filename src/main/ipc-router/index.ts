@@ -41,7 +41,8 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
     return r;
   },
   'data:status': () => dataService.getStatus(),
-  'data:detectPython': () => detectPython(),
+  'data:detectPython': (_e, req) => detectPython(req?.path),
+  [IPC.SET_PYTHON_PATH]: (_e, req) => dataService.setPythonPath(req.path),
   'data:dataHealth': () => dataService.getHealth(),
   'market:list': () => dataService.getMarketList(),
   'limitup:pool': (_e, req) => strategyService.getLimitUpPool(req),

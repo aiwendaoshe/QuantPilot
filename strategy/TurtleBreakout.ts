@@ -2,6 +2,11 @@ import type { DailyBar, StockMeta } from '../src/shared/types/stock';
 import type { Signal } from '../src/shared/types/signal';
 import type { StrategyMeta } from '../src/shared/types/strategy';
 import { StrategyBase } from './StrategyBase';
+import {
+  AMOUNT_GUARD_WINDOW,
+  isAmountReliable,
+  recordAmountGuardRejection,
+} from './amountGuard';
 import { highest, pctChange } from './indicators';
 import { computeBreakdown, weightedScore } from './scoring';
 
@@ -44,6 +49,21 @@ export class TurtleBreakout extends StrategyBase {
     const n = bars.length;
     if (n < bd + 1) return null;
     const last = bars[n - 1];
+
+    // 数据管道改造 2 · 策略强制风控：成交额门槛必须建立在真实 amount 之上。
+    // 库里 amount=0 = 源未提供；窗口内任一根 0/NaN/Infinity 都不可信，直接剔除。
+    // 注意：这里先于 minAmount 判定 —— 否则缺少真值时「< 1 亿」会把「无数据」
+    // 误当成「流动性不足」，两者在审计上必须可区分。
+    if (!isAmountReliable(bars, AMOUNT_GUARD_WINDOW)) {
+      recordAmountGuardRejection({
+        strategyId: this.id,
+        code: meta.code,
+        date: last.date,
+        reason: 'amountUnreliable',
+        extra: { window: AMOUNT_GUARD_WINDOW, checkedBars: Math.min(AMOUNT_GUARD_WINDOW, n) },
+      });
+      return null;
+    }
 
     // 20 日新高：今日最高 ≥ 前 bd 日最高（不含今日）
     const highs = bars.map((b) => b.high);

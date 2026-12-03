@@ -5,6 +5,8 @@ import type {
   IpcChannel,
   PullProgress,
   AppInfo,
+  PythonDetectResult,
+  PythonPathSetResult,
 } from '@shared/types/ipc';
 import type { WindowProgress } from '@shared/types/signalJournal';
 
@@ -16,6 +18,10 @@ declare global {
 
 export interface QuantApi {
   invoke<C extends IpcChannel>(channel: C, req?: IpcRequestMap[C]): Promise<IpcResponseMap[C]>;
+  /** 真实执行 -c 探测 Python 环境；传 path 时先持久化再探测 */
+  detectPython(path?: string): Promise<PythonDetectResult>;
+  /** 保存 Python 解释器路径（空串=清空，回退环境变量/自动探测） */
+  setPythonPath(path: string): Promise<PythonPathSetResult>;
   /** 订阅数据抓取进度，返回取消订阅函数 */
   onPullProgress(cb: (p: PullProgress) => void): () => void;
   /** 应用版本 / 版权信息（关于页） */

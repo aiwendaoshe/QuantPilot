@@ -1,7 +1,7 @@
 import { app, BrowserWindow } from 'electron';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { exec, spawn } from 'node:child_process';
+import { exec, execFile, spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
 import log from 'electron-log';
 import type { DailyBar, StockMeta, StockSeries } from '@shared/types/stock';
@@ -27,6 +27,10 @@ import type {
   PullEngine,
   PullProgress,
   ProviderId,
+  PythonDetectResult,
+  PythonModuleName,
+  PythonModuleStatus,
+  PythonPathSetResult,
   SourceConfig,
   SectorRow,
   SectorMemberRow,
@@ -507,6 +511,35 @@ function pythonScriptReady(): boolean {
   }
 }
 
+/**
+ * 用户在设置页指定的解释器路径（meta.pythonPath，与 pullEngine 同一套 settings 存储）。
+ * 空串视为「未配置」：探测时依次回退 QUANTPILOT_PYTHON、py -3 / python3。
+ */
+const PYTHON_PATH_META_KEY = 'pythonPath';
+
+function getPythonPath(): string | null {
+  const raw = getMeta(PYTHON_PATH_META_KEY);
+  const value = raw?.trim() ?? '';
+  return value || null;
+}
+
+/** 保存/清空解释器路径；只做规范化与持久化，路径是否可用由 detectPython 真实 -c 探测后回答 */
+function persistPythonPath(input: string): PythonPathSetResult {
+  const value = input.trim();
+  try {
+    setMeta(PYTHON_PATH_META_KEY, value);
+    // 路径变了（含清空回退自动探测）：旧探测缓存必须整体作废
+    cachedPython = undefined;
+    cachedPythonPath = null;
+    log.info(`[dataService] Python 解释器路径已${value ? `设为 ${value}` : '清空'}`);
+    return { ok: true, error: null, path: value || null };
+  } catch (e) {
+    const msg = `Python 解释器路径保存失败：${String(e)}`;
+    log.warn('[dataService]', msg);
+    return { ok: false, error: msg, path: null };
+  }
+}
+
 const DB_PATH = () => path.join(app.getPath('userData'), 'quantpilot.db');
 
 /** meta 里存放「上次选股结果」的键（v0.9.7 指纹缓存落盘用） */
@@ -700,8 +733,10 @@ export const dataService = {
       layers: describeLayers(),
       engine: pullEngine(),
       dailyLock: { provider: 'tencent', adjust: 'qfq' },
-      /** 本机有没有 Python 解释器 */
-      pythonAvailable: (await detectPython()).found !== null,
+      /** 本机有没有 Python 解释器（用带缓存的 findPython，避免每次进设置页全量探测） */
+      pythonAvailable: (await findPython()) !== null,
+      /** 设置页保存的解释器路径；null=走环境变量/自动探测 */
+      pythonPath: getPythonPath(),
       /** Python 桥脚本是否随包在位（dev=true；v0.9.5 起的打包版=false，故 python 引擎不可用） */
       pythonScriptReady: pythonScriptReady(),
       amountCoverage: Number.isFinite(n) ? n : null,
@@ -728,6 +763,11 @@ export const dataService = {
     return pullEngine();
   },
 
+  /** 设置页保存 Python 解释器路径（空串=清空回退自动探测） */
+  setPythonPath(path: string): PythonPathSetResult {
+    return persistPythonPath(path);
+  },
+
   /**
    * 切换拉取引擎；写 meta.pullEngine，立即对下一次拉取生效。
    * 'python' 是旧 baostock 双轨路径，仅在「解释器可用 **且** 桥脚本在位」时才放行——
@@ -736,12 +776,12 @@ export const dataService = {
   async setEngine(engine: 'node' | 'python'): Promise<{ ok: boolean; error?: string }> {
     if (engine === 'python') {
       if (!pythonScriptReady()) {
-        const msg = '本机没有可用的 Python 数据桥（脚本不存在）：请切回 Node 内置源';
+        const msg = '本机没有可用的 Python 数据桥（脚本不存在）：打包版默认禁用 Python 引擎，请切回 Node 内置源';
         log.warn('[dataService]', msg);
         return { ok: false, error: msg };
       }
-      if ((await detectPython()).found === null) {
-        const msg = '本机未检测到 Python 解释器，无法启用 baostock 路径';
+      if ((await findPython()) === null) {
+        const msg = '本机未检测到带 pandas/baostock 的 Python 解释器：请在「设置 → 数据源 → Python 通道」指定解释器路径并点「检测环境」';
         log.warn('[dataService]', msg);
         return { ok: false, error: msg };
       }
@@ -2072,37 +2112,83 @@ function execCapture(
   });
 }
 
-/** 生成候选 Python 解释器路径（按优先级）。
- * 穷举：环境变量 → py launcher 注册表 → where 枚举 PATH → 常见安装位置。
+/**
+ * 一次 -c 同时拿 sys.executable / 版本 / 三个依赖的有无与版本。
+ * 不用 `import baostock` 的退出码猜：异常、编码、路径带空格都能被结构化结果如实带回。
  */
-async function pythonCandidates(): Promise<string[]> {
-  const out: string[] = [];
-  const push = (v?: string | null): void => {
-    if (v && !out.includes(v)) out.push(v);
+const PY_PROBE_SCRIPT = [
+  'import sys, json',
+  'mods = {}',
+  'for n in ("pandas", "baostock", "akshare"):',
+  '    try:',
+  '        m = __import__(n)',
+  '        mods[n] = {"installed": True, "version": getattr(m, "__version__", None)}',
+  '    except Exception:',
+  '        mods[n] = {"installed": False, "version": None}',
+  'print("QUANTPILOT_PYPROBE=" + json.dumps({',
+  '    "executable": sys.executable,',
+  '    "version": ".".join(str(x) for x in sys.version_info[:3]),',
+  '    "modules": mods,',
+  '}))',
+].join('\n');
+
+const PY_PROBE_MARKER = 'QUANTPILOT_PYPROBE=';
+const PY_MODULES: PythonModuleName[] = ['pandas', 'baostock', 'akshare'];
+
+/** 一个候选解释器：command + prefix 支持 `py -3` 这种带参数的启动方式 */
+interface PythonCandidate {
+  command: string;
+  /** 命令前缀，如 `py -3` 的 ['-3'] */
+  prefix: string[];
+  source: 'configured' | 'env' | 'auto';
+  /** 展示/诊断用的完整命令 */
+  label: string;
+}
+
+interface PythonProbe {
+  executable: string;
+  version: string | null;
+  modules: Record<PythonModuleName, { installed: boolean; version: string | null }>;
+}
+
+type ProbeOutcome = { ok: true; result: PythonProbe } | { ok: false; error: string };
+
+/**
+ * 生成候选解释器（按优先级）：
+ * 设置页保存的路径 → QUANTPILOT_PYTHON → 注册表/where/常见安装位置 → py -3 / python3 最后兜底。
+ */
+async function pythonCandidates(): Promise<PythonCandidate[]> {
+  const out: PythonCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (command: string, source: PythonCandidate['source'], prefix: string[] = []): void => {
+    const trimmed = command.trim();
+    const label = [trimmed, ...prefix].join(' ');
+    if (!trimmed || seen.has(label.toLowerCase())) return;
+    seen.add(label.toLowerCase());
+    out.push({ command: trimmed, prefix, source, label });
   };
 
-  // 1) 用户显式指定优先
-  push(process.env.QUANTPILOT_PYTHON);
+  // 1) 用户在设置页保存的解释器路径（最高优先级）
+  push(getPythonPath() ?? '', 'configured');
 
-  // 2) py launcher：列出所有已注册版本（最可靠，绕开 PATH 顺序）
+  // 2) 环境变量兜底
+  push(process.env.QUANTPILOT_PYTHON ?? '', 'env');
+
+  // 3) py launcher 注册表：列出所有已注册版本（绕开 PATH 顺序）
   const pyList = await execCapture('py -0p');
   for (const line of pyList.stdout.split(/\r?\n/)) {
     const m = line.match(/([A-Za-z]:\\[^\s]+python\.exe)/i);
-    if (m) push(m[1]);
+    if (m) push(m[1], 'auto');
   }
 
-  // 3) where 枚举 PATH 中全部 python（含被遮蔽的）
+  // 4) where 枚举 PATH 中全部 python（含被遮蔽的）
   for (const name of ['python.exe', 'python3.exe']) {
     const w = await execCapture(`where ${name}`);
     for (const line of w.stdout.split(/\r?\n/)) {
       const t = line.trim();
-      if (t && /python[\d.]*\.exe$/i.test(t)) push(t);
+      if (t && /python[\d.]*\.exe$/i.test(t)) push(t, 'auto');
     }
   }
-
-  // 4) 裸命令兜底（若上面都没结果，至少还能试 PATH 首个）
-  push('python');
-  push('python3');
 
   // 5) 常见安装位置兜底
   const home = process.env.USERPROFILE ?? process.env.HOME ?? '';
@@ -2122,54 +2208,184 @@ async function pythonCandidates(): Promise<string[]> {
     path.join(localApp, 'Programs', 'Python', 'Python311'),
     path.join(localApp, 'Programs', 'Python', 'Python310'),
   ].filter(Boolean)) {
-    push(path.join(base, 'python.exe'));
+    push(path.join(base, 'python.exe'), 'auto');
   }
+
+  // 6) 最后兜底：py -3 / python3 / python（命令名，由 -c 回报真实 sys.executable）
+  push('py', 'auto', ['-3']);
+  push('python3', 'auto');
+  push('python', 'auto');
 
   return out;
 }
 
-/** 测试单个解释器能否 import baostock（依据退出码，异步 exec） */
-async function probeBaostock(cmd: string): Promise<boolean> {
-  const q = /\s/.test(cmd) ? `"${cmd}"` : cmd;
-  const r = await execCapture(`${q} -c "import baostock"`, 8000);
-  return r.ok; // exec 无 err（退出码 0）才算真的 import 成功
+/** 真实执行 `<interpreter> -c <PY_PROBE_SCRIPT>`；失败原因原样回传，不静默吞掉 */
+function runPythonProbe(candidate: PythonCandidate): Promise<ProbeOutcome> {
+  return new Promise((resolve) => {
+    execFile(
+      candidate.command,
+      [...candidate.prefix, '-c', PY_PROBE_SCRIPT],
+      { timeout: 8000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' },
+      (err, stdout, stderr) => {
+        const text = String(stdout ?? '');
+        const at = text.indexOf(PY_PROBE_MARKER);
+        if (at < 0) {
+          const detail = String(stderr ?? '').trim() || err?.message?.trim() || '无输出';
+          resolve({ ok: false, error: `未返回结构化探测结果（${detail.slice(0, 200)}）` });
+          return;
+        }
+        try {
+          const raw = JSON.parse(text.slice(at + PY_PROBE_MARKER.length).split(/\r?\n/)[0]) as {
+            executable?: unknown;
+            version?: unknown;
+            modules?: unknown;
+          };
+          const parsed = raw.modules as
+            | Record<string, { installed?: unknown; version?: unknown }>
+            | undefined;
+          const modules = {} as PythonProbe['modules'];
+          for (const name of PY_MODULES) {
+            const entry = parsed?.[name];
+            modules[name] = {
+              installed: entry?.installed === true,
+              version: typeof entry?.version === 'string' ? entry.version : null,
+            };
+          }
+          resolve({
+            ok: true,
+            result: {
+              executable: typeof raw.executable === 'string' && raw.executable
+                ? raw.executable
+                : candidate.command,
+              version: typeof raw.version === 'string' ? raw.version : null,
+              modules,
+            },
+          });
+        } catch (e) {
+          resolve({ ok: false, error: `探测结果解析失败：${String(e)}` });
+        }
+      },
+    );
+  });
+}
+
+/** 命令带空格时加引号，供 UI 直接复制安装命令 */
+function pythonCommandFor(displayPath: string | null): string {
+  if (!displayPath) return 'python';
+  return /\s/.test(displayPath) ? `"${displayPath}"` : displayPath;
+}
+
+/** 构造三个依赖的状态；缺失项都带可执行安装命令（akshare 用于成交额补全） */
+function moduleStatuses(probe: PythonProbe | null, displayPath: string | null): PythonModuleStatus[] {
+  return PY_MODULES.map((name) => {
+    const installed = probe?.modules[name]?.installed === true;
+    return {
+      name,
+      installed,
+      version: probe?.modules[name]?.version ?? null,
+      installCommand: installed ? null : `${pythonCommandFor(displayPath)} -m pip install ${name}`,
+    };
+  });
+}
+
+/** 对所有候选真实执行 -c 探测，返回完整结构化结果（设置页「检测环境」用） */
+async function probeAll(): Promise<PythonDetectResult> {
+  const candidates = await pythonCandidates();
+  const tried: string[] = [];
+  const errors: string[] = [];
+  let firstOk: { candidate: PythonCandidate; result: PythonProbe } | null = null;
+  let configuredOk: { candidate: PythonCandidate; result: PythonProbe } | null = null;
+  let baostockExe: string | null = null;
+
+  log.info(`[dataService] 真实执行 -c 探测 ${candidates.length} 个 Python 候选解释器…`);
+  for (const candidate of candidates) {
+    tried.push(candidate.label);
+    const outcome = await runPythonProbe(candidate);
+    if (!outcome.ok) {
+      errors.push(`${candidate.label}：${outcome.error}`);
+      continue;
+    }
+    const hit = { candidate, result: outcome.result };
+    if (!firstOk) firstOk = hit;
+    if (candidate.source === 'configured' && !configuredOk) configuredOk = hit;
+    if (!baostockExe && outcome.result.modules.baostock.installed) {
+      baostockExe = outcome.result.executable;
+    }
+    // 用户指定的解释器本身可用且已装 baostock：无需再试后面十几个候选
+    if (configuredOk && baostockExe) break;
+  }
+
+  /** 展示优先用户配置路径；它即使缺依赖也要如实展示，方便照安装命令修补 */
+  const best = configuredOk ?? firstOk;
+  const displayPath =
+    best?.result.executable ??
+    baostockExe ??
+    getPythonPath() ??
+    process.env.QUANTPILOT_PYTHON?.trim() ??
+    null;
+  const modules = moduleStatuses(best?.result ?? null, displayPath);
+  if (best?.result.version) {
+    const [major, minor] = best.result.version.split('.').map(Number);
+    if (!(major > 3 || (major === 3 && minor >= 10))) {
+      errors.push(`Python ${best.result.version} 版本过低：Python 通道需要 3.10+`);
+    }
+  }
+  if (baostockExe) {
+    log.info(`[dataService] ✅ 命中可用 baostock 解释器: ${baostockExe}`);
+  } else {
+    log.warn(
+      `[dataService] ${candidates.length} 个候选均无可用 baostock（记录 ${errors.length} 条失败原因）`,
+    );
+  }
+  return {
+    found: baostockExe,
+    path: displayPath,
+    version: best?.result.version ?? null,
+    source: best?.candidate.source ?? null,
+    candidates: candidates.map((c) => c.label),
+    tried,
+    modules,
+    errors,
+    installCommands: modules
+      .filter((m) => !m.installed)
+      .map((m) => m.installCommand as string),
+  };
 }
 
 let cachedPython: string | null | undefined;
-let detectLog: string[] = [];
+/** 缓存对应的配置路径：用户一改路径/清空，缓存立即作废 */
+let cachedPythonPath: string | null = null;
 
-/**
- * 查找**能 import baostock** 的 Python 解释器（结果缓存，避免每次拉取都全量探测）。
- * 返回 null 表示系统内确实没有可用的 baostock 环境。
- */
+/** 查找能 import baostock 的解释器（带缓存；配置路径变化时强制重探） */
 async function findPython(): Promise<string | null> {
-  if (cachedPython !== undefined) return cachedPython;
-  const cands = await pythonCandidates();
-  const tried: string[] = [];
-  log.info(`[dataService] 探测 ${cands.length} 个 Python 候选解释器…`);
-  for (const cmd of cands) {
-    tried.push(cmd);
-    if (await probeBaostock(cmd)) {
-      log.info(`[dataService] ✅ 命中可用 baostock 解释器: ${cmd}（第 ${tried.length} 个候选）`);
-      detectLog = tried;
-      cachedPython = cmd;
-      return cmd;
-    }
-  }
-  detectLog = tried;
-  log.warn(`[dataService] ${cands.length} 个候选均无 baostock，回退内置演示数据`);
-  cachedPython = null;
-  return null;
+  const configured = getPythonPath();
+  if (cachedPython !== undefined && cachedPythonPath === configured) return cachedPython;
+  const result = await probeAll();
+  cachedPython = result.found;
+  cachedPythonPath = configured;
+  return result.found;
 }
 
-/** 供设置页/诊断用：返回当前探测结果、候选清单与实际尝试过的路径 */
-export async function detectPython(): Promise<{
-  found: string | null;
-  candidates: string[];
-  tried: string[];
-}> {
-  const found = await findPython();
-  return { found, candidates: await pythonCandidates(), tried: detectLog };
+/**
+ * 设置页/诊断用：真实执行 -c 探测，返回版本、三个依赖有无、失败原因与安装命令。
+ * 传 path 时先持久化（空串=清空），保证「保存 → 检测」是一次原子操作。
+ */
+export async function detectPython(pathOverride?: string): Promise<PythonDetectResult> {
+  if (pathOverride === undefined) return probeAll();
+  const saved = persistPythonPath(pathOverride);
+  if (saved.ok) return probeAll();
+  const modules = moduleStatuses(null, saved.path);
+  return {
+    found: null,
+    path: saved.path,
+    version: null,
+    source: null,
+    candidates: [],
+    tried: [],
+    modules,
+    errors: [saved.error ?? '解释器路径保存失败'],
+    installCommands: modules.map((m) => m.installCommand as string),
+  };
 }
 
 /** 单向推送抓取进度（没有窗口时静默忽略） */

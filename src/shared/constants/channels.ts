@@ -5,6 +5,8 @@ export const IPC = {
   PULL_HISTORY: 'data:pullHistory',
   DATA_STATUS: 'data:status',
   DETECT_PYTHON: 'data:detectPython',
+  /** 设置页持久化 Python 解释器路径（meta.pythonPath） */
+  SET_PYTHON_PATH: 'data:setPythonPath',
   DATA_HEALTH: 'data:dataHealth',
   MARKET_LIST: 'market:list',
   LIMITUP_POOL: 'limitup:pool',

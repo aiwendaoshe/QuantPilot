@@ -22,6 +22,11 @@ import {
   fetchSnapshot,
   fetchUniverse,
 } from './providers/registry';
+import {
+  compareDailyClose,
+  fetchSinaDailyClose,
+  fetchTencentDailyClose,
+} from './providers/crossSourceCheck';
 import type { AdjustMode, ProviderBar, ProviderId, ProviderResult, QuoteItem } from './providers/types';
 import type { PullProgress } from '@shared/types/ipc';
 
@@ -59,6 +64,22 @@ export interface NodePullOptions {
   dryRun?: boolean;
   /** 是否用快照回填当日成交额（默认 true） */
   backfillAmount?: boolean;
+  /**
+   * 写库前跨源收盘价校验（默认 true）。
+   * 仅对「本次真正要写的锚点日 / 新日期」比对；任一侧 unavailable 放行并记 degraded。
+   * 传 false 可关闭，供 A/B 对照。
+   */
+  checkCrossSource?: boolean;
+}
+
+/** 跨源差异超阈值、被跳过写入的单条明细 */
+export interface CrossSourceBlockRecord {
+  code: string;
+  date: string;
+  diffPct: number;
+  tencentClose?: number;
+  sinaClose?: number;
+  reason: string;
 }
 
 export interface NodePullStats {
@@ -82,6 +103,14 @@ export interface NodePullStats {
   providers: ProviderId[];
   /** 失败明细（最多 20 条，供日志） */
   failures: string[];
+  /** 本次实际做了跨源比对的 code+date 数 */
+  crossSourceChecked: number;
+  /** 跨源差异 >0.5% 被阻止写入的 code+date 数 */
+  crossSourceBlocked: number;
+  /** 任一侧 unavailable、放行但降级的 code+date 数 */
+  crossSourceDegraded: number;
+  /** 被阻止写入的明细（code + date + 差异 + 两侧 close） */
+  blocked: CrossSourceBlockRecord[];
 }
 
 export interface NodePullDeps {
@@ -185,6 +214,92 @@ function writeOne(
     }
     prev = b.close;
   }
+  return out;
+}
+
+interface CrossSourceFilterResult {
+  bars: ProviderBar[];
+  checked: number;
+  blocked: CrossSourceBlockRecord[];
+  degraded: number;
+}
+
+/**
+ * 单只最多比对几个日期。增量续拉通常只有 1~2 个日期，不受影响；
+ * fill-missing 对新标的会返回 320 根，全查会打出 640 次 HTTP —— 这里只查最近 5 个待写日期，
+ * 更早的新日期照常写入（不校验 ≠ 阻止），避免把校验变成全市场压测。
+ */
+const MAX_CROSS_SOURCE_DATES = 5;
+
+/**
+ * 写库前的跨源闸门：只对「本次真要写的日期」比对。
+ *
+ * 与 writeOne 的锚点语义严格对齐：date < 锚点 → 本来就不写，绝不让校验去阻止历史日期；
+ * date == 锚点（UPSERT）/ date > 锚点（INSERT）→ 各做一次腾讯 vs 新浪不复权收盘价比对。
+ * ⚠️ 这里刻意用 'none' 而不是 opts.adjust：新浪没有复权参数，只有两边同用不复权才可比；
+ *    校验只是「数据质量闸门」，绝不拿对照源去写 qfq 库（LOCKED 不变）。
+ */
+async function filterBarsByCrossSource(
+  db: SqliteLike,
+  code: string,
+  bars: ProviderBar[],
+  log: NonNullable<NodePullDeps['log']>,
+): Promise<CrossSourceFilterResult> {
+  const out: CrossSourceFilterResult = { bars: [], checked: 0, blocked: [], degraded: 0 };
+  const anchor = db
+    .prepare('SELECT date AS date FROM daily WHERE code=? ORDER BY date DESC LIMIT 1')
+    .get(code) as { date: string } | undefined;
+  const candidateDates = new Set<string>();
+  for (const b of bars) {
+    if (anchor !== undefined && b.date < anchor.date) continue;
+    candidateDates.add(b.date);
+  }
+  const targets = [...candidateDates].sort().slice(-MAX_CROSS_SOURCE_DATES);
+  if (targets.length === 0) {
+    out.bars = bars;
+    return out;
+  }
+
+  const blockedDates = new Set<string>();
+  for (const date of targets) {
+    try {
+      const [t, s] = await Promise.all([
+        fetchTencentDailyClose(code, date),
+        fetchSinaDailyClose(code, date),
+      ]);
+      const cmp = compareDailyClose({
+        code,
+        date,
+        tencentClose: t.close,
+        sinaClose: s.close,
+      });
+      out.checked += 1;
+      if (cmp.degraded) {
+        // unavailable 不是 mismatch：放行写入，但如实记账，别把数据源抖动伪装成「已校验」
+        out.degraded += 1;
+        log('warn', `[crossSource] ${code} ${date} ${cmp.reason}`);
+        continue;
+      }
+      if (cmp.blockWrite) {
+        blockedDates.add(date);
+        out.blocked.push({
+          code,
+          date,
+          diffPct: cmp.diffPct,
+          tencentClose: t.close,
+          sinaClose: s.close,
+          reason: cmp.reason,
+        });
+        log('warn', `[crossSource] ${code} ${date} 已阻止写入：${cmp.reason}`);
+      }
+    } catch (e) {
+      // 兜底：比较链路自身异常同样按 degraded 放行，绝不让校验故障反过来打断拉数
+      out.checked += 1;
+      out.degraded += 1;
+      log('warn', `[crossSource] ${code} ${date} 校验异常，降级放行：${String(e)}`);
+    }
+  }
+  out.bars = blockedDates.size === 0 ? bars : bars.filter((b) => !blockedDates.has(b.date));
   return out;
 }
 
@@ -331,6 +446,7 @@ export async function runNodePull(
   const adjust = opts.adjust ?? DEF.adjust;
   const dryRun = opts.dryRun === true;
   const doBackfill = opts.backfillAmount !== false;
+  const doCrossSourceCheck = opts.checkCrossSource !== false;
 
   const stats: NodePullStats = {
     inserted: 0,
@@ -343,6 +459,10 @@ export async function runNodePull(
     universeSize: null,
     providers: [],
     failures: [],
+    crossSourceChecked: 0,
+    crossSourceBlocked: 0,
+    crossSourceDegraded: 0,
+    blocked: [],
   };
 
   // 自包含：registry 的 providers 初始为空，不装配会导致 fetchDailyBars 直接 'exhausted'。
@@ -402,12 +522,21 @@ export async function runNodePull(
       return;
     }
 
-    const w = writeOne(db, code, bars, dryRun);
+    // 跨源闸门：只挡本次待写的 code+date；历史日期在 writeOne 里本来就被跳过
+    const filtered = doCrossSourceCheck
+      ? await filterBarsByCrossSource(db, code, bars, log)
+      : { bars, checked: 0, blocked: [], degraded: 0 };
+    stats.crossSourceChecked += filtered.checked;
+    stats.crossSourceBlocked += filtered.blocked.length;
+    stats.crossSourceDegraded += filtered.degraded;
+    stats.blocked.push(...filtered.blocked);
+
+    const w = writeOne(db, code, filtered.bars, dryRun);
     stats.inserted += w.inserted;
     stats.updated += w.updated;
     stats.skippedExisting += w.skipped;
 
-    const last = bars.reduce((m, b) => (b.date > m ? b.date : m), bars[0]?.date ?? '');
+    const last = filtered.bars.reduce((m, b) => (b.date > m ? b.date : m), filtered.bars[0]?.date ?? '');
     if (last !== '') latestDates.set(code, last);
     ensureStock(db, code, names.get(code) ?? '', dryRun);
   });
@@ -493,11 +622,11 @@ export async function runNodePull(
     done: codes.length,
     total: codes.length,
     bars: stats.inserted + stats.updated,
-    message: `完成：新增 ${stats.inserted} 根 / 更新 ${stats.updated} 根 / 失败 ${stats.failed} 只`,
+    message: `完成：新增 ${stats.inserted} 根 / 更新 ${stats.updated} 根 / 失败 ${stats.failed} 只 / 跨源阻止 ${stats.crossSourceBlocked} 根`,
   });
   log(
     'info',
-    `[pullRunner] 完成 inserted=${stats.inserted} updated=${stats.updated} skipped=${stats.skippedExisting} failed=${stats.failed} noAdjust=${stats.noAdjust} amountBackfilled=${stats.amountBackfilled}`,
+    `[pullRunner] 完成 inserted=${stats.inserted} updated=${stats.updated} skipped=${stats.skippedExisting} failed=${stats.failed} noAdjust=${stats.noAdjust} amountBackfilled=${stats.amountBackfilled} crossChecked=${stats.crossSourceChecked} crossBlocked=${stats.crossSourceBlocked} crossDegraded=${stats.crossSourceDegraded}`,
   );
   return stats;
 }

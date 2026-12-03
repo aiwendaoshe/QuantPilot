@@ -2,7 +2,13 @@
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useStockStore } from '../stores/stockStore';
 import { quantApi } from '../api/quantApi';
-import type { AdjustBiasEntry, Capability, LayerStatusInfo, ProviderId } from '@shared/types/ipc';
+import type {
+  AdjustBiasEntry,
+  Capability,
+  LayerStatusInfo,
+  ProviderId,
+  PythonDetectResult,
+} from '@shared/types/ipc';
 import type { FinancialCoverage, FinancialPullResult } from '@shared/types/financial';
 import type { SchedulerConfig } from '@shared/types/scheduler';
 import { DEFAULT_SCHEDULER } from '@shared/types/scheduler';
@@ -83,6 +89,44 @@ const engine = computed(() => cfg.value?.engine ?? 'node');
 /** Python 实验路径能不能点：解释器 + 桥脚本都在位（打包版随包不带 python/，故为 false） */
 const pythonUsable = computed(() => Boolean(cfg.value?.pythonAvailable && cfg.value?.pythonScriptReady));
 
+/* ---------------- Python 通道配置（实验） ---------------- */
+/** 输入框初值来自 meta.pythonPath；用户可编辑后点「检测环境」保存并探测 */
+const pyPathInput = ref('');
+const pyDetect = ref<PythonDetectResult | null>(null);
+const pyDetecting = ref(false);
+const pyDetectError = ref('');
+
+const PY_SOURCE_LABEL: Record<NonNullable<PythonDetectResult['source']>, string> = {
+  configured: '设置页指定',
+  env: '环境变量 QUANTPILOT_PYTHON',
+  auto: '自动探测',
+};
+
+/** 先保存路径（空串=清空回退自动探测），再真实执行 -c 探测；失败原因如实显示 */
+async function detectPythonEnv(): Promise<void> {
+  pyDetecting.value = true;
+  pyDetectError.value = '';
+  try {
+    const saved = await api.setPythonPath(pyPathInput.value);
+    if (!saved.ok) {
+      pyDetectError.value = saved.error ?? '解释器路径保存失败';
+      return;
+    }
+    pyDetect.value = await api.detectPython();
+    if (pyDetect.value.errors.length) pyDetectError.value = pyDetect.value.errors[0];
+  } catch (e) {
+    pyDetectError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    pyDetecting.value = false;
+  }
+}
+
+/** 清空 = 回到环境变量 / py -3 / python3 自动兜底，不做静默保留 */
+async function clearPythonPath(): Promise<void> {
+  pyPathInput.value = '';
+  await detectPythonEnv();
+}
+
 /** 已知口径偏差名单（meta.knownAdjustBias）；只在留档非空时显示，避免空区块占位 */
 const biasList = computed<AdjustBiasEntry[]>(() => cfg.value?.adjustBias ?? []);
 
@@ -132,6 +176,7 @@ onMounted(async () => {
   await store.loadScheduler();
   if (store.scheduler) Object.assign(draft, store.scheduler);
   await store.loadSourceConfig();
+  pyPathInput.value = cfg.value?.pythonPath ?? '';
   await loadFinancial();
 });
 
@@ -359,6 +404,71 @@ async function runNow(): Promise<void> {
                   当前不可用：{{ cfg?.pythonScriptReady ? '未检测到 Python 解释器' : '安装包未附带 Python 数据桥（v0.9.5 起已移除 extraResources），需在开发者模式下自行放置 python/baostock_fetcher.py' }}。
                 </template>
               </div>
+            </div>
+
+            <!-- Python 通道配置（实验）：引导用户自带环境，绝不声称已自动下载/配置好 -->
+            <div class="border-t border-edge pt-4">
+              <div class="font-medium">Python 通道配置（实验）</div>
+              <div class="text-xs text-gray-500 mt-0.5 leading-relaxed space-y-1">
+                <div>① 打包版默认禁用 Python 引擎：安装包不附带 Python 数据桥，普通用户使用上面的 Node 内置源即可。</div>
+                <div>② 开发/调试环境若要启用，需要 <span class="text-gray-300">Python 3.10+</span>，并自行安装 <span class="text-gray-300">pandas</span> 与 <span class="text-gray-300">baostock</span>。</div>
+                <div>③ 成交额补全推荐 AKShare，在该解释器环境执行 <code class="text-gray-300">pip install akshare</code>（软件不会用「成交量 × 收盘价」编造成交额）。</div>
+                <div>④ 这是实验通道，仅用于本地数据补齐；不接真实资金、不会下单，也不构成投资建议。</div>
+              </div>
+
+              <div class="mt-2 flex flex-wrap items-center gap-2">
+                <input
+                  v-model="pyPathInput"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="Python 解释器路径，例如 C:\Python312\python.exe（留空则自动探测）"
+                  class="flex-1 min-w-[220px] bg-panel border border-edge rounded-lg px-3 py-1.5 text-xs text-gray-200 font-mono"
+                  @keyup.enter="detectPythonEnv"
+                />
+                <button
+                  @click="detectPythonEnv"
+                  :disabled="pyDetecting"
+                  class="px-3 py-1.5 rounded-lg border border-accent text-accent text-xs disabled:opacity-50"
+                >
+                  {{ pyDetecting ? '检测中…' : '检测环境' }}
+                </button>
+                <button
+                  @click="clearPythonPath"
+                  :disabled="pyDetecting"
+                  class="px-3 py-1.5 rounded-lg border border-edge text-xs text-gray-400 hover:text-gray-200 disabled:opacity-50"
+                >
+                  清空（恢复自动探测）
+                </button>
+              </div>
+
+              <div
+                v-if="pyDetect"
+                class="mt-2 rounded-lg border border-edge bg-panel px-3 py-2 text-[11px] text-gray-400 space-y-1"
+              >
+                <div>
+                  解释器：<code class="text-gray-200 break-all">{{ pyDetect.path ?? '未找到' }}</code>
+                  <span v-if="pyDetect.source" class="text-gray-600">（来源：{{ PY_SOURCE_LABEL[pyDetect.source] }}）</span>
+                </div>
+                <div>Python 版本：<span class="text-gray-200">{{ pyDetect.version ?? '未知' }}</span></div>
+                <div class="flex flex-wrap gap-x-4 gap-y-1">
+                  <span v-for="m in pyDetect.modules" :key="m.name">
+                    {{ m.name }}：<span :class="m.installed ? 'text-emerald-300' : 'text-amber-300'">
+                      {{ m.installed ? `已安装${m.version ? ' ' + m.version : ''}` : '未安装' }}
+                    </span>
+                  </span>
+                </div>
+                <template v-if="pyDetect.installCommands.length">
+                  <div class="text-amber-300/80">缺失依赖，请在该解释器环境执行：</div>
+                  <div v-for="cmd in pyDetect.installCommands" :key="cmd" class="font-mono text-gray-200 break-all">{{ cmd }}</div>
+                  <div>成交额补全另需：<code class="text-gray-200">pip install akshare</code></div>
+                </template>
+                <details v-if="pyDetect.errors.length" class="text-gray-600">
+                  <summary class="cursor-pointer select-none">探测失败 {{ pyDetect.errors.length }} 项（不静默吞错）</summary>
+                  <div v-for="(err, i) in pyDetect.errors" :key="i" class="mt-0.5 font-mono break-all">{{ err }}</div>
+                </details>
+              </div>
+
+              <div v-if="pyDetectError" class="mt-1 text-[11px] text-red-300">{{ pyDetectError }}</div>
             </div>
 
             <!-- 诚实缺口：换源后新行没有成交额 -->

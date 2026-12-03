@@ -1,6 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { IpcRequestMap, IpcResponseMap, IpcChannel } from '@shared/types/ipc';
-import type { PullProgress, AppInfo } from '@shared/types/ipc';
+import type {
+  PullProgress,
+  AppInfo,
+  PythonDetectResult,
+  PythonPathSetResult,
+} from '@shared/types/ipc';
 import type { WindowProgress } from '@shared/types/signalJournal';
 import { IPC, IPC_EVENT } from '@shared/constants/channels';
 
@@ -9,6 +14,14 @@ import { IPC, IPC_EVENT } from '@shared/constants/channels';
 const api = {
   invoke<C extends IpcChannel>(channel: C, req?: IpcRequestMap[C]): Promise<IpcResponseMap[C]> {
     return ipcRenderer.invoke(channel, req);
+  },
+  /** 真实执行 -c 探测 Python 环境；传 path 时先持久化再探测 */
+  detectPython(path?: string): Promise<PythonDetectResult> {
+    return ipcRenderer.invoke(IPC.DETECT_PYTHON, path === undefined ? undefined : { path });
+  },
+  /** 保存 Python 解释器路径（空串=清空，回退环境变量/自动探测） */
+  setPythonPath(path: string): Promise<PythonPathSetResult> {
+    return ipcRenderer.invoke(IPC.SET_PYTHON_PATH, { path });
   },
   /** 订阅数据抓取进度，返回取消订阅函数 */
   onPullProgress(cb: (p: PullProgress) => void): () => void {
