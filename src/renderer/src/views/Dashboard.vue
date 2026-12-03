@@ -201,6 +201,11 @@ const resonanceVisible = computed(() =>
 const resonanceHidden = computed(() => resonanceAll.value.length - resonanceVisible.value.length);
 /** v0.9.66：后端剔除的同源伪共振条数（如实展示，让用户知道「少掉的是废共振」） */
 const pseudoDropped = computed(() => store.screenMeta?.pseudoResonanceDropped ?? 0);
+/**
+ * v0.9.68：每日宏观归因（后端根据当日各因子组信号分布算好，前端只展示、不二次解释）。
+ * 老缓存没有这个字段 → 显示兜底文案，绝不自己编一段「市场状态」。
+ */
+const attribution = computed(() => store.screenMeta?.resonanceAttribution ?? null);
 
 /** 共振维度徽标配色：静态类名（Tailwind 只认静态串），量与情绪/基本面三色可辨 */
 function groupBadgeClass(g?: FactorGroup): string {
@@ -688,12 +693,33 @@ function doFillMissing(): void {
             （{{ resonanceHidden }} 条因门禁剥夺交易优先级被剔除）
           </span>
         </div>
+        <!-- v0.9.68：每日一句宏观归因，0 条共振也必须解释「为什么空」，不是空白 -->
+        <div
+          v-if="attribution"
+          class="px-3 py-2 border-b border-edge/40 bg-panel1/40 text-left"
+        >
+          <div class="flex items-start gap-2 flex-wrap">
+            <span class="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent num">宏观归因</span>
+            <span class="text-[11px] text-gray-200 leading-relaxed flex-1 min-w-[240px]">{{ attribution.text }}</span>
+          </div>
+          <div class="mt-1 text-[10px] text-gray-500 num">{{ attribution.evidence }}</div>
+        </div>
         <div
           v-if="resonanceVisible.length === 0"
           class="px-3 py-4 text-center text-[11px] text-gray-500"
         >
-          本次没有股票被「两个及以上不同因子维度」同时选中 —— 这不是故障。
-          <span class="text-gray-600">共振少说明各维度的判断分歧大，本身也是一个信息。</span>
+          <div>
+            本次没有股票被「两个及以上不同因子维度」同时选中 —— 这不是故障。
+          </div>
+          <div v-if="attribution" class="mt-1 text-amber-300/90 leading-relaxed">
+            {{ attribution.advice }}
+          </div>
+          <div v-else class="mt-1 text-gray-600">
+            共振少说明各维度的判断分歧大，本身也是一个信息。
+          </div>
+          <div v-if="attribution" class="mt-1 text-[10px] text-gray-600">
+            {{ attribution.disclaimer }}
+          </div>
         </div>
         <table v-else class="w-full text-[12px] border-collapse">
           <thead>

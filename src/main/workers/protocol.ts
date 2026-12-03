@@ -11,6 +11,7 @@ import type {
   ScreenFilter,
   StrategyBoardBucket,
   ResonanceEntry,
+  ResonanceAttribution,
   MarketRegime,
 } from '../../shared/types/ipc';
 import type { WalkForwardConfig, WalkForwardResult } from '../../shared/types/walkForward';
@@ -266,6 +267,8 @@ export type WorkerResponse =
       resonance?: ResonanceEntry[];
       /** v0.9.66：被剔除的同源伪共振条数 */
       pseudoResonanceDropped?: number;
+      /** v0.9.68：当日共振池宏观归因 */
+      resonanceAttribution?: ResonanceAttribution;
       marketRegime?: MarketRegime | null;
     }
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }

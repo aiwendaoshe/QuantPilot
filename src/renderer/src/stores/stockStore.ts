@@ -3,6 +3,7 @@ import type { Signal, StrategyId, StrategyFamily } from '@shared/types/signal';
 import type {
   MarketRegime,
   ResonanceEntry,
+  ResonanceAttribution,
   StrategyBoardBucket,
 } from '@shared/types/ipc';
 import type { StrategyMeta, StrategyConfig } from '@shared/types/strategy';
@@ -73,6 +74,8 @@ export interface ScreenMeta {
   resonance?: ResonanceEntry[];
   /** v0.9.66：后端剔除的同源伪共振条数（命中策略全落同一因子组） */
   pseudoResonanceDropped?: number;
+  /** v0.9.68：后端算好的当日宏观归因（0 条也要有解释） */
+  resonanceAttribution?: ResonanceAttribution;
   /** v0.9.61：本次选股池的等权市场宽度（样本不足为 null） */
   marketRegime?: MarketRegime | null;
 }
@@ -242,6 +245,7 @@ export const useStockStore = defineStore('stock', {
           buckets: res.buckets,
           resonance: res.resonance,
           pseudoResonanceDropped: res.pseudoResonanceDropped,
+          resonanceAttribution: res.resonanceAttribution,
           marketRegime: res.marketRegime,
         };
       } finally {

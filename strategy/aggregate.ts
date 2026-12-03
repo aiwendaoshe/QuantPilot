@@ -1,5 +1,6 @@
 import type { Signal, StrategyFamily, StrategyId } from '../src/shared/types/signal';
 import type {
+  MarketRegime,
   ResonanceEntry,
   ResonanceHit,
   StrategyBoardBucket,
@@ -11,6 +12,7 @@ import {
   dimensionCount,
   type FactorGroup,
 } from '../src/shared/constants/strategyGroups';
+import { describeResonanceAttribution, type ResonanceAttribution } from './resonanceAttribution';
 import { rankScoreOf } from './scoring';
 import { familyOfType, familyScoreOf } from './familyScore';
 import { strategyScoreOf } from './strategyScore';
@@ -142,6 +144,8 @@ export interface StrategyBoard {
   truncated: number;
   /** v0.9.66：被剔除的同源伪共振条数（命中策略全落同一因子组），UI 如实展示 */
   pseudoResonanceDropped?: number;
+  /** v0.9.68：每日共振池的宏观归因（0 条时也要有可解释提示，不是空白） */
+  resonanceAttribution?: ResonanceAttribution;
 }
 
 /**
@@ -169,6 +173,8 @@ export function aggregateByStrategy(
      * 必须由调用方注入，否则空桶会被默认成 trend、界面上把反转策略列进趋势组。
      */
     familyOf?: (id: StrategyId) => StrategyFamily;
+    /** 市场宽度状态，仅用于归因文案；不参与共振判定与任何交易决策 */
+    regimeState?: MarketRegime['state'];
   },
 ): StrategyBoard {
   const bucketSize = Math.max(1, opts?.bucketSize ?? STRATEGY_BUCKET_SIZE);
@@ -281,5 +287,10 @@ export function aggregateByStrategy(
     resonance: resonance.slice(0, resonanceLimit),
     truncated,
     pseudoResonanceDropped,
+    resonanceAttribution: describeResonanceAttribution(
+      input,
+      resonance.length,
+      opts?.regimeState,
+    ),
   };
 }

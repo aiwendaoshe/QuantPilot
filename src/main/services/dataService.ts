@@ -36,6 +36,7 @@ import type {
   SectorMemberRow,
   WatchlistRow,
   WatchUpsert,
+  ScreenResult,
 } from '@shared/types/ipc';
 import { IPC_EVENT } from '@shared/constants/channels';
 import { ADJUST_BIAS_KEY, resolveAdjustBias } from './adjustBias';
@@ -705,12 +706,12 @@ export const dataService = {
     setMeta(SCREEN_CACHE_META_KEY, JSON.stringify(entry));
   },
 
-  readScreenCache(): {
-    key: string;
-    signals: Signal[];
-    computedAt: string;
-    dataDate: string | null;
-  } | null {
+  /**
+   * v0.9.68：整条还原缓存，不再只返回 4 个基础字段。
+   * ★ 旧实现把 buckets/resonance/marketRegime 全部丢掉 —— 冷启动命中磁盘缓存后
+   *   仪表盘 8 个 Tab 会退化成空榜、共振池变空白。这是「能力建好≠用上」的典型静默事故。
+   */
+  readScreenCache(): ScreenResult | null {
     try {
       const raw = getMeta(SCREEN_CACHE_META_KEY);
       if (!raw) return null;
@@ -723,11 +724,15 @@ export const dataService = {
         log.warn('[dataService] meta.screenCache 结构异常，按无缓存处理');
         return null;
       }
+      // v0.9.68：整条回填，缺字段一律按「老缓存」处理为空，不伪造 board 数据。
+      const cached = o as unknown as ScreenResult;
       return {
+        ...cached,
         key: o.key,
         signals: o.signals as Signal[],
         computedAt: o.computedAt,
         dataDate: typeof o.dataDate === 'string' ? o.dataDate : null,
+        cached: false,
       };
     } catch (e) {
       log.warn(`[dataService] meta.screenCache 读取失败：${String(e)}`);
@@ -1592,6 +1597,23 @@ export const dataService = {
       );
     }
     return out;
+  },
+
+  /**
+   * 宽基指数收盘序列（v0.9.68，顶层择时门禁用）。
+   * 严格 date <= asOf；缺数据返回空数组，由消费侧 fail-closed，不猜点位。
+   */
+  indexCloses(indexCode: string, asOf?: string): Array<{ date: string; close: number }> {
+    const d = getDb();
+    const rows = asOf
+      ? d.prepare(
+        'SELECT date, close FROM index_daily WHERE index_code=? AND date<=? ORDER BY date ASC',
+      ).all(indexCode, asOf)
+      : d.prepare(
+        'SELECT date, close FROM index_daily WHERE index_code=? ORDER BY date ASC',
+      ).all(indexCode);
+    return (rows as Array<{ date: string; close: number }>)
+      .filter((r) => r && typeof r.date === 'string' && Number.isFinite(r.close));
   },
 
   /** 财报覆盖度（UI 如实展示「够不够判」，避免把「没数据」读成「没问题」） */

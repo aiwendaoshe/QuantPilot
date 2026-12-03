@@ -19,7 +19,13 @@ import type { TrendGuard } from './sectorTrendGuard';
  *
  * ★ v0.9.62 修复4（实验）：可注入 setTrendGuard() 叠加「个股 MA60 + 行业等权净值 MA20」择时门禁。
  *   未注入时行为与旧版逐字一致；注入后不通过只 return null（留在备选池，不删名单）。
+ *
+ * ★ v0.9.68 顶层择时门禁（任务书）：沪深300 收盘站上 MA20 才允许买入。
+ *   ★ 默认 **fail-closed**（未注入指数数据 = 不知道 = 不放行，输出空仓），
+ *     绝不因为「拿不到指数」就静默退回旧行为。注入 setIndexGate() 才生效。
  */
+export type QualityIndexGate = (date: string) => boolean | null;
+
 export class QualityGrowth extends StrategyBase {
   readonly id = 'qualityGrowth' as const;
   protected readonly defaultEnabled: boolean = false;
@@ -27,7 +33,7 @@ export class QualityGrowth extends StrategyBase {
     id: 'qualityGrowth',
     name: '质量成长(实验)',
     type: 'trend',
-    description: '实验策略（默认禁用）：四层组合——PIT基础过滤/行业中性化/低波高动量剔除/TopN等权。须注入调仓名单。',
+    description: '实验策略（默认禁用）：顶层沪深300站上MA20门禁 + 个股MA60 + 四层组合（PIT过滤/行业中性/低波高动量剔除/TopN等权）。须注入调仓名单与指数门禁，缺数据即空仓。',
     defaultParams: {
       topN: 30,
       rebalanceDays: 20,
@@ -53,6 +59,17 @@ export class QualityGrowth extends StrategyBase {
    */
   private guard: TrendGuard | null = null;
 
+  /**
+   * v0.9.68 顶层宽基门禁：默认 () => null（数据未知 = 空仓）。
+   * 只有调用方显式注入真实沪深300序列绑定的门禁，策略才可能出信号。
+   */
+  private indexGate: QualityIndexGate = () => null;
+
+  /** 注入宽基指数门禁；传 null 恢复 fail-closed（永不放行） */
+  setIndexGate(gate: QualityIndexGate | null): void {
+    this.indexGate = gate ?? (() => null);
+  }
+
   /** 注入组合层算好的调仓名单（date -> code -> 合成得分） */
   setSchedule(s: Map<string, Map<string, number>>): void {
     this.schedule = s;
@@ -74,6 +91,11 @@ export class QualityGrowth extends StrategyBase {
     const composite = dayMap?.get(meta.code);
     if (composite === undefined) return null;
 
+    // ★ 顶层宽基门禁（v0.9.68）：null / false 一律空仓，且优先于个股门禁。
+    //   判定只用截至 last.date 的沪深300收盘，不含未来数据。
+    const indexOk = this.indexGate(last.date);
+    if (indexOk !== true) return null;
+
     // ★ 量价门禁：仅注入 guard 后生效，未注入时这段完全跳过（旧行为逐字不变）
     const guard = this.guard;
     if (guard) {
@@ -87,7 +109,9 @@ export class QualityGrowth extends StrategyBase {
 
     const breakdown = computeBreakdown(bars, { patternBonus: 5 });
     const score = Math.min(100, weightedScore(breakdown) * 0.5 + composite * 100 * 0.5);
-    const extra: Record<string, number | string> = { composite: +composite.toFixed(4), pitAligned: 1 };
+    const extra: Record<string, number | string> = {
+      composite: +composite.toFixed(4), pitAligned: 1, indexGate: 1,
+    };
     if (guard) {
       extra.priceGate = 1; // 两道门禁都通过才走到这里，1 = 放行（审计用）
       extra.industryGate = 1;

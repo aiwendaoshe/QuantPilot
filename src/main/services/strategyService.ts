@@ -94,6 +94,8 @@ interface ScreenCacheEntry {
   resonance?: ScreenResult['resonance'];
   /** v0.9.66：剔除的伪共振条数；缓存命中时一并还原，否则透明度字段消失 */
   pseudoResonanceDropped?: ScreenResult['pseudoResonanceDropped'];
+  /** v0.9.68：宏观归因；缓存命中时一并还原，否则 0 条共振又变回空白 */
+  resonanceAttribution?: ScreenResult['resonanceAttribution'];
   marketRegime?: ScreenResult['marketRegime'];
 }
 
@@ -158,9 +160,10 @@ function screenKeyOf(
         // v0.9.59：打分层换代必须换 key。旧缓存里没有 familyScore，
         // 命中后会退化成「按旧总分排序 + 单视图」，等于安静地回到改造前。
         // v0.9.61：再升一代 —— 旧缓存没有 strategyScore/buckets，命中后 Tab 会全空。
-        // v0.9.66：共振口径从「≥2策略」改为「≥2因子组」，旧缓存里的伪共振必须整代失效，
-        // 否则改了判定逻辑却继续展示老结果（回测诚实性铁律④：能力建好≠用上）。
-        `strategy-score-v2:${familySplit ? 'split' : 'flat'}:${board}`,
+        // v0.9.66：共振口径从「≥2策略」改为「≥2因子组」，旧缓存里的伪共振必须整代失效。
+        // v0.9.68：新增「宏观归因」字段 + B/C 组买卖规则重构，旧缓存没有归因、
+        // 且信号口径已变 → 整代失效，强制下次选股重算（铁律④：能力建好≠用上）。
+        `strategy-score-v3:${familySplit ? 'split' : 'flat'}:${board}`,
         enabled.join('|'),
       ].join('\x1f'),
     )
@@ -172,9 +175,11 @@ function screenKeyOf(
 function screenCacheHit(key: string): ScreenCacheEntry | null {
   if (screenCache && screenCache.key === key) return screenCache;
   const persisted = dataService.readScreenCache();
-  if (persisted && persisted.key === key) {
-    screenCache = persisted;
-    return persisted;
+  if (persisted && persisted.key === key && persisted.computedAt) {
+    // ScreenResult.computedAt 可为 null；能落到缓存里的必然是字符串，收窄后再入内存缓存。
+    const entry: ScreenCacheEntry = { ...persisted, computedAt: persisted.computedAt };
+    screenCache = entry;
+    return entry;
   }
   return null;
 }
@@ -372,6 +377,7 @@ export const strategyService = {
         buckets: hit.buckets,
         resonance: hit.resonance,
         pseudoResonanceDropped: hit.pseudoResonanceDropped,
+        resonanceAttribution: hit.resonanceAttribution,
         marketRegime: hit.marketRegime,
       };
     }
@@ -388,7 +394,10 @@ export const strategyService = {
     financialExcluded = 0,
     familyTotals?: Record<'trend' | 'reversal', number>,
     activeFamilies?: Array<'trend' | 'reversal'>,
-    boardPayload?: Pick<ScreenResult, 'buckets' | 'resonance' | 'marketRegime' | 'pseudoResonanceDropped'>,
+    boardPayload?: Pick<
+      ScreenResult,
+      'buckets' | 'resonance' | 'marketRegime' | 'pseudoResonanceDropped' | 'resonanceAttribution'
+    >,
   ): ScreenResult => {
     const entry: ScreenCacheEntry = {
       key, signals, computedAt: new Date().toISOString(), dataDate, filteredCount,
@@ -446,6 +455,7 @@ export const strategyService = {
         buckets: res.buckets,
         resonance: res.resonance,
         pseudoResonanceDropped: res.pseudoResonanceDropped,
+        resonanceAttribution: res.resonanceAttribution,
         marketRegime: res.marketRegime,
       },
     );
@@ -541,6 +551,7 @@ export const strategyService = {
         const sb = aggregateByStrategy(signals, {
           strategyOrder: enabledIds,
           familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+          regimeState: regime?.state,
         });
         log.info(
           `[strategyService] 选股(主进程) 完成：${sb.buckets.length} 个策略桶，`
@@ -555,7 +566,13 @@ export const strategyService = {
           fallbackFinExcluded,
           undefined,
           activeFamilies,
-          { buckets: sb.buckets, resonance: sb.resonance, marketRegime: regime },
+          {
+            buckets: sb.buckets,
+            resonance: sb.resonance,
+            pseudoResonanceDropped: sb.pseudoResonanceDropped,
+            resonanceAttribution: sb.resonanceAttribution,
+            marketRegime: regime,
+          },
         );
       }
       const agg = aggregateByFamily(signals, topN);

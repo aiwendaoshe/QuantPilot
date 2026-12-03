@@ -80,6 +80,8 @@ const rankScores = table.scores;
 // ------------------------------------------- 4) 打分覆盖率 + 顺序探针（按调仓日）
 const probeStrategy = new B.QualityGrowth();
 probeStrategy.setSchedule(combo.schedule);
+// v0.9.68：本脚本验证排序层经济性，顶层指数门禁由独立专项覆盖 → 此处显式放行，保持唯一变量。
+probeStrategy.setIndexGate(() => true);
 const coverage = [];
 for (const [d, dayMap] of combo.schedule) {
   if (d < VALID_FROM || d > VALID_TO) continue;
@@ -125,6 +127,7 @@ const RANGE = { startDate: VALID_FROM, endDate: VALID_TO };
 const run = (opts, scores) => {
   const qg = new B.QualityGrowth();
   qg.setSchedule(combo.schedule);
+  qg.setIndexGate(() => true);
   const t = Date.now();
   const r = B.runBacktest(qg, pool, scores ? { ...opts, rankScores: scores } : opts, RANGE);
   return { r, ms: Date.now() - t };

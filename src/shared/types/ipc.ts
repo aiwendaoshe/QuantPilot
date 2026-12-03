@@ -3,6 +3,8 @@ import type { Signal, StrategyFamily } from './signal';
 import type { FactorGroup } from '../constants/strategyGroups';
 import type { RotationResult } from '../../../strategy/rotationAnalysis';
 export type { RotationResult } from '../../../strategy/rotationAnalysis';
+import type { ResonanceAttribution } from '../../../strategy/resonanceAttribution';
+export type { ResonanceAttribution } from '../../../strategy/resonanceAttribution';
 import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
@@ -231,6 +233,8 @@ export interface ScreenResult {
   resonance?: ResonanceEntry[];
   /** v0.9.66：被剔除的同源伪共振条数（命中策略全落同一因子组）；如实展示，不藏 */
   pseudoResonanceDropped?: number;
+  /** v0.9.68：当日共振池宏观归因（0 条也要有解释，不是空白） */
+  resonanceAttribution?: ResonanceAttribution;
   /** v0.9.61：本次选股池的等权市场宽度（样本不足时 null，不猜状态） */
   marketRegime?: MarketRegime | null;
 }

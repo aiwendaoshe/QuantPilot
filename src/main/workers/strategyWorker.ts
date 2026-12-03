@@ -15,7 +15,12 @@ import { annotateFamily, familyOfType } from '../../../strategy/familyScore';
 // v0.9.61：策略专属分（每个策略自己的维度）+ 市场宽度状态（等权横截面，不预测）
 import { annotateStrategyScore } from '../../../strategy/strategyScore';
 import { buildMarketRegime, breadthSampleOf } from '../../../strategy/marketRegime';
-import type { StrategyBoardBucket, ResonanceEntry, MarketRegime } from '../../../src/shared/types/ipc';
+import type {
+  StrategyBoardBucket,
+  ResonanceEntry,
+  ResonanceAttribution,
+  MarketRegime,
+} from '../../../src/shared/types/ipc';
 import { isRiskName, resolveDelistWindowOfBars } from '../../../strategy/delistGuard';
 import { indexFinancial, verdictOfIndexed } from '../../../strategy/financialGuard';
 import { computeLimitUpPool, finalizeLimitUpPool, limitUpStreak } from '../../../strategy/limitup';
@@ -99,6 +104,8 @@ function handleScreener(
   resonance?: ResonanceEntry[];
   /** v0.9.66：被剔除的同源伪共振条数 */
   pseudoResonanceDropped?: number;
+  /** v0.9.68：当日共振池宏观归因 */
+  resonanceAttribution?: ResonanceAttribution;
   marketRegime?: MarketRegime | null;
 } {
   const strategies = allStrategies();
@@ -253,20 +260,23 @@ function handleScreener(
       };
     }
     if (board === 'strategy') {
+      const regime = buildMarketRegime(breadth);
       const sb = aggregateByStrategy(signals, {
         strategyOrder: enabledIds,
         familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+        regimeState: regime?.state,
       });
       return {
         signals: sb.buckets.flatMap((b) => b.signals),
         buckets: sb.buckets,
         resonance: sb.resonance,
         pseudoResonanceDropped: sb.pseudoResonanceDropped,
+        resonanceAttribution: sb.resonanceAttribution,
         filteredCount: filtered.size,
         financialUnknown,
         financialExcluded,
         activeFamilies,
-        marketRegime: buildMarketRegime(breadth),
+        marketRegime: regime,
       };
     }
     const agg = aggregateByFamily(signals, req.topN);
@@ -325,20 +335,23 @@ function handleScreener(
     };
   }
   if (board === 'strategy') {
+    const regime = buildMarketRegime(breadth);
     const sb = aggregateByStrategy(signals, {
       strategyOrder: enabledIds,
       familyOf: (id) => familyOfType(typeOf.get(id) ?? 'trend'),
+      regimeState: regime?.state,
     });
     return {
       signals: sb.buckets.flatMap((b) => b.signals),
       buckets: sb.buckets,
       resonance: sb.resonance,
       pseudoResonanceDropped: sb.pseudoResonanceDropped,
+      resonanceAttribution: sb.resonanceAttribution,
       filteredCount,
       financialUnknown,
       financialExcluded,
       activeFamilies,
-      marketRegime: buildMarketRegime(breadth),
+      marketRegime: regime,
     };
   }
   const agg = aggregateByFamily(signals, req.topN);
@@ -736,6 +749,9 @@ function handle(req: WorkerRequest): WorkerResponse {
           activeFamilies: out.activeFamilies,
           buckets: out.buckets,
           resonance: out.resonance,
+          // v0.9.66/68：这两个字段过去在这里被漏传 → 前端「剔除伪共振数」恒 0、归因缺失。
+          pseudoResonanceDropped: out.pseudoResonanceDropped,
+          resonanceAttribution: out.resonanceAttribution,
           marketRegime: out.marketRegime,
         };
       }
