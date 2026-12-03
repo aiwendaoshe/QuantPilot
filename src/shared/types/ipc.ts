@@ -21,7 +21,11 @@ import type {
   ExtSyncResult,
   DecisionExportKind,
 } from './decision';
-import type { SchedulerConfig } from './scheduler';
+import type {
+  SchedulerConfig,
+  FeishuPushResult,
+  SchedulerRunNowResult,
+} from './scheduler';
 import type { ReadinessReport, RunKind, RunLogRow } from './audit';
 import type {
   BrokerFillRow,
@@ -831,6 +835,10 @@ export interface IpcRequestMap {
   'ranking:resonance': { force?: boolean; topN?: number; asOf?: string };
   'scheduler:get': void;
   'scheduler:set': { config: SchedulerConfig };
+  /** v0.9.65 飞书连通性自检：只发一条测试消息，不跑选股 */
+  'scheduler:testPush': void;
+  /** v0.9.65 立即完整跑一次定时链路（选股 + 通知 + 飞书） */
+  'scheduler:runNow': void;
   'app:info': void;
   /** v0.9.52：请求主进程弹出独立模态关于窗（不跳路由，点确定不关主窗） */
   'app:about': void;
@@ -1203,6 +1211,8 @@ export interface IpcResponseMap {
   'ranking:resonance': ResonanceRankResult;
   'scheduler:get': SchedulerConfig;
   'scheduler:set': { ok: boolean };
+  'scheduler:testPush': FeishuPushResult;
+  'scheduler:runNow': SchedulerRunNowResult;
   'app:info': AppInfo;
   'app:about': void;
   'app:guide': void;

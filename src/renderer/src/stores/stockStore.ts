@@ -8,7 +8,11 @@ import type {
 import type { StrategyMeta, StrategyConfig } from '@shared/types/strategy';
 import type { StockDetail } from '@shared/types/stock';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from '@shared/types/backtest';
-import type { SchedulerConfig } from '@shared/types/scheduler';
+import type {
+  SchedulerConfig,
+  FeishuPushResult,
+  SchedulerRunNowResult,
+} from '@shared/types/scheduler';
 import type {
   Capability,
   DbStatus,
@@ -537,6 +541,22 @@ export const useStockStore = defineStore('stock', {
       const payload = plainify(config);
       await quantApi().invoke('scheduler:set', { config: payload });
       this.scheduler = payload;
+    },
+
+    /**
+     * v0.9.65 飞书连通性自检：只发一条测试消息，不跑选股、不写台账。
+     * 返回结构化结果（HTTP 状态 + 飞书业务码），绝不把「HTTP 200 但 code!=0」当成功。
+     */
+    async testFeishuPush(): Promise<FeishuPushResult> {
+      return quantApi().invoke(IPC.SCHEDULER_TEST_PUSH);
+    },
+
+    /**
+     * v0.9.65 立即完整跑一次定时链路：选股 + 桌面通知 + 飞书推送。
+     * 与旧的「立即选股一次」不同 —— 那个只跑选股，不经过 schedulerService，因此不推送。
+     */
+    async runSchedulerNow(): Promise<SchedulerRunNowResult> {
+      return quantApi().invoke(IPC.SCHEDULER_RUN_NOW);
     },
   },
 });

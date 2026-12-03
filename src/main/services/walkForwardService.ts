@@ -2,6 +2,7 @@ import log from 'electron-log';
 import { computeService } from './computeService';
 import { dataService } from './dataService';
 import { buildStrategies } from './strategyService';
+import { saveSnapshot, loadSnapshot, snapshotMeta, clearSnapshot } from './healthSnapshotStore';
 import { runWalkForward } from '../../../strategy/walkForward';
 import { loadBacktestPoolAt, openPoolDb } from '../../../strategy/dbPool';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
@@ -78,6 +79,8 @@ async function run(req: {
     if (cache?.key === key) return cache.result;
     const result = await compute(req.strategyId, req.config);
     cache = { key, result };
+    // v0.9.65：结论持久化（带数据版本），重启后健康度总览仍能读到
+    saveSnapshot('walkForward', result);
     // v0.9.39：样本外检验同样留痕（配置 + 数据版本 + 窗口结论摘要）
     const st = dataService.getStatus();
     persistRunLog(
@@ -107,19 +110,27 @@ async function run(req: {
 }
 
 /**
- * v0.9.27 策略健康度总览专用：只读最近一次缓存，绝不触发重算。
- * 单次检验约一分钟，总览页打开时静默重跑会卡界面；没跑过返回 null，
- * 由总览页标「未评估」并引导用户去样本外检验页。结果自带 strategyId/strategyName，
- * 总览页会如实显示「这是针对哪个策略的检验」，不冒充全策略结论。
+ * v0.9.27 策略健康度总览专用：只读最近一次结论，绝不触发重算。
+ * v0.9.65：内存优先；内存为空时从盘上恢复「上次运行」的结论，数据版本不一致则判 stale、返回 null。
  */
 function peek(): WalkForwardResult | null {
-  return cache ? cache.result : null;
+  if (cache) return cache.result;
+  const s = loadSnapshot<WalkForwardResult>('walkForward');
+  return s && !s.stale ? s.result : null;
+}
+
+/** v0.9.65：供总览页展示来源/时刻/过期状态，不参与判定 */
+function peekMeta() {
+  return snapshotMeta('walkForward', cache !== null);
 }
 
 export const walkForwardService = {
   run,
   peek,
+  peekMeta,
   clearCache(): void {
     cache = null;
+    clearSnapshot('walkForward');
+    log.info('[walkForward] 缓存与盘上快照已显式作废（数据/口径变动，需重跑检验）');
   },
 };

@@ -11,6 +11,7 @@ import { resonanceService } from '../services/resonanceService';
 import { walkForwardService } from '../services/walkForwardService';
 import { paramRobustnessService } from '../services/paramRobustnessService';
 import { strategyHealthService } from '../services/strategyHealthService';
+import { clearAllSnapshots } from '../services/healthSnapshotStore';
 import { signalJournalService } from '../services/signalJournalService';
 import { entryCheckService } from '../services/entryCheckService';
 import { orderService } from '../services/orderService';
@@ -51,14 +52,18 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   'strategy:list': () => strategyService.listStrategies(),
   'strategy:configGet': () => strategyService.getConfig(),
   // 改过策略配置/预设 → 选股输入变了，缓存指纹会变；这里顺手显式失效，双保险（保险项 2 是防「改了参数但指纹没变」）
+  // v0.9.65：同时清空三个诊断工具的盘上快照。这些结论是「旧参数下」算出来的，
+  // 而 dataVersion() 只认行情数据、不认策略配置，不清就会在重启后被当成有效证据恢复。
   'strategy:configSave': (_e, req) => {
     const r = strategyService.saveConfig(req);
     strategyService.invalidateScreenCache('strategy:configSave');
+    clearAllSnapshots();
     return r;
   },
   'strategy:applyPreset': (_e, req) => {
     const r = strategyService.applyPreset(req);
     strategyService.invalidateScreenCache('strategy:applyPreset');
+    clearAllSnapshots();
     return r;
   },
   'strategy:listPresets': () => strategyService.listPresets(),
@@ -98,6 +103,10 @@ const handlers: { [C in IpcChannel]: Handler<C> } = {
   [IPC.RANKING_RESONANCE]: (_e, req) => resonanceService.get(req),
   'scheduler:get': () => schedulerService.getConfig(),
   'scheduler:set': (_e, req) => schedulerService.setConfig(req.config),
+  /** v0.9.65 飞书连通性自检：只发一条测试消息，不跑选股、不写台账 */
+  [IPC.SCHEDULER_TEST_PUSH]: () => schedulerService.testPush(),
+  /** v0.9.65 立即完整跑一次定时链路（选股 + 通知 + 飞书），不必等到触发时刻 */
+  [IPC.SCHEDULER_RUN_NOW]: () => schedulerService.runNow(),
   'app:info': () => getAppInfo(),
   // v0.9.52：渲染层按钮 → 主进程弹独立模态关于窗；用 sender 反查主窗作 parent，
   // 保证「确定」只关关于窗，绝不误关主窗（修复 RouterLink 跳转 + window.close() 关主窗的老 bug）。

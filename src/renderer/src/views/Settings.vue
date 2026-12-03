@@ -10,7 +10,11 @@ import type {
   PythonDetectResult,
 } from '@shared/types/ipc';
 import type { FinancialCoverage, FinancialPullResult } from '@shared/types/financial';
-import type { SchedulerConfig } from '@shared/types/scheduler';
+import type {
+  SchedulerConfig,
+  FeishuPushResult,
+  SchedulerRunNowResult,
+} from '@shared/types/scheduler';
 import { DEFAULT_SCHEDULER } from '@shared/types/scheduler';
 import type { DisplayZoomState } from '@shared/types/display';
 
@@ -19,6 +23,14 @@ const store = useStockStore();
 const draft = reactive<SchedulerConfig>({ ...DEFAULT_SCHEDULER });
 const saved = ref(false);
 const running = ref(false);
+
+/* ---------------- v0.9.65 飞书推送自检 / 立即运行定时链路 ---------------- */
+/** 测试推送进行中 / 结构化结果 */
+const pushTesting = ref(false);
+const pushResult = ref<FeishuPushResult | null>(null);
+/** 完整运行（选股 + 通知 + 飞书）进行中 / 结构化结果 */
+const runningFull = ref(false);
+const runNowResult = ref<SchedulerRunNowResult | null>(null);
 
 /**
  * 设置页左侧边栏（顶部导航「设置」→ 页内三页）。
@@ -223,6 +235,10 @@ async function save(): Promise<void> {
   setTimeout(() => (saved.value = false), 2000);
 }
 
+/**
+ * 「立即选股一次」：只跑选股刷新界面，**不经过 schedulerService、不推送飞书**。
+ * 保留但明确标注，避免主子误以为点了它就应该收到飞书消息（这正是 v0.9.64 的困惑源）。
+ */
 async function runNow(): Promise<void> {
   running.value = true;
   try {
@@ -231,6 +247,47 @@ async function runNow(): Promise<void> {
     running.value = false;
   }
 }
+
+/** v0.9.65：只测飞书 Webhook 连通性与业务码，不跑选股、不写台账、不发桌面通知 */
+async function testFeishuPush(): Promise<void> {
+  pushTesting.value = true;
+  pushResult.value = null;
+  try {
+    pushResult.value = await store.testFeishuPush();
+  } catch (e) {
+    pushResult.value = {
+      ok: false,
+      httpStatus: null,
+      code: null,
+      msg: null,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  } finally {
+    pushTesting.value = false;
+  }
+}
+
+/** v0.9.65：立即完整跑一次定时链路（选股 + 桌面通知 + 飞书），不必等到 15:30 */
+async function runSchedulerNow(): Promise<void> {
+  runningFull.value = true;
+  runNowResult.value = null;
+  try {
+    runNowResult.value = await store.runSchedulerNow();
+  } catch (e) {
+    runNowResult.value = {
+      ok: false,
+      summary: null,
+      push: null,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  } finally {
+    runningFull.value = false;
+  }
+}
+
+/** 结果卡颜色：成功绿 / 失败红，绝不含糊 */
+const okCls = (ok: boolean): string =>
+  ok ? 'border-emerald-500/40 bg-emerald-500/5 text-emerald-300' : 'border-red-500/40 bg-red-500/5 text-red-300';
 </script>
 
 <template>
@@ -325,7 +382,8 @@ async function runNow(): Promise<void> {
             <span class="text-[11px] text-gray-600">留空则不推送飞书。可在飞书群「设置-群机器人-自定义」获取。</span>
           </label>
 
-          <div class="flex items-center gap-3 pt-2">
+          <!-- v0.9.65：三个入口刻意分开，避免把「只选股」误当成「定时推送」 -->
+          <div class="flex flex-wrap items-center gap-3 pt-2">
             <button
               @click="save"
               class="px-4 py-1.5 rounded-lg bg-accent text-black text-sm font-medium hover:opacity-90"
@@ -333,12 +391,81 @@ async function runNow(): Promise<void> {
               {{ saved ? '已保存 ✓' : '保存设置' }}
             </button>
             <button
+              @click="testFeishuPush"
+              :disabled="pushTesting"
+              class="px-4 py-1.5 rounded-lg border border-sky-500/40 text-sm text-sky-300 hover:bg-sky-500/10 disabled:opacity-50"
+            >
+              {{ pushTesting ? '测试中…' : '测试飞书推送' }}
+            </button>
+            <button
+              @click="runSchedulerNow"
+              :disabled="runningFull"
+              class="px-4 py-1.5 rounded-lg border border-accent/40 text-sm text-accent hover:bg-accent/10 disabled:opacity-50"
+            >
+              {{ runningFull ? '运行中…' : '立即运行一次并推送' }}
+            </button>
+            <button
               @click="runNow"
               :disabled="running"
-              class="px-4 py-1.5 rounded-lg border border-edge text-sm text-gray-300 disabled:opacity-50"
+              class="px-4 py-1.5 rounded-lg border border-edge text-sm text-gray-400 hover:text-gray-200 disabled:opacity-50"
+              title="只刷新选股结果，不发桌面通知、不推飞书"
             >
-              {{ running ? '选股中…' : '立即选股一次' }}
+              {{ running ? '选股中…' : '仅选股（不推送）' }}
             </button>
+          </div>
+
+          <!-- v0.9.65：飞书测试结构化结果。飞书业务失败也返回 HTTP 200，故必须显示 code -->
+          <div
+            v-if="pushResult"
+            class="rounded-lg border px-3 py-2.5 text-[11px] leading-relaxed"
+            :class="okCls(pushResult.ok)"
+          >
+            <div class="font-medium text-sm">
+              {{ pushResult.ok ? '✓ 飞书推送成功' : '✗ 飞书推送失败' }}
+            </div>
+            <div class="mt-1 grid grid-cols-2 gap-x-4 gap-y-0.5 text-gray-400">
+              <span>HTTP 状态：<b class="text-gray-200">{{ pushResult.httpStatus ?? '无响应' }}</b></span>
+              <span>飞书业务码：<b class="text-gray-200">{{ pushResult.code ?? '未返回' }}</b></span>
+              <span class="col-span-2 break-all">返回消息：<b class="text-gray-200">{{ pushResult.msg ?? '—' }}</b></span>
+              <span v-if="pushResult.error" class="col-span-2 break-all">错误：<b class="text-red-300">{{ pushResult.error }}</b></span>
+            </div>
+            <div v-if="!pushResult.ok" class="mt-1 text-gray-500">
+              请检查：Webhook 是否填对并已保存、机器人关键词/签名/IP 白名单是否放行、本机能否访问 open.feishu.cn。
+            </div>
+          </div>
+
+          <!-- v0.9.65：立即完整运行的结构化结果 -->
+          <div
+            v-if="runNowResult"
+            class="rounded-lg border px-3 py-2.5 text-[11px] leading-relaxed"
+            :class="okCls(runNowResult.ok)"
+          >
+            <div class="font-medium text-sm">
+              {{ runNowResult.ok ? '✓ 定时链路已完整运行一次' : '✗ 运行失败' }}
+            </div>
+            <div v-if="runNowResult.error" class="mt-1 text-red-300 break-all">{{ runNowResult.error }}</div>
+            <div v-if="runNowResult.push" class="mt-1 text-gray-400">
+              飞书推送：
+              <b :class="runNowResult.push.ok ? 'text-emerald-300' : 'text-red-300'">
+                {{ runNowResult.push.ok ? '成功' : '失败' }}
+              </b>
+              · HTTP {{ runNowResult.push.httpStatus ?? '—' }} · code {{ runNowResult.push.code ?? '—' }}
+              <span v-if="runNowResult.push.error" class="text-red-300">· {{ runNowResult.push.error }}</span>
+              <span v-if="!draft.feishuWebhook" class="text-amber-300/90">（未配置 Webhook，故未推送）</span>
+            </div>
+            <pre v-if="runNowResult.summary" class="mt-1.5 whitespace-pre-wrap font-sans text-gray-300 bg-panel/60 border border-edge rounded p-2 max-h-40 overflow-auto">{{ runNowResult.summary }}</pre>
+            <div v-else-if="runNowResult.ok" class="mt-1 text-gray-500">本次选股无信号，未生成摘要。</div>
+          </div>
+
+          <!-- v0.9.65：把「为什么开了却不推送」讲清楚，不再让用户猜 -->
+          <div class="text-[11px] leading-relaxed text-gray-500 bg-panel border border-edge rounded-lg px-3 py-2">
+            <b class="text-gray-300">定时触发口径：</b>
+            软件启动时会立刻检查一次；到达设定时刻（{{ draft.hour }}:{{ String(draft.minute).padStart(2, '0') }}）或
+            <b class="text-gray-300">当天已过点且当日尚未跑过</b>时触发「过点补跑」，同一天只跑一次。
+            <span class="text-amber-300/90">当前时间若早于触发时刻，不会立刻推送</span> —— 想马上验证请点上面的
+            「测试飞书推送」或「立即运行一次并推送」。定时调度在主进程，应用需保持运行（最小化到托盘亦可）。
+            <br />飞书自定义机器人即使关键词/签名/IP 白名单校验失败也返回 HTTP 200，仅 body.code 非 0；
+            本版本已解析业务码并如实显示，不再静默吞掉。
           </div>
         </div>
 

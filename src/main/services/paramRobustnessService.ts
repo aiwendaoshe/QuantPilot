@@ -2,6 +2,7 @@ import log from 'electron-log';
 import { computeService } from './computeService';
 import { dataService } from './dataService';
 import { buildStrategies } from './strategyService';
+import { saveSnapshot, loadSnapshot, snapshotMeta, clearSnapshot } from './healthSnapshotStore';
 import { computeParamRobustness } from '../../../strategy/paramRobustness';
 import { loadBacktestPoolAt, openPoolDb } from '../../../strategy/dbPool';
 import { buildConfigSnapshot, dataVersionOf } from '../../../strategy/configSnapshot';
@@ -77,6 +78,8 @@ async function run(req: {
     if (cache?.key === key) return cache.result;
     const result = await compute(req.strategyId, req.config);
     cache = { key, result };
+    // v0.9.65：结论持久化（带数据版本），重启后健康度总览仍能读到
+    saveSnapshot('paramRobustness', result);
     // v0.9.39：稳健性网格同样留痕（哪套配置、哪批数据、结论档位）
     const st = dataService.getStatus();
     persistRunLog(
@@ -99,17 +102,27 @@ async function run(req: {
 }
 
 /**
- * v0.9.27 策略健康度总览专用：只读最近一次缓存，绝不触发重算（N×M 格回测耗时随格数线性增长）。
- * 没跑过返回 null，由总览页标「未评估」并引导用户去参数稳健性页。
+ * v0.9.27 策略健康度总览专用：只读最近一次结论，绝不触发重算。
+ * v0.9.65：内存优先；内存为空时从盘上恢复「上次运行」的结论，数据版本不一致则判 stale、返回 null。
  */
 function peek(): ParamRobustnessResult | null {
-  return cache ? cache.result : null;
+  if (cache) return cache.result;
+  const s = loadSnapshot<ParamRobustnessResult>('paramRobustness');
+  return s && !s.stale ? s.result : null;
+}
+
+/** v0.9.65：供总览页展示来源/时刻/过期状态，不参与判定 */
+function peekMeta() {
+  return snapshotMeta('paramRobustness', cache !== null);
 }
 
 export const paramRobustnessService = {
   run,
   peek,
+  peekMeta,
   clearCache(): void {
     cache = null;
+    clearSnapshot('paramRobustness');
+    log.info('[paramRobustness] 缓存与盘上快照已显式作废（数据/口径变动，需重扫网格）');
   },
 };

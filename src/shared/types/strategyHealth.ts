@@ -131,6 +131,16 @@ export interface ToolSnapshot {
   linkLabel: string;
 }
 
+/**
+ * v0.9.65：工具结论的来源与新鲜度（**纯展示，不参与任何判定**）。
+ * memory=本次运行内存命中 / disk=重启后从盘恢复 / none=无有效结论 / stale=数据已变、结论作废
+ */
+export interface ToolResultMeta {
+  source: 'memory' | 'disk' | 'none' | 'stale';
+  savedAt: string | null;
+  stale: boolean;
+}
+
 export interface StrategyHealthResult {
   /** 汇总生成时刻（ISO） */
   generatedAt: string;
@@ -141,6 +151,8 @@ export interface StrategyHealthResult {
     walkForward: ToolSnapshot;
     paramRobustness: ToolSnapshot;
   };
+  /** v0.9.65：三个工具结论的来源/时刻/过期状态，供 UI 明示「为什么是未评估」 */
+  toolMeta?: Partial<Record<'resonance' | 'walkForward' | 'paramRobustness', ToolResultMeta>>;
   overall: {
     verdict: HealthVerdict;
     verdictLabel: string;

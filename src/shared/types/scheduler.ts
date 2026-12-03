@@ -19,6 +19,27 @@ export interface SchedulerConfig {
   autoPaper: boolean;
 }
 
+/**
+ * v0.9.65：飞书推送结果。
+ * ★ 飞书业务失败（关键词/签名/IP 白名单）也返回 HTTP 200，只是 body.code != 0，
+ *   所以必须同时带回 httpStatus 与 code，否则「不推送」永远查不出来。
+ */
+export interface FeishuPushResult {
+  ok: boolean;
+  httpStatus: number | null;
+  code: number | null;
+  msg: string | null;
+  error: string | null;
+}
+
+/** v0.9.65：立即完整运行一次（选股 + 通知 + 飞书）的结果 */
+export interface SchedulerRunNowResult {
+  ok: boolean;
+  summary: string | null;
+  push: FeishuPushResult | null;
+  error?: string;
+}
+
 export const DEFAULT_SCHEDULER: SchedulerConfig = {
   enabled: false,
   hour: 15,

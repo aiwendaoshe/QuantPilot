@@ -7,6 +7,7 @@ import type {
   HealthVerdict,
   StrategyHealthResult,
   ToolSnapshot,
+  ToolResultMeta,
 } from '@shared/types/strategyHealth';
 
 const result = ref<StrategyHealthResult | null>(null);
@@ -17,7 +18,8 @@ async function refresh(): Promise<void> {
   loading.value = true;
   errorMsg.value = '';
   try {
-    // 纯读内存缓存，毫秒级；不会触发全市场扫描或重跑回测
+    // 纯读「最近一次结论」，毫秒级；不会触发全市场扫描或重跑回测。
+    // v0.9.65：结论已带持久化，重启后版本一致仍可恢复。
     result.value = await quantApi().invoke('health:strategy');
   } catch (e) {
     errorMsg.value = e instanceof Error ? e.message : String(e);
@@ -98,15 +100,34 @@ const generatedLabel = computed(() => {
   return Number.isNaN(d.getTime()) ? result.value.generatedAt : d.toLocaleString('zh-CN');
 });
 
-const toolCards = computed<{ key: string; title: string; snap: ToolSnapshot }[]>(() => {
+const toolCards = computed<{ key: string; title: string; snap: ToolSnapshot; meta?: ToolResultMeta }[]>(() => {
   if (!result.value) return [];
   const t = result.value.tools;
+  const m = result.value.toolMeta ?? {};
   return [
-    { key: 'resonance', title: '共振榜 · 当前技术状态', snap: t.resonance },
-    { key: 'walkForward', title: '样本外检验 · 历史超额', snap: t.walkForward },
-    { key: 'paramRobustness', title: '参数稳健性 · 过拟合诊断', snap: t.paramRobustness },
+    { key: 'resonance', title: '共振榜 · 当前技术状态', snap: t.resonance, meta: m.resonance },
+    { key: 'walkForward', title: '样本外检验 · 历史超额', snap: t.walkForward, meta: m.walkForward },
+    { key: 'paramRobustness', title: '参数稳健性 · 过拟合诊断', snap: t.paramRobustness, meta: m.paramRobustness },
   ];
 });
+
+function timeLabel(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString('zh-CN');
+}
+
+/** v0.9.65：把「为什么是未评估 / 这条结论从哪来」直接摆在卡片上，不再让用户猜 */
+function metaLabel(m?: ToolResultMeta): string {
+  if (!m) return '';
+  switch (m.source) {
+    case 'memory': return '来源：本次运行（内存）';
+    case 'disk': return `来源：上次运行（重启后恢复）· ${timeLabel(m.savedAt)}`;
+    case 'stale': return `上次结论已因数据更新作废（${timeLabel(m.savedAt)}），需到对应页面重跑`;
+    case 'none': return '尚未运行过对应工具';
+    default: return '';
+  }
+}
 </script>
 
 <template>
@@ -192,6 +213,14 @@ const toolCards = computed<{ key: string; title: string; snap: ToolSnapshot }[]>
             <span class="text-gray-400">灰=未评估</span>
           </div>
         </div>
+        <!-- v0.9.65：把「跑错页面不会更新」的歧义明写出来 -->
+        <div class="mb-3 text-[11px] leading-relaxed text-gray-500 bg-panel2 border border-edge rounded-lg px-3 py-2">
+          除「数据体检」实时读取外，另外三项只认<b class="text-gray-300">对应工具页</b>的最近一次结论：
+          历史超额认「样本外检验」页（<b class="text-gray-300">普通「回测」页不计入</b>）、
+          当前技术状态认「共振榜」页（<b class="text-gray-300">仪表盘「多策略共振池」不计入</b>）、
+          参数稳健性认「参数稳健性」页。结论已支持<b class="text-gray-300">重启后恢复</b>；
+          数据更新后旧结论会自动判为过期，需重跑。本页只读，不会替你重算。
+        </div>
         <div class="grid md:grid-cols-2 gap-3">
           <div
             v-for="d in result.dimensions"
@@ -242,7 +271,12 @@ const toolCards = computed<{ key: string; title: string; snap: ToolSnapshot }[]>
                 :class="c.snap.assessed ? 'border-emerald-500/30 text-emerald-300' : 'border-edge text-gray-500'"
               >{{ c.snap.assessed ? '已评估' : '未评估' }}</span>
             </div>
-            <div class="text-[11px] text-gray-500 mt-1.5">
+            <!-- v0.9.65：来源/时刻/过期，明示「为什么没更新」 -->
+            <div
+              class="text-[11px] mt-1.5"
+              :class="c.meta?.stale ? 'text-amber-300' : 'text-gray-500'"
+            >{{ metaLabel(c.meta) }}</div>
+            <div class="text-[11px] text-gray-500 mt-1">
               <template v-if="c.snap.strategyName">策略：{{ c.snap.strategyName }}</template>
               <template v-else>全市场扫描（无策略概念）</template>
               <template v-if="c.snap.startDate"> · {{ c.snap.startDate }} ~ {{ c.snap.endDate }}</template>
@@ -279,7 +313,8 @@ const toolCards = computed<{ key: string; title: string; snap: ToolSnapshot }[]>
           <div><span class="text-gray-500">选股池上限：</span><span class="text-gray-200">{{ result.dataCheck.poolLimit === 0 ? '全市场' : result.dataCheck.poolLimit + ' 只' }}</span></div>
         </div>
         <p class="text-[11px] text-gray-500 mt-3">
-          提示：本页只读三个工具的内存缓存。想更新结论，请到对应页面重新运行，再回来点「刷新汇总」。
+          提示：数据体检实时读取，所以每次刷新都会变；另三项读的是工具「最近一次结论」。
+          想更新结论，请到对应页面重新运行，再回来点「刷新汇总」。本页不会静默重算，也不拿过期结论充数。
         </p>
       </section>
 

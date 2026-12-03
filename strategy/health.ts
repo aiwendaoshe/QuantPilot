@@ -126,7 +126,7 @@ function buildAlpha(wf: WalkForwardResult | null): HealthDimension {
       assessed: false,
       summary: '尚未跑过样本外检验，无法判断历史上到底有没有真超额',
       evidence: [],
-      actionHint: '去「样本外检验」页跑一次滚动窗口 + 双基准对比',
+      actionHint: '去「样本外检验」页跑一次滚动窗口 + 双基准对比（普通「回测」页不计入本项）',
       link: '/walkforward',
       linkLabel: '去检验',
     };

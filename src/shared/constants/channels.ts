@@ -117,6 +117,10 @@ export const IPC = {
   RANKING_RESONANCE: 'ranking:resonance',
   SCHEDULER_GET: 'scheduler:get',
   SCHEDULER_SET: 'scheduler:set',
+  /** v0.9.65 飞书连通性自检：只发一条测试消息，不跑选股、不写台账 */
+  SCHEDULER_TEST_PUSH: 'scheduler:testPush',
+  /** v0.9.65 立即完整跑一次定时链路（选股 + 桌面通知 + 飞书），不必等到触发时刻 */
+  SCHEDULER_RUN_NOW: 'scheduler:runNow',
   SOURCE_CONFIG: 'data:sourceConfig',
   SET_SOURCE_PREFERENCE: 'data:setSourcePreference',
   SET_PULL_ENGINE: 'data:setPullEngine',
