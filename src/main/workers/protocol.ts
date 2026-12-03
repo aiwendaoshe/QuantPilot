@@ -264,6 +264,8 @@ export type WorkerResponse =
       /** v0.9.61：分策略榜单 + 共振池 + 市场宽度（前两项仅 board==='strategy'） */
       buckets?: StrategyBoardBucket[];
       resonance?: ResonanceEntry[];
+      /** v0.9.66：被剔除的同源伪共振条数 */
+      pseudoResonanceDropped?: number;
       marketRegime?: MarketRegime | null;
     }
   | { kind: 'backtest'; id: number; ok: true; result: BacktestResult }

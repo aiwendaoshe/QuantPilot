@@ -92,6 +92,8 @@ interface ScreenCacheEntry {
   /** v0.9.61：分策略桶 / 共振池 / 市场宽度；缓存命中时一并还原，否则 Tab 全空 */
   buckets?: ScreenResult['buckets'];
   resonance?: ScreenResult['resonance'];
+  /** v0.9.66：剔除的伪共振条数；缓存命中时一并还原，否则透明度字段消失 */
+  pseudoResonanceDropped?: ScreenResult['pseudoResonanceDropped'];
   marketRegime?: ScreenResult['marketRegime'];
 }
 
@@ -156,7 +158,9 @@ function screenKeyOf(
         // v0.9.59：打分层换代必须换 key。旧缓存里没有 familyScore，
         // 命中后会退化成「按旧总分排序 + 单视图」，等于安静地回到改造前。
         // v0.9.61：再升一代 —— 旧缓存没有 strategyScore/buckets，命中后 Tab 会全空。
-        `strategy-score-v1:${familySplit ? 'split' : 'flat'}:${board}`,
+        // v0.9.66：共振口径从「≥2策略」改为「≥2因子组」，旧缓存里的伪共振必须整代失效，
+        // 否则改了判定逻辑却继续展示老结果（回测诚实性铁律④：能力建好≠用上）。
+        `strategy-score-v2:${familySplit ? 'split' : 'flat'}:${board}`,
         enabled.join('|'),
       ].join('\x1f'),
     )
@@ -367,6 +371,7 @@ export const strategyService = {
         activeFamilies: hit.activeFamilies,
         buckets: hit.buckets,
         resonance: hit.resonance,
+        pseudoResonanceDropped: hit.pseudoResonanceDropped,
         marketRegime: hit.marketRegime,
       };
     }
@@ -383,7 +388,7 @@ export const strategyService = {
     financialExcluded = 0,
     familyTotals?: Record<'trend' | 'reversal', number>,
     activeFamilies?: Array<'trend' | 'reversal'>,
-    boardPayload?: Pick<ScreenResult, 'buckets' | 'resonance' | 'marketRegime'>,
+    boardPayload?: Pick<ScreenResult, 'buckets' | 'resonance' | 'marketRegime' | 'pseudoResonanceDropped'>,
   ): ScreenResult => {
     const entry: ScreenCacheEntry = {
       key, signals, computedAt: new Date().toISOString(), dataDate, filteredCount,
@@ -437,7 +442,12 @@ export const strategyService = {
       res.financialExcluded ?? 0,
       res.familyTotals,
       res.activeFamilies,
-      { buckets: res.buckets, resonance: res.resonance, marketRegime: res.marketRegime },
+      {
+        buckets: res.buckets,
+        resonance: res.resonance,
+        pseudoResonanceDropped: res.pseudoResonanceDropped,
+        marketRegime: res.marketRegime,
+      },
     );
   }
   if (res && !res.ok) log.warn('[strategyService] Worker 选股失败，回退主进程:', res.error);

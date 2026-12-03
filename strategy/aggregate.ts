@@ -5,6 +5,12 @@ import type {
   StrategyBoardBucket,
 } from '../src/shared/types/ipc';
 import { STRATEGY_LABELS } from '../src/shared/constants/strategies';
+import {
+  strategyGroupOf,
+  groupLabels,
+  dimensionCount,
+  type FactorGroup,
+} from '../src/shared/constants/strategyGroups';
 import { rankScoreOf } from './scoring';
 import { familyOfType, familyScoreOf } from './familyScore';
 import { strategyScoreOf } from './strategyScore';
@@ -134,6 +140,8 @@ export interface StrategyBoard {
   resonance: ResonanceEntry[];
   /** 各族/各策略被截断的合计（如实告诉用户「另有 N 只未展示」） */
   truncated: number;
+  /** v0.9.66：被剔除的同源伪共振条数（命中策略全落同一因子组），UI 如实展示 */
+  pseudoResonanceDropped?: number;
 }
 
 /**
@@ -203,7 +211,9 @@ export function aggregateByStrategy(
     });
   }
 
-  // ③ 共振池：同一 code|date 被 ≥2 个**不同**策略命中
+  // ③ 共振池（v0.9.66）：同一 code|date 被 ≥2 个**不同因子组**命中。
+  // ★ 去同源伪共振：A 组内 4 个策略（均线多头/趋势/海龟/放量）底层都是多头量价，
+  //   同时命中同一只票是必然、不是独立证据。维度数按「不同因子组」算，同组只算 1 维。
   interface Acc {
     best: Signal;
     hits: Map<StrategyId, ResonanceHit>;
@@ -214,11 +224,13 @@ export function aggregateByStrategy(
     const key = `${sig.code}|${sig.date}`;
     const cur = byCode.get(key);
     const family = sig.family ?? familyOfType(sig.type);
+    const group = strategyGroupOf(sig.strategyId);
     const hit: ResonanceHit = {
       strategyId: sig.strategyId,
       name: STRATEGY_LABELS[sig.strategyId] ?? String(sig.strategyId),
       score: strategyScoreOf(sig),
       family,
+      group,
     };
     if (!cur) {
       byCode.set(key, { best: sig, hits: new Map([[sig.strategyId, hit]]) });
@@ -230,10 +242,18 @@ export function aggregateByStrategy(
   }
 
   const resonance: ResonanceEntry[] = [];
+  let pseudoResonanceDropped = 0;
   for (const acc of byCode.values()) {
     const hits = Array.from(acc.hits.values());
-    if (hits.length < 2) continue;
-    // 排序看「命中策略数」优先，其次看代表信号的专属分（同分按代码稳定排序）
+    if (hits.length < 2) continue; // 连 2 个策略都没有，谈不上共振
+    const groups: FactorGroup[] = Array.from(new Set(hits.map((h) => h.group ?? strategyGroupOf(h.strategyId))));
+    const dimensions = dimensionCount(groups);
+    // ★ 核心门槛：只有 ≥2 个不同因子组才算真共振；全落在同组 = 伪共振，直接剔除。
+    if (dimensions < 2) {
+      pseudoResonanceDropped += 1;
+      continue;
+    }
+    // 排序看「共振维度数」优先（不是策略数），其次看代表信号的专属分（同分按代码稳定排序）
     hits.sort((a, b) => b.score - a.score || String(a.strategyId).localeCompare(String(b.strategyId)));
     resonance.push({
       code: acc.best.code,
@@ -243,14 +263,23 @@ export function aggregateByStrategy(
       strategies: hits,
       signal: acc.best,
       crossFamily: new Set(hits.map((h) => h.family)).size > 1,
+      factorGroups: groups,
+      dimensionLabels: groupLabels(groups),
+      dimensions,
     });
   }
   resonance.sort(
     (a, b) =>
-      b.strategies.length - a.strategies.length
+      (b.dimensions ?? b.strategies.length) - (a.dimensions ?? a.strategies.length)
+      || b.strategies.length - a.strategies.length
       || strategyScoreOf(b.signal) - strategyScoreOf(a.signal)
       || a.code.localeCompare(b.code),
   );
 
-  return { buckets, resonance: resonance.slice(0, resonanceLimit), truncated };
+  return {
+    buckets,
+    resonance: resonance.slice(0, resonanceLimit),
+    truncated,
+    pseudoResonanceDropped,
+  };
 }

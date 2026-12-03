@@ -97,6 +97,8 @@ function handleScreener(
   /** v0.9.61：分策略榜单 / 共振池 / 市场宽度（仅 board==='strategy' 时产出前两项） */
   buckets?: StrategyBoardBucket[];
   resonance?: ResonanceEntry[];
+  /** v0.9.66：被剔除的同源伪共振条数 */
+  pseudoResonanceDropped?: number;
   marketRegime?: MarketRegime | null;
 } {
   const strategies = allStrategies();
@@ -259,6 +261,7 @@ function handleScreener(
         signals: sb.buckets.flatMap((b) => b.signals),
         buckets: sb.buckets,
         resonance: sb.resonance,
+        pseudoResonanceDropped: sb.pseudoResonanceDropped,
         filteredCount: filtered.size,
         financialUnknown,
         financialExcluded,
@@ -330,6 +333,7 @@ function handleScreener(
       signals: sb.buckets.flatMap((b) => b.signals),
       buckets: sb.buckets,
       resonance: sb.resonance,
+      pseudoResonanceDropped: sb.pseudoResonanceDropped,
       filteredCount,
       financialUnknown,
       financialExcluded,

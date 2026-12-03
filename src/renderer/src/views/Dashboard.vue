@@ -8,6 +8,7 @@ import StockCard from '../components/StockCard.vue';
 import type { FamilyFactor, Signal, SignalType, StrategyFamily, StrategyId } from '@shared/types/signal';
 import type { MarketRegime, ResonanceEntry, StrategyBoardBucket } from '@shared/types/ipc';
 import { STRATEGY_LABELS } from '@shared/constants/strategies';
+import { FACTOR_GROUP_LABELS, type FactorGroup } from '@shared/constants/strategyGroups';
 // v0.9.59/v0.9.61：家族归属、策略专属分、市场门禁**必须与后端同一份实现**，
 // 前端不另写一套（否则「看到的排序/水印」与「后端算出来的」两张皮）
 import { familyOfType } from '@strategy/familyScore';
@@ -188,14 +189,26 @@ const redTabs = computed(() => tabList.value.filter((t) => t.enabled && gateOf(t
 const blockedTabs = computed(() => tabList.value.filter((t) => t.enabled && gateOf(t).blocked));
 
 /**
- * 共振池（v0.9.61 核心视图）：同一天被 ≥2 个**不同**策略选中。
- * 被门禁剥夺交易优先级的条目（所有命中策略都被 block）直接剔除，并如实报数。
+ * 共振池（v0.9.66 去同源）：同一天被 ≥2 个**不同因子组**选中。
+ * - v0.9.66 前只数策略数，均线多头/趋势/海龟/放量四个同源量价策略常同时命中同一只票，
+ *   造成「伪共振」。现在后端按因子组聚类，同组多策略只算 1 维，<2 维的条目已不进池。
+ * - 被门禁剥夺交易优先级的条目（所有命中策略都被 block）再剔除，并如实报数。
  */
 const resonanceAll = computed<ResonanceEntry[]>(() => store.screenMeta?.resonance ?? []);
 const resonanceVisible = computed(() =>
   resonanceAll.value.filter((e) => !e.strategies.every((h) => gateOfId(h.strategyId).blocked)),
 );
 const resonanceHidden = computed(() => resonanceAll.value.length - resonanceVisible.value.length);
+/** v0.9.66：后端剔除的同源伪共振条数（如实展示，让用户知道「少掉的是废共振」） */
+const pseudoDropped = computed(() => store.screenMeta?.pseudoResonanceDropped ?? 0);
+
+/** 共振维度徽标配色：静态类名（Tailwind 只认静态串），量与情绪/基本面三色可辨 */
+function groupBadgeClass(g?: FactorGroup): string {
+  if (g === 'volumePrice') return 'border-blue-400/40 bg-blue-400/10 text-blue-300';
+  if (g === 'sentiment') return 'border-purple-400/40 bg-purple-400/10 text-purple-300';
+  if (g === 'fundamental') return 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300';
+  return 'border-gray-500/40 bg-gray-500/10 text-gray-400';
+}
 
 /** 当前策略的评分口径（列名与雷达维度都从这里取，保证与排序键同一把尺子） */
 const currentProfile = computed(() =>
@@ -665,7 +678,11 @@ function doFillMissing(): void {
             {{ resonanceVisible.length }} 只
           </span>
           <span class="text-[11px] text-gray-400">
-            同一交易日被 <b class="text-gray-200">两个及以上不同策略</b>同时选中 —— 只说明多套独立逻辑给出同向结论，不构成买入建议
+            同一交易日被 <b class="text-gray-200">两个及以上不同因子维度</b>同时选中（量价 / 情绪 / 基本面）——
+            同维度多策略只算 1 维，杜绝「同源伪共振」；仅说明多套独立逻辑给出同向结论，不构成买入建议
+          </span>
+          <span v-if="pseudoDropped > 0" class="text-[11px] text-orange-400">
+            （已剔除 {{ pseudoDropped }} 条同源伪共振）
           </span>
           <span v-if="resonanceHidden > 0" class="text-[11px] text-bear">
             （{{ resonanceHidden }} 条因门禁剥夺交易优先级被剔除）
@@ -675,8 +692,8 @@ function doFillMissing(): void {
           v-if="resonanceVisible.length === 0"
           class="px-3 py-4 text-center text-[11px] text-gray-500"
         >
-          本次没有股票被「两个及以上不同策略」同时选中 —— 这不是故障。
-          <span class="text-gray-600">共振少说明各策略的判断分歧大，本身也是一个信息。</span>
+          本次没有股票被「两个及以上不同因子维度」同时选中 —— 这不是故障。
+          <span class="text-gray-600">共振少说明各维度的判断分歧大，本身也是一个信息。</span>
         </div>
         <table v-else class="w-full text-[12px] border-collapse">
           <thead>
@@ -685,7 +702,8 @@ function doFillMissing(): void {
               <th class="px-2 py-1.5 text-left font-normal w-[92px]">代码</th>
               <th class="px-2 py-1.5 text-left font-normal w-[120px]">名称</th>
               <th class="px-2 py-1.5 text-left font-normal">被哪些策略同时选中</th>
-              <th class="px-2 py-1.5 text-right font-normal w-[64px]">共振</th>
+              <th class="px-2 py-1.5 text-left font-normal w-[132px]">共振维度</th>
+              <th class="px-2 py-1.5 text-right font-normal w-[56px]">维度数</th>
               <th class="px-2 py-1.5 text-right font-normal w-[86px]">现价</th>
               <th class="px-2 py-1.5 text-right font-normal w-[86px]">日期</th>
             </tr>
@@ -716,11 +734,20 @@ function doFillMissing(): void {
                   :key="h.strategyId"
                   class="mx-1 px-1.5 py-0.5 rounded bg-panel1 text-[11px]"
                   :class="gateOfId(h.strategyId).blocked ? 'text-bear' : 'text-gray-200'"
-                  :title="`${h.name} 给它 ${h.score} 分（该策略专属口径）`"
+                  :title="`${h.name}（${h.group ? FACTOR_GROUP_LABELS[h.group as FactorGroup] : '未分组'}）给它 ${h.score} 分（该策略专属口径）；同组多策略只算 1 个维度`"
                 >{{ h.name }}<span class="text-gray-500 num"> {{ h.score }}</span></span>
                 <span class="text-gray-300">同时选中</span>
               </td>
-              <td class="px-2 py-1 text-right num font-semibold text-accent">{{ e.strategies.length }}</td>
+              <td class="px-2 py-1">
+                <span
+                  v-for="(label, gi) in (e.dimensionLabels ?? [])"
+                  :key="gi"
+                  class="mr-1 px-1.5 py-0.5 rounded text-[10px] border"
+                  :class="groupBadgeClass(e.factorGroups?.[gi])"
+                >{{ label }}</span>
+                <span v-if="!e.dimensionLabels?.length" class="text-gray-600">—</span>
+              </td>
+              <td class="px-2 py-1 text-right num font-semibold text-accent">{{ e.dimensions ?? e.strategies.length }}</td>
               <td class="px-2 py-1 text-right num text-bull whitespace-nowrap">¥{{ e.price.toFixed(2) }}</td>
               <td class="px-2 py-1 text-right text-gray-600 num whitespace-nowrap">{{ e.date }}</td>
             </tr>

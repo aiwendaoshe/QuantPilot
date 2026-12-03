@@ -1,5 +1,7 @@
 import type { DisplayZoomState, DisplayZoomSetResult } from './display';
-import type { Signal, StrategyFamily } from './signal';import type { StrategyConfig, StrategyMeta } from './strategy';
+import type { Signal, StrategyFamily } from './signal';
+import type { FactorGroup } from '../constants/strategyGroups';
+import type { StrategyConfig, StrategyMeta } from './strategy';
 import type { BacktestResult, BacktestOptions, StrategyCompareResult, SensitivityResult } from './backtest';
 import type { WalkForwardConfig, WalkForwardResult } from './walkForward';
 import type { StrategyHealthResult } from './strategyHealth';
@@ -161,20 +163,28 @@ export interface ResonanceHit {
   name: string;
   score: number;
   family: StrategyFamily;
+  /** v0.9.66：该策略所属因子组（量价/情绪/基本面/其他） */
+  group?: FactorGroup;
 }
 
-/** 多策略共振：同一交易日被 ≥2 个**不同**策略同时选中 */
+/** 多策略共振：同一交易日被 ≥2 个**不同因子组**同时选中（v0.9.66 去同源伪共振） */
 export interface ResonanceEntry {
   code: string;
   name: string;
   date: string;
   price: number;
-  /** 命中的不同策略（长度 ≥2） */
+  /** 命中的不同策略（长度 ≥2；同组多策略会都列出，但只算 1 个维度） */
   strategies: ResonanceHit[];
   /** 代表信号（专属分最高的那条，带完整因子明细供卡片展示） */
   signal: Signal;
   /** 跨族共振（趋势类 + 反转类同时选中）—— 两套逻辑互不相关，交集更值得看 */
   crossFamily: boolean;
+  /** v0.9.66：命中的不同因子组（如 ['volumePrice','sentiment']） */
+  factorGroups?: FactorGroup[];
+  /** v0.9.66：共振维度中文标签（如 ['量价','情绪']） */
+  dimensionLabels?: string[];
+  /** v0.9.66：共振维度数 = 不同因子组数；≥2 才入池 */
+  dimensions?: number;
 }
 
 export interface ScreenResult {
@@ -217,6 +227,8 @@ export interface ScreenResult {
    */
   buckets?: StrategyBoardBucket[];
   resonance?: ResonanceEntry[];
+  /** v0.9.66：被剔除的同源伪共振条数（命中策略全落同一因子组）；如实展示，不藏 */
+  pseudoResonanceDropped?: number;
   /** v0.9.61：本次选股池的等权市场宽度（样本不足时 null，不猜状态） */
   marketRegime?: MarketRegime | null;
 }
