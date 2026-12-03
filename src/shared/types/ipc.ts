@@ -207,6 +207,16 @@ export interface ResonanceEntry {
   rightSideHigh?: boolean;
   /** v0.9.69：右侧高危的具体口径（如 BIAS20 +18.42%） */
   rightSideText?: string | null;
+  /** v0.9.70：高位追涨（BIAS ≥ 15% 或 20 日涨幅 ≥ 35%） */
+  highChase?: boolean;
+  /** v0.9.70：高位追涨的具体口径（两个数值摊开可复核） */
+  highChaseText?: string | null;
+  /** v0.9.70：是否允许在默认首页展示（偏空时只认纯 B/C；高位追涨一律否） */
+  homeVisible?: boolean;
+  /** v0.9.70：被移出默认首页的原因（红色折叠面板原样展示） */
+  hideReason?: string | null;
+  /** v0.9.70：安全标的（非红灯+非逆风+非高位追涨），用于顶部空仓横幅 */
+  safe?: boolean;
 }
 
 export interface ScreenResult {

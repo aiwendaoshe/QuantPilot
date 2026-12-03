@@ -311,6 +311,11 @@ export function aggregateByStrategy(
       riskReasons: risk.reasons,
       rightSideHigh: risk.rightSideHigh,
       rightSideText: risk.rightSideText,
+      highChase: risk.highChase,
+      highChaseText: risk.highChaseText,
+      homeVisible: risk.homeVisible,
+      hideReason: risk.hideReason,
+      safe: risk.safe,
     });
   }
   // v0.9.69：先按「有没有资格进优先展示区」分区，再按风控加权分排序。

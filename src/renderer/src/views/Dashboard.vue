@@ -8,7 +8,7 @@ import StockCard from '../components/StockCard.vue';
 import type { FamilyFactor, Signal, SignalType, StrategyFamily, StrategyId } from '@shared/types/signal';
 import type { MarketRegime, ResonanceEntry, StrategyBoardBucket } from '@shared/types/ipc';
 import { STRATEGY_LABELS } from '@shared/constants/strategies';
-import { FACTOR_GROUP_LABELS, type FactorGroup } from '@shared/constants/strategyGroups';
+import { FACTOR_GROUP_LABELS, strategyGroupOf, type FactorGroup } from '@shared/constants/strategyGroups';
 // v0.9.59/v0.9.61：家族归属、策略专属分、市场门禁**必须与后端同一份实现**，
 // 前端不另写一套（否则「看到的排序/水印」与「后端算出来的」两张皮）
 import { familyOfType } from '@strategy/familyScore';
@@ -158,13 +158,26 @@ const currentTab = computed<TabModel | null>(() => {
   if (hit) return hit;
   // v0.9.69：红灯策略不再作为默认视图 —— 它选出的票只进「高危观察区」，
   // 默认必须落在未亮红灯的启用策略上（避免一进页面就看到高危票排在最前）。
+  // v0.9.70 任务 2：市场偏空时，纯右侧趋势/突破类（volumePrice 组）也不作默认首页，
+  // 默认优先落在 B 组（情绪/反转）或 C 组（基本面）策略上。
   const safe = (t: TabModel) => t.enabled && gateOf(t).highRisk === false;
-  return (
-    list.find((t) => safe(t) && t.signals.length)
-    ?? list.find(safe)
-    ?? list.find((t) => t.enabled)
-    ?? list[0]
-  );
+  const bearish = regime.value?.state === '偏空';
+  const hasSignals = (t: TabModel) => safe(t) && t.signals.length > 0;
+  // 偏空：只认 B 组（情绪/反转）或 C 组（基本面）策略作默认首页；趋势类虽有信号也不默认展示。
+  const candidates = bearish
+    ? [hasSignals, safe]
+    : [hasSignals, safe];
+  if (bearish) {
+    const defensive = (t: TabModel) => strategyGroupOf(t.id) !== 'volumePrice';
+    const dv = list.find((t) => hasSignals(t) && defensive(t))
+      ?? list.find((t) => safe(t) && defensive(t));
+    if (dv) return dv;
+  }
+  for (const pick of candidates) {
+    const hit = list.find(pick);
+    if (hit) return hit;
+  }
+  return list.find((t) => t.enabled) ?? list[0];
 });
 function pickTab(id: StrategyId): void {
   chosenTab.value = id;
@@ -192,6 +205,24 @@ function gateOfId(id: StrategyId): StrategyGate {
 const currentGate = computed<StrategyGate | null>(() =>
   currentTab.value ? gateOf(currentTab.value) : null,
 );
+/**
+ * v0.9.70 任务 2：当前榜单是否折叠进「高危观察区」。
+ * 红灯策略 OR 市场偏空时的右侧量价/趋势策略 —— 两者都禁止铺在默认视图。
+ */
+const tabFolded = computed(() => {
+  const t = currentTab.value;
+  if (!t) return false;
+  if (gateOf(t).highRisk) return true;
+  return regime.value?.state === '偏空' && strategyGroupOf(t.id) === 'volumePrice';
+});
+/** 折叠原因文案（红灯 / 偏空逆风，分别说清楚，不混为一谈） */
+const tabFoldReason = computed(() => {
+  if (currentGate.value?.highRisk) return '本策略历史检验亮红灯';
+  if (regime.value?.state === '偏空' && currentTab.value) {
+    return '当前市场偏空 + 本策略属右侧趋势/突破类（逆风禁止默认展示）';
+  }
+  return '';
+});
 const redTabs = computed(() => tabList.value.filter((t) => t.enabled && gateOf(t).highRisk));
 const blockedTabs = computed(() => tabList.value.filter((t) => t.enabled && gateOf(t).blocked));
 
@@ -215,6 +246,24 @@ const resonanceVisible = computed(() => [...resonancePriority.value, ...resonanc
 /** v0.9.69：后端风控摘要（黄色警告 + 计数），前端照抄不二次解释 */
 const resonanceRisk = computed(() => store.screenMeta?.resonanceRisk ?? null);
 
+/**
+ * v0.9.70 任务 2/4：默认首页分区 + 空仓横幅。
+ * ★ 只消费后端的 homeVisible / safe 字段，前端不重判偏空/高位/红灯规则
+ *   （否则「后端拦下、前端又放回首页」会重演 v0.9.69 的断链）。
+ */
+/** 默认首页：后端判定 homeVisible=true 的前 5 条（偏空时只剩纯 B/C 组、且非高位追涨） */
+const resonanceHome = computed(() =>
+  resonanceAll.value.filter((e) => e.homeVisible !== false).slice(0, 5),
+);
+/** 红色警告折叠面板：被后端从默认首页隐藏的条目（高位追涨 / 偏空右侧票 / 红灯 / 逆风） */
+const resonanceHidden = computed(() =>
+  resonanceAll.value.filter((e) => e.homeVisible === false),
+);
+/** 顶部强制空仓横幅：后端算好 emptyBanner（安全标的 0 条），前端只显示 */
+const emptyBanner = computed(() => resonanceRisk.value?.emptyBanner ?? null);
+/** 共振池标题下的可见计数以「默认首页」为准（隐藏的不算「展示」） */
+const resonanceHomeCount = computed(() => resonanceHome.value.length);
+
 /** 表格行：优先区在前、降级区在后，中间插一条分区标题行（同一套行模板，避免两处渲染分叉） */
 interface ResonanceRow {
   kind: 'row' | 'divider';
@@ -224,15 +273,16 @@ interface ResonanceRow {
   label?: string;
 }
 const resonanceRows = computed<ResonanceRow[]>(() => {
-  const rows: ResonanceRow[] = resonancePriority.value.map((entry, i) => ({
+  // v0.9.70：默认首页 = 后端 homeVisible=true 的前 5；其余全部进红色折叠面板。
+  const rows: ResonanceRow[] = resonanceHome.value.map((entry, i) => ({
     kind: 'row', entry, index: i + 1, demoted: false,
   }));
-  if (resonanceDemoted.value.length) {
+  if (resonanceHidden.value.length) {
     rows.push({
       kind: 'divider',
-      label: `降级观察区 · ${resonanceDemoted.value.length} 条（红灯策略或逆风环境，已剥夺优先权，禁止推荐交易）`,
+      label: `已从默认首页隐藏 · ${resonanceHidden.value.length} 条（高位追涨 / 偏空右侧票 / 红灯策略 / 逆风环境，禁止推荐交易）`,
     });
-    resonanceDemoted.value.forEach((entry, i) => rows.push({ kind: 'row', entry, index: i + 1, demoted: true }));
+    resonanceHidden.value.forEach((entry, i) => rows.push({ kind: 'row', entry, index: i + 1, demoted: true }));
   }
   return rows;
 });
@@ -438,6 +488,20 @@ function doFillMissing(): void {
 
 <template>
   <div>
+    <!-- v0.9.70 任务4：安全标的 0 条 → 顶部红色横幅（后端算好，前端只显示，一字不改） -->
+    <div
+      v-if="emptyBanner"
+      class="mb-4 rounded-xl border-2 border-red-500 bg-red-500/15 px-4 py-3 flex items-start gap-3"
+    >
+      <span class="shrink-0 text-lg leading-none text-red-400">⛔</span>
+      <div class="min-w-0">
+        <div class="text-sm font-bold text-red-300 leading-relaxed">{{ emptyBanner }}</div>
+        <div class="mt-1 text-[10px] text-red-300/70">
+          判定：共振池 {{ resonanceVisible.length }} 条中，同时满足「非高位追涨 + 市场顺风 + 非红灯策略」的安全标的为 0 条。
+          门禁只做展示提示，不构成投资建议；绿灯也不等于能赚钱。
+        </div>
+      </div>
+    </div>
     <!-- v0.9.27 策略健康度一句话结论：首页直达，不必自己找诊断页 -->
     <div
       v-if="health"
@@ -712,12 +776,15 @@ function doFillMissing(): void {
       <section
         v-if="tabList.length"
         class="mb-4 rounded-xl border overflow-hidden"
-        :class="resonanceVisible.length ? 'border-accent/40 bg-accent/5' : 'border-edge bg-panel2/30'"
+        :class="resonanceHomeCount ? 'border-accent/40 bg-accent/5' : 'border-edge bg-panel2/30'"
       >
         <div class="flex items-center gap-2 flex-wrap px-3 py-2 border-b border-accent/20">
           <span class="text-xs font-bold text-accent">多策略共振池</span>
           <span class="num text-[10px] px-1.5 py-0.5 rounded bg-accent/20 text-accent">
-            {{ resonanceVisible.length }} 只
+            默认首页 {{ resonanceHomeCount }} 只
+          </span>
+          <span v-if="resonanceHidden.length" class="num text-[10px] px-1.5 py-0.5 rounded bg-bear/15 text-bear">
+            隐藏 {{ resonanceHidden.length }} 只
           </span>
           <span class="text-[11px] text-gray-400">
             同一交易日被 <b class="text-gray-200">两个及以上不同因子维度</b>同时选中（量价 / 情绪 / 基本面）——
@@ -765,6 +832,9 @@ function doFillMissing(): void {
         >
           <div>
             本次没有股票被「两个及以上不同因子维度」同时选中 —— 这不是故障。
+          </div>
+          <div v-if="resonanceHomeCount === 0 && resonanceHidden.length > 0" class="mt-1 text-bear leading-relaxed">
+            有 {{ resonanceHidden.length }} 条共振，但全部被风控从默认首页拦下（高位追涨 / 偏空右侧票 / 红灯策略 / 逆风环境）—— 见下方「已从默认首页隐藏」区，禁止推荐交易。
           </div>
           <div v-if="attribution" class="mt-1 text-amber-300/90 leading-relaxed">
             {{ attribution.advice }}
@@ -827,7 +897,10 @@ function doFillMissing(): void {
                     :title="`${h.name}（${h.group ? FACTOR_GROUP_LABELS[h.group as FactorGroup] : '未分组'}）给它 ${h.score} 分（该策略专属口径）；同组多策略只算 1 个维度${gateOfId(h.strategyId).highRisk ? '；该策略历史检验亮红灯，已一票否决其优先展示资格' : ''}`"
                   >{{ h.name }}<span v-if="gateOfId(h.strategyId).highRisk" class="text-bear">·红灯</span><span class="text-gray-500 num"> {{ h.score }}</span></span>
                   <span class="text-gray-300">同时选中</span>
-                  <span v-if="row.entry?.riskReasons?.length" class="block mt-0.5 text-[9px] text-bear/70">
+                  <span v-if="row.entry?.hideReason" class="block mt-0.5 text-[9px] text-bear">
+                    {{ row.entry.hideReason }}
+                  </span>
+                  <span v-else-if="row.entry?.riskReasons?.length" class="block mt-0.5 text-[9px] text-bear/70">
                     {{ row.entry.riskReasons.join('；') }}
                   </span>
                 </td>
@@ -839,9 +912,15 @@ function doFillMissing(): void {
                     :class="groupBadgeClass(row.entry?.factorGroups?.[gi])"
                   >{{ label }}</span>
                   <span v-if="!row.entry?.dimensionLabels?.length" class="text-gray-600">—</span>
-                  <!-- v0.9.69：右侧高危灰标，提醒这不是底部左侧共振 -->
+                  <!-- v0.9.70：高位追涨灰标（BIAS≥15% 或 20日涨幅≥35%），提醒这不是底部左侧共振 -->
                   <span
-                    v-if="row.entry?.rightSideHigh"
+                    v-if="row.entry?.highChase"
+                    class="ml-1 text-[9px] px-1 rounded border border-bear/50 bg-bear/10 text-bear align-middle"
+                    :title="row.entry?.highChaseText ?? ''"
+                    >【高位追涨】</span
+                  >
+                  <span
+                    v-else-if="row.entry?.rightSideHigh"
                     class="ml-1 text-[9px] px-1 rounded border border-gray-500/50 bg-gray-500/15 text-gray-400 align-middle"
                     :title="row.entry?.rightSideText ?? ''"
                     >【右侧高危】</span
@@ -1014,18 +1093,18 @@ function doFillMissing(): void {
       </div>
 
       <!-- ⑧ 紧凑表格：列 = 该策略自己的维度（不同 Tab 列不同） -->
-      <!-- v0.9.69：红灯策略默认折叠为「高危观察区」，不再把高危候选直接铺在默认视图里 -->
+      <!-- v0.9.70：红灯策略 / 偏空下的右侧趋势策略默认折叠为「高危观察区」，不铺在默认视图 -->
       <component
-        :is="currentGate?.highRisk ? 'details' : 'div'"
+        :is="tabFolded ? 'details' : 'div'"
         v-else-if="currentTab && viewMode === 'table'"
         class="rounded-xl border overflow-hidden"
-        :class="currentGate?.highRisk ? 'border-bear/40 bg-bear/5' : 'border-edge'"
+        :class="tabFolded ? 'border-bear/40 bg-bear/5' : 'border-edge'"
       >
         <summary
-          v-if="currentGate?.highRisk"
+          v-if="tabFolded"
           class="cursor-pointer px-3 py-2 text-[11px] text-bear font-semibold"
         >
-          高危观察区（本策略历史检验亮红灯 · 已剥夺优先权 · 禁止推荐交易）—— 点击展开 {{ currentTab.signals.length }} 只
+          ⚠ 高危观察区（{{ tabFoldReason }} · 已剥夺优先权 · 禁止推荐交易）—— 点击展开 {{ currentTab.signals.length }} 只
         </summary>
         <table class="w-full text-[12px] border-collapse">
           <thead>
@@ -1119,18 +1198,18 @@ function doFillMissing(): void {
         </table>
       </component>
 
-      <!-- ⑨ 卡片详情：雷达维度随策略变化，红灯/水印跟随门禁 -->
+      <!-- ⑨ 卡片详情：雷达维度随策略变化，红灯/水印跟随门禁（v0.9.70 偏空趋势类同样折叠） -->
       <component
-        :is="currentGate?.highRisk ? 'details' : 'div'"
+        :is="tabFolded ? 'details' : 'div'"
         v-else-if="currentTab"
         class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3"
-        :class="currentGate?.highRisk ? 'rounded-xl border border-bear/40 bg-bear/5 p-3' : ''"
+        :class="tabFolded ? 'rounded-xl border border-bear/40 bg-bear/5 p-3' : ''"
       >
         <summary
-          v-if="currentGate?.highRisk"
+          v-if="tabFolded"
           class="col-span-full cursor-pointer text-[11px] text-bear font-semibold"
         >
-          高危观察区（本策略历史检验亮红灯 · 已剥夺优先权 · 禁止推荐交易）—— 点击展开 {{ currentTab.signals.length }} 只
+          ⚠ 高危观察区（{{ tabFoldReason }} · 已剥夺优先权 · 禁止推荐交易）—— 点击展开 {{ currentTab.signals.length }} 只
         </summary>
         <StockCard
           v-for="(s, i) in currentTab.signals"

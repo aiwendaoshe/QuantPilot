@@ -413,6 +413,13 @@ export function annotateStrategyScore(sig: Signal, bars: DailyBar[]): Signal {
   if (/%$/.test(biasText) && Number.isFinite(bias)) {
     sig.extra = { ...sig.extra, bias20: +(bias / 100).toFixed(6) };
   }
+  // v0.9.70：把 20 日涨幅（mom20 = 收盘 / 20 日前收盘 - 1）以小数写进 extra，
+  // 供共振池判「高位追涨」第二口径（≥35%）。同一 vals，不重复算因子。
+  const momText = vals.mom20?.value ?? '';
+  const mom = Number.parseFloat(momText);
+  if (/%$/.test(momText) && Number.isFinite(mom)) {
+    sig.extra = { ...sig.extra, ret20: +(mom / 100).toFixed(6) };
+  }
   return sig;
 }
 
