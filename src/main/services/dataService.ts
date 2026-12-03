@@ -761,7 +761,9 @@ export const dataService = {
       providers: describeProviders(),
       layers: describeLayers(),
       engine: pullEngine(),
-      dailyLock: { provider: 'tencent', adjust: 'qfq' },
+      // v0.9.74：日 K 主源从腾讯改成 BaoStock（Node 原生 TCP，qfq 100% 对拍）；
+      // 与 registry 的 LOCKED.dailyBars 必须一致，否则设置页显示错源。
+      dailyLock: { provider: dailySourceHealth().provider, adjust: 'qfq' },
       /** 本机有没有 Python 解释器（用带缓存的 findPython，避免每次进设置页全量探测） */
       pythonAvailable: (await findPython()) !== null,
       /** 设置页保存的解释器路径；null=走环境变量/自动探测 */

@@ -418,23 +418,25 @@ const progressHint = computed(() =>
 );
 
 /**
- * 日 K 数据源明示（M6）。
- * 日 K 层锁死腾讯 qfq 且无降级兜底，所以把「出处 + 单点风险」直接写进状态栏，
- * 让用户随时知道库里的 K 线是谁给的，不靠猜。
+ * 日 K 数据源明示（v0.9.74 起主源换成 BaoStock）。
+ * 主源 BaoStock（Node 原生 TCP，零 Python 依赖，qfq 口径与库内 100% 对拍）；
+ * 腾讯 WAF 501 时已降为备用，TickFlow 免费层是最后兜底（限流、盘中不更新）。
+ * 状态栏如实写「出处 + 当前是否降级」，让用户随时知道库里的 K 线是谁给的。
  */
 const dailySourceLabel = computed(() => {
   const map: Record<string, string> = {
-    tencent: '腾讯财经', sina: '新浪财经', tdx: '通达信', tickflow: 'TickFlow 免费备用',
+    baostock: '证券宝 BaoStock', tencent: '腾讯财经', sina: '新浪财经',
+    tdx: '通达信', tickflow: 'TickFlow 免费备用',
   };
   const name = map[store.dbStatus.dailySource] ?? store.dbStatus.dailySource;
   return `${name} · ${store.dbStatus.adjust ?? 'qfq'} 复权`;
 });
-/** 日 K 熔断=降级停摆（M6）：腾讯无兜底，熔断就拉不到，必须显式警示而非静默 */
+/** 主源熔断=降级（v0.9.74）：BaoStock 熔断时自动尝试腾讯→TickFlow，仍须显式警示 */
 const dailyDegraded = computed(() => store.dbStatus.degraded);
 const dailyBreakerLabel = computed(() =>
   store.dbStatus.dailyBreaker === 'half-open' ? '试探中' : '已熔断',
 );
-/** v0.9.72：兜底是否真的供了数 —— 不能只凭「主源熔断」就说拉不到，也不能掩盖对拍拒绝 */
+/** 兜底是否真的供了数 —— 不能只凭「主源熔断」就说拉不到，也不能掩盖对拍拒绝 */
 const fallbackUsed = computed(() => store.dbStatus.fallbackUsed ?? 0);
 const fallbackRejected = computed(() => store.dbStatus.fallbackRejected ?? 0);
 const fallbackActive = computed(
@@ -442,7 +444,7 @@ const fallbackActive = computed(
 );
 const fallbackNote = computed(() =>
   fallbackActive.value
-    ? `腾讯主源异常，已由 TickFlow（前复权）兜底 ${fallbackUsed.value} 只；`
+    ? `主源异常，已由 TickFlow（前复权）兜底 ${fallbackUsed.value} 只；`
       + `重叠根对拍拒绝 ${fallbackRejected.value} 只（口径不一致整只跳过，历史未改动）。`
       + `免费层盘中不更新，仅收盘后补根。`
     : '',
@@ -658,7 +660,7 @@ function doFillMissing(): void {
       >
         {{ isMock ? '演示数据' : '真实行情' }}
       </span>
-      <!-- 日 K 数据源明示（M6/v0.9.72）：主源锁死腾讯 qfq，故障时可能由 TickFlow 兜底并明示 -->
+      <!-- 日 K 数据源明示（v0.9.74）：主源 BaoStock qfq，故障时腾讯→TickFlow 兜底并明示 -->
       <span
         class="px-1.5 py-0.5 rounded"
         :class="dailyDegraded ? 'bg-warn/15 text-warn' : 'bg-panel1 text-gray-300'"
@@ -675,7 +677,7 @@ function doFillMissing(): void {
       <span v-if="store.pullMessage" class="text-accent">{{ store.pullMessage }}</span>
     </div>
 
-    <!-- 日 K 源降级警示条（M6/v0.9.72）：只在主源熔断时出现；有兜底必须说清兜底与对拍拦截 -->
+    <!-- 日 K 源降级警示条（v0.9.74）：主源熔断时出现；有兜底必须说清兜底与对拍拦截 -->
     <div
       v-if="dailyDegraded"
       class="mb-3 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn"
@@ -685,10 +687,10 @@ function doFillMissing(): void {
         {{ fallbackNote }}库内历史未被覆盖；主源恢复后点「增量更新数据」继续常规拉取。
       </template>
       <template v-else>
-        本次未取得同口径兜底数据，库中已有数据仍可正常选股/回测；待源恢复后点「增量更新数据」补齐。
+        本次未取得同口径备用源数据，库中已有数据仍可正常选股/回测；待源恢复后点「增量更新数据」补齐。
       </template>
       <span class="text-warn/80">
-        （兜底源仅追加通过重叠根对拍的新根；免费层盘中不更新，不构成投资建议）
+        （备用源仅追加通过重叠根对拍的新根；免费层盘中不更新，不构成投资建议）
       </span>
     </div>
 

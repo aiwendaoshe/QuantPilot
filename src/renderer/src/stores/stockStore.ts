@@ -167,7 +167,7 @@ export const useStockStore = defineStore('stock', {
       adjust: null,
       amountCoverage: null,
       engine: 'node',
-      dailySource: 'tencent',
+      dailySource: 'baostock',
       dailyBreaker: 'closed',
       degraded: false,
       fallbackProvider: null,

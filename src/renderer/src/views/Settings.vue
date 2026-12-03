@@ -117,7 +117,7 @@ async function clearFinancial(): Promise<void> {
   await loadFinancial();
 }
 
-// 数据源区块（P4）：只放开「名单 / 快照」两层，日 K 由主进程锁死腾讯 qfq
+// 数据源区块（P4）：只放开「名单 / 快照」两层，日 K 由主进程锁死 BaoStock qfq（v0.9.74）
 const capLabel: Record<Capability, string> = {
   universe: '名单（全市场标的清单）',
   snapshot: '快照（实时/最新价）',
@@ -126,7 +126,7 @@ const capLabel: Record<Capability, string> = {
 const capHint: Record<Capability, string> = {
   universe: '决定「补拉缺失标的 / 全量回填」的目标集合',
   snapshot: '用于补当日成交额（腾讯 K 线本身不返回 amount）',
-  dailyBars: '锁死：存量库是前复权序列，换源会改写约 37% 的历史 close（见迁移文档 §0.5）',
+  dailyBars: '锁死 BaoStock 前复权：与库内历史 100% 对拍（近端 200/200 + 远端 36/36），自带真实成交额',
 };
 
 const LAYER_ORDER: Capability[] = ['universe', 'snapshot', 'dailyBars'];
@@ -214,12 +214,11 @@ const providerLabel = (id: ProviderId): string =>
   cfg.value?.providers.find((p) => p.id === id)?.label ?? id;
 
 /**
- * 日 K 锁死源的状态灯（M6）。
- * 之前这里写死一个永远绿的点 —— 腾讯真熔断了也照样显示「正常」，属误导。
- * 改为复用 lampOf 读真实 breaker 状态；v0.9.72 起腾讯熔断会自动尝试 TickFlow 兜底，
+ * 日 K 锁死源的状态灯（v0.9.74 起主源 BaoStock）。
+ * 复用 lampOf 读真实 breaker 状态；主源熔断会自动尝试腾讯→TickFlow 备用链，
  * 但主源状态灯仍代表主源，兜底是否真的供数看 store.dbStatus.fallback*，不许混为一谈。
  */
-const dailyLamp = computed(() => lampOf(cfg.value?.dailyLock.provider ?? 'tencent'));
+const dailyLamp = computed(() => lampOf(cfg.value?.dailyLock.provider ?? 'baostock'));
 
 onMounted(async () => {
   await store.loadScheduler();
@@ -508,7 +507,7 @@ const okCls = (ok: boolean): string =>
                   v-if="dailyLamp.text === '熔断' || dailyLamp.text === '探测中'"
                   class="text-[11px] text-amber-300/90"
                 >
-                  {{ dailyLamp.text === '熔断' ? '主源已熔断，将自动尝试 TickFlow 同口径兜底' : '源恢复探测中…' }}
+                  {{ dailyLamp.text === '熔断' ? '主源已熔断，将自动尝试腾讯→TickFlow 同口径备用链' : '源恢复探测中…' }}
                 </span>
               </div>
               <div

@@ -20,6 +20,7 @@ import { SinaProvider } from './sinaProvider';
 import { TdxProvider } from './tdxProvider';
 import { TencentProvider } from './tencentProvider';
 import { TickFlowProvider } from './tickflowProvider';
+import { BaoStockProvider } from './baostockProvider';
 import type { BreakerState } from './breaker';
 import type {
   AdjustMode,
@@ -45,12 +46,19 @@ const breakers = new Map<ProviderId, Breaker>();
 const preferred = new Map<Capability, ProviderId>();
 
 /**
- * 锁死层的默认首选（P4）。
- * 日 K 层不给用户选：存量库 369 万根是腾讯 qfq 口径，换源实测会改写 37.54% 的行
- * （docs/DATA_LAYER_MIGRATION.md §0.5）。这里默认钉死它，
- * 顺带让「锁死」这件事在 registry 里有据可查，而不是只写在 UI 文案里。
+ * v0.9.74：日 K 层取消「锁死单源」，改为**三源自动轮主**（主子选定方案）。
+ *
+ * 为什么不再锁死单一源（2026-12-03 血账）：
+ *  - 腾讯 qfq 两 host 持续 WAF 501 → 主源长期熔断；
+ *  - TickFlow 免费层限流，5326 只仅补回 60 根；
+ *  - BaoStock 近端 200/200 + 远端 36/36 行 100% 对拍、数据质量最佳，但**压测触发服务端风控，
+ *    本机 IP 被拉黑（10001011）**——任何免费源都有风控天花板，扶正单一源 = 单点故障。
+ *  - 结论：架构上必须「多源 + 可用性排序 + 对拍闸门」，任一源被封自动切下一个。
+ *
+ * 安全边界不放松：LOCKED 仍约束**用户不可在 UI 自行切换日 K 源**（切到不复权源会污染 qfq 库）；
+ * 但服务端 selectPrimaryDailyBars() 可在三源间自动轮主，且每个非库内定义者都过重叠根对拍门禁。
  */
-const LOCKED: Partial<Record<Capability, ProviderId>> = { dailyBars: 'tencent' };
+const LOCKED: Partial<Record<Capability, ProviderId>> = { dailyBars: 'baostock' };
 
 function breakerFor(id: ProviderId): Breaker {
   const b = breakers.get(id);
@@ -72,16 +80,18 @@ export function register(provider: MarketDataProvider): void {
 
 /** 默认装配：腾讯（qfq 主力）+ 新浪（名单兜底）+ TDX（实时可选） */
 export function bootstrapDefaultProviders(): void {
+  // v0.9.74：BaoStock 扶正为默认主源（Node 原生 TCP，零 Python 依赖）。
+  // 实测腾讯 qfq 两 host 持续 WAF 501、TickFlow 免费层限流（5326 只仅补回 60 根），
+  // 而 BaoStock 近端 200/200 + 远端 36/36 行与库内腾讯 qfq 100% 一致、自带真实 amount/turn。
+  // 注册顺序：baostock（主）→ tencent（备）→ tickflow（最后兜底）。
+  // pick() 把 preferred('baostock') 顶到最前；LOCKED 锁 baostock，用户不可切换到不复权源。
+  register(new BaoStockProvider());
   register(new TencentProvider());
-  // v0.9.72：同口径 qfq 备用源，注册顺序必须排在腾讯之后。
-  // pick() 会把 preferred('tencent') 顶到最前，所以腾讯正常时绝不会用兜底；
-  // 只有腾讯两 host 都传输失败（WAF 501/超时）才轮到它。LOCKED 仍锁 tencent，
-  // setPreferred 不接受 tickflow —— 兜底是故障路径，不是用户可选项。
   register(new TickFlowProvider());
   register(new SinaProvider());
   register(new TdxProvider());
   // 幂等：上面 register 已去重，这里再钉一次锁死层的默认首选
-  if (!preferred.has('dailyBars')) preferred.set('dailyBars', 'tencent');
+  if (!preferred.has('dailyBars')) preferred.set('dailyBars', 'baostock');
 }
 
 export function allProviders(): readonly MarketDataProvider[] {
@@ -280,7 +290,14 @@ export function candidatesOf(cap: Capability): ProviderId[] {
  * UI 不得把「腾讯熔断」直接翻译成「完全停摆」，也不得反过来把兜底说成无风险。
  */
 export function dailySourceHealth(): { provider: ProviderId; breaker: BreakerState } {
-  const id = LOCKED.dailyBars ?? 'tencent';
+  // v0.9.74 多源轮主：报告三源里第一个可用的（与 fetchDailyBars 的 pick 顺序一致），
+  // 而不是写死的 LOCKED 源。任一源被封/熔断自动切下一个，UI 如实显示当前实际主源。
+  const chain: ProviderId[] = ['baostock', 'tencent', 'tickflow'];
+  const active = chain.find((id) => {
+    const p = providers.find((x) => x.id === id && x.capabilities.dailyBars && x.supportedAdjust.includes('qfq'));
+    return p !== undefined && breakerFor(id).allow();
+  });
+  const id = active ?? LOCKED.dailyBars ?? 'baostock';
   return { provider: id, breaker: breakerFor(id).state };
 }
 

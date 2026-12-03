@@ -943,7 +943,7 @@ export type DataSourceId = 'baostock' | 'tencent' | 'sina' | 'tdx' | 'tickflow' 
 export type Capability = 'universe' | 'snapshot' | 'dailyBars';
 
 /** 行情源标识（与 providers/types.ts 的 ProviderId 同名同源，渲染层直接复用） */
-export type ProviderId = 'tencent' | 'sina' | 'tdx' | 'tickflow';
+export type ProviderId = 'baostock' | 'tencent' | 'sina' | 'tdx' | 'tickflow';
 
 /** 拉取引擎：node（默认，零依赖）/ python（旧 baostock 实验路径） */
 export type PullEngine = 'node' | 'python';
